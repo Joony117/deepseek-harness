@@ -613,6 +613,27 @@ export interface ConfigDumpLayer {
   label: string
   /** The layer's patches, from {@link loadOverlayPatches} / {@link loadOptionalPatches}. */
   patches: PatchOptions[]
+  /** Summarize unchanged rows inserted by this bundle in `--explain`. */
+  bundle?: boolean
+}
+
+/** Layer and row origins collected during a single configuration dump. */
+export interface ConfigDumpTrace {
+  /** Basename of the initial entry list. */
+  base: string
+  /** Layer labels in application order, including repeated overlays. */
+  layers: string[]
+  /** Labels of layers the caller tagged as bundles. */
+  bundles?: string[]
+  /**
+   * Top-level rows in output order. `patchedBy` lists layers that changed the
+   * row's serialized value, including changes to children of a group.
+   */
+  rows: { id: string | undefined; origin: string; patchedBy: string[] }[]
+  /** All labeled skipped-patch diagnostics passed to `warn`, in layer order. */
+  unmatched: string[]
+  /** Omit the blank separator if a YAML block scalar could retain it as content. */
+  omitBlankLine?: boolean
 }
 
 /**
@@ -635,7 +656,7 @@ export interface ConfigDumpLayer {
  * row across snapshots, and a layer whose addition changes the row (config
  * replacement, disable, group insert) is listed as having patched it.
  *
- * A patch that matches no row is reported through `warn` with its layer
+ * Each skipped patch is reported through `warn` with its layer
  * label, mirroring the Loader's boot-time warning. Earlier layers' patches
  * see an identical preceding state in every snapshot that includes them, so
  * each snapshot's warning list extends the previous one and the new tail
@@ -644,6 +665,7 @@ export interface ConfigDumpLayer {
  * @param absoluteConfigPath - the base config file `boot()` would include.
  * @param layers - overlay layers in application order (later wins).
  * @param warn - sink for skipped-patch diagnostics; defaults to stderr.
+ * @param trace - optional collector overwritten with this dump's origins and skipped patches for {@link renderConfigTrace}.
  * @returns the composed entry list rendered as a YAML document with
  * source comment separators.
  */
@@ -652,6 +674,7 @@ export function renderConfigDump(
   absoluteConfigPath: string,
   layers: ConfigDumpLayer[],
   warn: (line: string) => void = line => void process.stderr.write(`${line}\n`),
+  trace?: ConfigDumpTrace,
 ): string {
   let content: string
   try {
@@ -695,6 +718,7 @@ export function renderConfigDump(
   let previous = base
   let previousWarnings: string[] = []
   const entryOrigins: { origin: string; patchedBy: string[] }[] = base.map(() => ({ origin: baseLabel, patchedBy: [] }))
+  if (trace !== undefined) trace.unmatched = []
   let composed = base
   for (let count = 1; count <= layers.length; count += 1) {
     const layer = layers[count - 1]
@@ -703,7 +727,9 @@ export function renderConfigDump(
     const warnings: string[] = []
     composed = snapshot(count, warnings)
     for (const line of warnings.slice(previousWarnings.length)) {
-      warn(`${binName}: [${layer.label}] ${line}`)
+      const labeled = `${binName}: [${layer.label}] ${line}`
+      warn(labeled)
+      trace?.unmatched.push(labeled)
     }
     const before = previous.map(entry => JSON.stringify(entry))
     for (let index = 0; index < composed.length; index += 1) {
@@ -713,7 +739,26 @@ export function renderConfigDump(
     previous = composed
     previousWarnings = warnings
   }
-  return groupedDump(composed, entryOrigins)
+  const dump = groupedDump(composed, entryOrigins)
+  if (trace !== undefined) {
+    trace.base = baseLabel
+    trace.layers = layers.map(layer => layer.label)
+    trace.bundles = layers.filter(layer => layer.bundle === true).map(layer => layer.label)
+    trace.rows = entryOrigins.map((record, index) => ({ id: composed[index]?.id, ...record }))
+    // YAML's keep chomping indicator (e.g. |+ or |2+) retains blank lines before a comment.
+    if (/[|>][1-9]?\+$/mu.test(dump)) trace.omitBlankLine = true
+    else delete trace.omitBlankLine
+  }
+  return dump
+}
+
+/** Keep file names, row ids and diagnostics on one YAML comment line without changing the raw trace. */
+function escapeDumpComment(line: string): string {
+  return line.replace(/[\p{Cc}\u2028\u2029]/gu, (character) => {
+    if (character === '\n') return '\\n'
+    if (character === '\r') return '\\r'
+    return `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`
+  })
 }
 
 /** Render the composed rows grouped under one source-and-patches comment per contiguous run. */
@@ -726,7 +771,7 @@ function groupedDump(
   let group: unknown[] = []
   const flush = (): void => {
     if (currentLabel === undefined || group.length === 0) return
-    lines.push(`# == ${currentLabel}`)
+    lines.push(`# == ${escapeDumpComment(currentLabel)}`)
     lines.push(stringifyEntryYaml(group).trimEnd())
     group = []
   }
@@ -745,6 +790,45 @@ function groupedDump(
   }
   flush()
   return lines.join('\n') + '\n'
+}
+
+/**
+ * Append these YAML comments to a dump to show layer order, top-level changes,
+ * overlay insertions, counts of unchanged rows and skipped patches. Anonymous
+ * rows use their one-based output position for display only.
+ * @param trace - the trace {@link renderConfigDump} collected.
+ * @returns the comment block, one comment line per record, newline-terminated.
+ */
+export function renderConfigTrace(trace: ConfigDumpTrace): string {
+  const lines = ['# -- explain --', `# base: ${trace.base}`, '# layers (application order, later overrides win per field):']
+  trace.layers.forEach((label, index) => lines.push(`#   ${String(index + 1)}. ${label}`))
+  const bundles = new Set(trace.bundles ?? [])
+  const bundleCounts = new Map<string, number>()
+  let unchanged = 0
+  lines.push('# top-level row changes and overlay insertions:')
+  for (const [index, row] of trace.rows.entries()) {
+    const id = row.id || `(row ${String(index + 1)})`
+    if (row.patchedBy.length > 0) {
+      lines.push(`#   ${id}: ${[row.origin, ...row.patchedBy].join(' -> ')}`)
+    } else if (bundles.has(row.origin)) {
+      bundleCounts.set(row.origin, (bundleCounts.get(row.origin) ?? 0) + 1)
+    } else if (row.origin === trace.base) {
+      unchanged += 1
+    } else {
+      lines.push(`#   ${id}: inserted by ${row.origin}`)
+    }
+  }
+  if (unchanged > 0) lines.push(`#   (${String(unchanged)} more row${unchanged === 1 ? '' : 's'} unchanged from ${trace.base})`)
+  if (bundleCounts.size > 0) {
+    lines.push('# rows a bundle inserted and no later layer changed:')
+    for (const [label, count] of bundleCounts) lines.push(`#   ${label}: ${String(count)} row${count === 1 ? '' : 's'}`)
+  }
+  if (trace.unmatched.length > 0) {
+    lines.push('# skipped patches:')
+    for (const line of trace.unmatched) lines.push(`#   ${line}`)
+  }
+  if (!trace.omitBlankLine) lines.unshift('')
+  return lines.map(escapeDumpComment).join('\n') + '\n'
 }
 
 /**
@@ -1291,11 +1375,13 @@ function startupDiagnostic(binName: string, failures: readonly InactiveEntry[], 
 /**
  * Apply DSH startup policy to a settled Loader tree.
  *
- * Inactive entries from the global required list reject startup, including
+ * By default, inactive entries from the global required list reject startup, including
  * options that their group rejected before creating an entry. Other
  * inactive entries join that failure diagnostic, or produce one warning when
  * no required entry failed and leave successful siblings running.
- * Required ids absent from the tree, and disabled required entries, are ignored.
+ * With `DSH_STRICT_STARTUP=1`, every failure is required, including pending
+ * entries and each rejected option even when it has no Loader entry or id.
+ * Required ids missing from the tree and disabled entries are ignored under either policy.
  * A throwing disabled expression is an entry failure, not a disabled entry.
  * The bootstrap Include must activate so unreadable or invalid root config is fatal.
  * @param ctx - the settled context whose Loader entries to audit.
@@ -1311,7 +1397,9 @@ export async function auditStartupEntries(
   warn: (line: string) => void = line => void process.stderr.write(line),
 ): Promise<void> {
   const failures = await inactiveEntries(ctx)
-  const required = new Set(failures.filter(failure => (failure.entry !== undefined && failure.entry === bootstrapIncludes.get(ctx))
+  const strict = process.env.DSH_STRICT_STARTUP === '1'
+  const required = new Set(failures.filter(failure => strict
+    || (failure.entry !== undefined && failure.entry === bootstrapIncludes.get(ctx))
     || requiredStartupEntryIds.has(failure.id)))
   if (required.size > 0) {
     throw new StartupError(startupDiagnostic(binName, failures, required), failures.map(failure => ({
@@ -1332,8 +1420,8 @@ export async function auditStartupEntries(
  * embeds Include while leaving Loader external, so the built include tree and
  * host share one Loader peer. Loader settlement drains entry work without
  * rejecting the whole tree. The final {@link auditStartupEntries} call rejects
- * failures in the global required list and warns about other failed, missing,
- * and pending entries while successful siblings remain active. Later unhandled
+ * required failures and warns about optional ones. With `DSH_STRICT_STARTUP=1`,
+ * a compatibility denial or any startup audit failure aborts boot. Later unhandled
  * rejections remain covered by {@link installFailLoud}. Built bins need the Loader's native
  * helper for bare plugin specifiers; relative specifiers do not.
  * @param binName - the diagnostic prefix for load-failure errors.

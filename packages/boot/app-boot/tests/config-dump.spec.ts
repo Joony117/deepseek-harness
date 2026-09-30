@@ -13,9 +13,11 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { parseEntryYaml } from '@deepseek-ai/cordis-plugin-include'
-import { loadOverlayPatches, renderConfigDump } from '../src/index.ts'
+import { loadOverlayPatches, renderConfigDump, renderConfigTrace, type ConfigDumpTrace } from '../src/index.ts'
 
 const NAME = 'dsh-test-bin'
+
+const emptyTrace = (): ConfigDumpTrace => ({ base: '', layers: [], rows: [], unmatched: [] })
 
 const tempRoots: string[] = []
 afterAll(() => {
@@ -99,6 +101,125 @@ describe('renderConfigDump', () => {
     expect(dump.indexOf('# == base.yml, patched by surface.yml')).toBeLessThan(dump.indexOf('# == base.yml\n- id: untouched'))
   })
 
+  it('explains only the layers that changed the final value of each top-level row', () => {
+    const base = writeBase(tmp())
+    const config = { nested: [[1], [2]] }
+    const layers = [
+      { label: 'surface.yml', patches: [
+        { id: 'shared', config },
+        { id: 'absent', config },
+        { insert: [{ id: 'surface-extra', name: './noop.mjs' }] },
+      ] },
+      { label: 'same.yml', patches: [{ id: 'shared', config }] },
+      { label: 'revert.yml', patches: [{ id: 'shared', config: {} }, { id: 'shared', config }] },
+      { label: 'user.yml', patches: [{ id: 'shared', disabled: true }] },
+    ]
+    const trace = emptyTrace()
+    const warnings: string[] = []
+    const dump = renderConfigDump(NAME, base, layers, line => void warnings.push(line), trace)
+    expect(dump).toBe(renderConfigDump(NAME, base, layers, () => {}))
+    expect(trace.base).toBe('base.yml')
+    expect(trace.layers).toEqual(['surface.yml', 'same.yml', 'revert.yml', 'user.yml'])
+    expect(trace.rows).toEqual([
+      { id: 'shared', origin: 'base.yml', patchedBy: ['surface.yml', 'user.yml'] },
+      { id: 'untouched', origin: 'base.yml', patchedBy: [] },
+      { id: 'surface-extra', origin: 'surface.yml', patchedBy: [] },
+    ])
+    expect(warnings).toEqual([`${NAME}: [surface.yml] patch: entry "absent" not found`])
+    expect(trace.unmatched).toEqual(warnings)
+    const text = renderConfigTrace(trace)
+    expect(text).toContain('\n# -- explain --\n# base: base.yml\n')
+    expect(text).toContain('#   1. surface.yml\n#   2. same.yml\n#   3. revert.yml\n#   4. user.yml')
+    expect(text).toContain('#   shared: base.yml -> surface.yml -> user.yml')
+    expect(text).toContain('#   surface-extra: inserted by surface.yml')
+    expect(text).toContain('#   (1 more row unchanged from base.yml)')
+    expect(text).toContain(`# skipped patches:\n#   ${warnings[0]}\n`)
+    expect(parseEntryYaml(dump + text)).toEqual(parseEntryYaml(dump))
+    expect(parseEntryYaml(dump + text)).toEqual([
+      { id: 'shared', name: './noop.mjs', config, disabled: true },
+      { id: 'untouched', name: './noop.mjs' },
+      { id: 'surface-extra', name: './noop.mjs' },
+    ])
+  })
+
+  it('distinguishes repeated ids by position, counts unchanged bundle rows and resets a reused trace', () => {
+    const base = writeBase(tmp())
+    const trace = emptyTrace()
+    const layers = [
+      { label: 'bundle', bundle: true, patches: [
+        { insert: [{ id: 'shared', name: 'second' }, { id: 'bundle-row', name: 'third' }] },
+        { id: 'absent', disabled: true },
+      ] },
+      { label: 'user.yml', patches: [{ id: 'shared', disabled: true }] },
+      { label: 'user.yml', patches: [{ id: 'shared', disabled: true }] },
+    ]
+    const dump = renderConfigDump(NAME, base, layers, () => {}, trace)
+    expect(trace.bundles).toEqual(['bundle'])
+    expect(trace.layers).toEqual(['bundle', 'user.yml', 'user.yml'])
+    expect(trace.unmatched).toEqual([`${NAME}: [bundle] patch: entry "absent" not found`])
+    expect(trace.rows[0]).toEqual({ id: 'shared', origin: 'base.yml', patchedBy: [] })
+    expect(trace.rows[2]).toEqual({ id: 'shared', origin: 'bundle', patchedBy: ['user.yml'] })
+    const text = renderConfigTrace(trace)
+    expect(text).toContain('#   shared: bundle -> user.yml')
+    expect(text).toContain('#   bundle: 1 row')
+    expect(text).not.toContain('#   bundle-row:')
+    expect(text).toContain('#   (2 more rows unchanged from base.yml)')
+    expect(parseEntryYaml(dump + text)).toEqual(parseEntryYaml(dump))
+    renderConfigDump(NAME, base, [], () => {}, trace)
+    expect(trace).toMatchObject({ layers: [], bundles: [], unmatched: [] })
+    expect(trace.rows).toHaveLength(2)
+    expect(renderConfigTrace(trace)).not.toContain('# skipped patches:')
+  })
+
+  it('keeps multiline labels, ids and every skipped-patch diagnostic inside YAML comments', () => {
+    const dir = tmp()
+    const base = writeBase(dir)
+    const overlay = join(dir, 'overlay.yml')
+    const id = 'first\n- id: extra'
+    const label = 'overlay\r\n---\u0085line\u2028next\u2029end'
+    writeFileSync(overlay, JSON.stringify([
+      { insert: [{ name: 'anonymous' }, { id, name: 'multiline' }] },
+      { id: 'shared', name: 'wrong' },
+      { disabled: true },
+      { id: 'shared', insert: [] },
+      { id: 'absent', insert: [] },
+    ]))
+    const trace = emptyTrace()
+    const warnings: string[] = []
+    const dump = renderConfigDump(
+      NAME, base, [{ label, patches: loadOverlayPatches(NAME, overlay) }],
+      line => void warnings.push(line), trace,
+    )
+    expect(warnings).toEqual([
+      `${NAME}: [${label}] patch: name mismatch for "shared" (expected "./noop.mjs", got "wrong"), skipping`,
+      `${NAME}: [${label}] patch: id is required for non-insert patches`,
+      `${NAME}: [${label}] patch insert: entry "shared" is not a group`,
+      `${NAME}: [${label}] patch insert: entry "absent" not found`,
+    ])
+    expect(trace.unmatched).toEqual(warnings)
+    const escaped = 'overlay\\r\\n---\\u0085line\\u2028next\\u2029end'
+    expect(dump).toContain(`# == ${escaped}\n`)
+    const text = renderConfigTrace(trace)
+    expect(text).toContain(`#   (row 3): inserted by ${escaped}`)
+    expect(text).toContain(`#   first\\n- id: extra: inserted by ${escaped}`)
+    expect(text.trim().split('\n').every(line => line.startsWith('#'))).toBe(true)
+    expect(text.split('\n').filter(line => line.startsWith(`#   ${NAME}: [${escaped}]`))).toHaveLength(4)
+    expect(parseEntryYaml(dump + text)).toEqual(parseEntryYaml(dump))
+    expect(parseEntryYaml(dump)).toEqual(expect.arrayContaining([{ name: 'anonymous' }, { id, name: 'multiline' }]))
+    expect(trace.rows[2]?.id).toBeUndefined()
+    expect(trace.rows[3]?.id).toBe(id)
+    expect(trace.layers).toEqual([label])
+  })
+
+  it('keeps a trailing block scalar unchanged when YAML retains blank lines', () => {
+    const base = join(tmp(), 'base.yml')
+    writeFileSync(base, '- id: last\n  name: plugin\n  config: |+\n    text\n\n')
+    const trace = emptyTrace()
+    const dump = renderConfigDump(NAME, base, [], () => {}, trace)
+    expect(dump).toBe(renderConfigDump(NAME, base, []))
+    expect(parseEntryYaml(dump + renderConfigTrace(trace))).toEqual(parseEntryYaml(dump))
+  })
+
   it('groups contiguous rows with the same origin and patches under one separator', () => {
     const dir = tmp()
     const base = join(dir, 'base.yml')
@@ -128,14 +249,17 @@ describe('renderConfigDump', () => {
       '',
     ].join('\n'))
     const warnings: string[] = []
+    const trace = emptyTrace()
     const dump = renderConfigDump(NAME, base, [
       {
         label: 'a.yml',
         patches: [{ id: 'g', config: [{ id: 'child', name: './noop.mjs', config: { v: 1 } }] }],
       },
       { label: 'b.yml', patches: [{ id: 'child', config: { v: 2 } }] },
-    ], line => void warnings.push(line))
+    ], line => void warnings.push(line), trace)
     expect(warnings).toEqual([])
+    expect(trace.rows).toEqual([{ id: 'g', origin: 'base.yml', patchedBy: ['a.yml', 'b.yml'] }])
+    expect(parseEntryYaml(dump + renderConfigTrace(trace))).toEqual(parseEntryYaml(dump))
     const parsed = parseEntryYaml(dump) as {
       config?: { config?: { v?: number } }[]
     }[]

@@ -36,9 +36,11 @@ Installation and profile startup enforce the declared `engines.dsh` range, or DS
 
 Bundles named in `dsh.profile.bundles` resolve from the dsh installation first, then from the profile's own `node_modules`, where pnpm installs out-of-tree plugins.
 
-Use `--dump-default-config` and `--dump-config` to inspect the composed tree without booting it. `--dump-config-schema` imports the composed tree's declared plugin schemas and prints JSON Schema for entries and patches instead of configuration values; read the [schema-dump safety and scope](reference/README.md#config-schema-dump) before inspecting untrusted plugins.
+Use `--dump-default-config` and `--dump-config` to inspect the composed tree without booting it. Only `--dump-config` accepts `--explain`. For example, `dsh --profile web --dump-config --explain` appends the layer order, top-level row changes and skipped-patch warnings as YAML comments. Skipped-patch warnings move from stderr to those comments. Other diagnostics keep their usual destination.
 
-The [CLI behavior reference](reference/README.md) owns exact layer precedence, flags, shutdown behavior, deployment defaults, and source execution. The [startup and reload failure table](../../packages/boot/app-boot/README.md#startup-and-reload-failures) compares optional and required plugin failures with configuration HMR.
+`--dump-config-schema` imports the composed tree's declared plugin schemas and prints JSON Schema for entries and patches. Read the [schema-dump safety and scope](reference/README.md#config-schema-dump) before inspecting untrusted plugins.
+
+Set `DSH_STRICT_STARTUP=1` in the launching process to stop startup on a denied plugin row or any failed or pending entry in the [startup audit](../../packages/boot/app-boot/README.md#startup-and-reload-failures). The [CLI behavior reference](reference/README.md) covers layer precedence, flags, shutdown, deployment defaults, and source execution.
 
 ## Optional overlays
 

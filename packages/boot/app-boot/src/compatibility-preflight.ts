@@ -62,14 +62,14 @@ function manifestOf(ctx: Context, name: string, parentURL: string): object | und
 
 /** Prepare profile or preset rows before the owning DSH caller passes them to Loader.
  * Only a compatibility conflict denies a row: an entry whose manifest cannot be resolved keeps
- * the Loader's own import failure. A denied ordinary row gains `disabled`; a native Include that
+ * the Loader's own import failure. By default a denied ordinary row gains `disabled`. A native Include that
  * reaches a denied plugin is denied as a whole, because its file is never rewritten.
  * @param ctx Context carrying launcher-owned profile facts; non-profile contexts retain their rows.
  * @param entries Complete effective entry list, after patch composition.
  * @param parentURL Resolution base of the tree that will import these rows.
  * @param binName Diagnostic prefix for a denied row; defaults to `dsh`.
  * @returns Detached rows with incompatible entries denied; reads the profile compatibility file once.
- * @throws For malformed compatibility permissions or a profile composition without a resolution base.
+ * @throws If a profile has no resolution base or `DSH_STRICT_STARTUP=1` and a row is denied.
  */
 export function prepareProfileEntries(
   ctx: Context, entries: readonly EntryOptions[], parentURL: string | undefined, binName = 'dsh',
@@ -77,10 +77,22 @@ export function prepareProfileEntries(
   // Admission runs before the composed tree mounts, so no plugin-owned logger exporter exists yet;
   // composition-stage diagnostics go to stderr like the profile launcher's skipped-bundle report.
   return preflight(ctx, entries, parentURL, (row, reason) => {
-    // Preset rows may omit ids, and a bundle row's name is its resolved module URL.
-    const label = typeof row.id === 'string' ? `row ${JSON.stringify(row.id)}` : row.name
-    process.stderr.write(`${binName}: disabling profile plugin ${label}: ${reason}\n`)
+    process.stderr.write(`${binName}: disabling profile plugin ${rowLabel(row)}: ${reason}\n`)
   }).rows
+}
+
+/** Preset rows may omit ids, and a bundle row's name is its resolved module URL. */
+function rowLabel(row: EntryOptions): string {
+  if (typeof row.id === 'string') return `row ${JSON.stringify(row.id)}`
+  return row.name
+}
+
+/** A denied row has no Loader entry yet. Boot preserves this refusal as the cause of a tree load failure. */
+class ProfileCompatibilityError extends /* plain-error: Preflight precedes the Loader's startup audit. */ Error {
+  constructor(readonly plugin: string, readonly reason: string) {
+    super(`strict startup: profile plugin ${plugin} is incompatible: ${reason}`)
+    this.name = 'ProfileCompatibilityError'
+  }
 }
 
 /** Denial reporter invoked once per denied row. */
@@ -112,6 +124,10 @@ function preflight(
     }
   }
   const deny = (row: EntryOptions, reason: string): void => {
+    // The startup audit skips disabled entries.
+    if (process.env.DSH_STRICT_STARTUP === '1') {
+      throw new ProfileCompatibilityError(rowLabel(row), reason)
+    }
     row.disabled = true
     if (row.group) row.group = false
     report(row, reason)
@@ -176,6 +192,7 @@ function preflight(
  * @param parentURL Root Include's resolution base.
  * @param binName Diagnostic prefix for a denied row; defaults to `dsh`.
  * @returns One prepared insertion patch for profiles, or the original patches for non-profile callers.
+ * @throws If `DSH_STRICT_STARTUP=1` and a composed profile row fails compatibility preflight.
  */
 export function prepareProfilePatches(
   ctx: Context, patches: PatchOptions[], parentURL: string, binName = 'dsh',

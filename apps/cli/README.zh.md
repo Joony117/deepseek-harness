@@ -36,9 +36,11 @@ profile 目录包含一个 `package.json`（记录树外插件依赖，以及 pr
 
 `dsh.profile.bundles` 中列出的组合包先从 dsh 安装目录解析，再从 profile 自身的 `node_modules` 解析；pnpm 会将树外插件安装到该目录。
 
-使用 `--dump-default-config` 和 `--dump-config` 可在不启动的情况下检查组合后的配置树。`--dump-config-schema` 会导入组合树中插件声明的 schema，并打印描述 entry 与 patch 的 JSON Schema，而不是配置值；检查不受信任的插件前，请阅读 [schema dump 的安全性与范围](reference/README.zh.md#config-schema-dump)。
+使用 `--dump-default-config` 和 `--dump-config` 可在不启动应用的情况下检查组合后的配置树。只有 `--dump-config` 接受 `--explain`。例如，`dsh --profile web --dump-config --explain` 会在 YAML 末尾以注释列出各层的应用顺序、顶层条目的变化和跳过 patch 的警告。这些警告会从 stderr 移到注释中，其他诊断的输出位置不变。
 
-层的确切优先级、flag、关闭行为、部署默认值和源码执行方式，以 [CLI 行为参考](reference/README.zh.md)为准。[启动与重载失败表](../../packages/boot/app-boot/README.zh.md#startup-and-reload-failures)对比 optional、required 插件启动失败与配置 HMR 的行为。
+`--dump-config-schema` 会导入组合树中插件声明的 schema，并打印描述 entry 与 patch 的 JSON Schema。检查不受信任的插件前，请阅读 [schema dump 的安全性与范围](reference/README.zh.md#config-schema-dump)。
+
+在启动进程的环境中设置 `DSH_STRICT_STARTUP=1` 后，如果兼容性检查拒绝插件行，或[启动审计](../../packages/boot/app-boot/README.zh.md#startup-and-reload-failures)发现失败或仍在等待服务的条目，应用就会终止启动。层的优先级、flag、关闭行为、部署默认值和源码执行方式见 [CLI 行为参考](reference/README.zh.md)。
 
 ## 可选覆盖层
 

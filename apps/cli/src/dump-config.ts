@@ -2,7 +2,7 @@
  * Config-dump entry for `dsh --profile <name> --dump-config`: compose the
  * profile's patch layers through the include plugin's patch algorithm without
  * booting or evaluating `!!js`, with one source layer per bundle, the
- * profile's own patch file, and each `--patch` overlay.
+ * profile and home patch files, and each `--patch` overlay.
  * @module @deepseek-ai/dsh/dump-config
  */
 
@@ -12,7 +12,9 @@ import {
   loadOptionalPatches,
   loadOverlayPatches,
   renderConfigDump,
+  renderConfigTrace,
   type ConfigDumpLayer,
+  type ConfigDumpTrace,
   type Profile,
 } from '@deepseek-ai/dsh-app-boot'
 import { homePatchPath, prepareProfile, PROFILE_ROOT_FILENAME } from './profile-boot.ts'
@@ -28,17 +30,27 @@ const NAME = 'dsh'
  * never parsed).
  * @param patches - `--patch` overlay paths, in argv order.
  * @param fromDefaultProfile - shipped template that replaces the profile before loading it.
+ * @param explain - append layer order, row changes and skipped-patch warnings as YAML comments.
  */
 export function runDumpConfig(
   profile: string,
   defaultOnly: boolean,
   patches: readonly string[],
   fromDefaultProfile?: string,
+  explain = false,
 ): void {
   const loaded = prepareProfile(profile, !defaultOnly, fromDefaultProfile)
   const layers = collectConfigDumpLayers(loaded, defaultOnly, patches)
   // The dump anchors on the same empty root file the boot includes.
-  process.stdout.write(renderConfigDump(NAME, join(loaded.dir, PROFILE_ROOT_FILENAME), layers))
+  const config = join(loaded.dir, PROFILE_ROOT_FILENAME)
+  if (!explain) {
+    process.stdout.write(renderConfigDump(NAME, config, layers))
+    return
+  }
+  // The trace includes skipped-patch warnings, so suppress their duplicate stderr lines.
+  const trace: ConfigDumpTrace = { base: '', layers: [], rows: [], unmatched: [] }
+  const dump = renderConfigDump(NAME, config, layers, () => {}, trace)
+  process.stdout.write(dump + renderConfigTrace(trace))
 }
 
 /**
@@ -46,7 +58,7 @@ export function runDumpConfig(
  * @param loaded - prepared profile and parsed bundle and profile patches.
  * @param defaultOnly - omit profile, home, and argv layers without reading their files.
  * @param patches - overlay paths relative to the invoking directory, in argv order.
- * @returns the labeled layers shared by YAML and schema dumps.
+ * @returns the labeled layers shared by YAML and schema dumps, with bundle layers marked for `--explain`.
  */
 export function collectConfigDumpLayers(
   loaded: Profile,
@@ -56,6 +68,7 @@ export function collectConfigDumpLayers(
   const layers: ConfigDumpLayer[] = loaded.layers.map(layer => ({
     label: layer.packageName,
     patches: layer.patches,
+    bundle: true,
   }))
   if (!defaultOnly) {
     if (existsSync(loaded.patchPath)) {

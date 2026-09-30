@@ -4,11 +4,11 @@ Reference material for bundle patches and preset plugin lists. Procedures live i
 
 ## Loader patch dialect
 
-A profile composes an ordered list of patch layers over the bundle entry lists. Each patch is a mapping:
+A profile starts with an empty entry list. It applies one layer per loaded bundle in manifest order, then the profile's `cordis.patch.yml`, then `$DSH_HOME/cordis.patch.yml`, then each `--patch` in command-line order. Each patch is a mapping.
 
-- `insert: [rows]` appends rows; with an `id` naming an existing `group: true` row, the rows are appended inside that group's `config` list.
-- A patch with an `id` and no `insert` targets the existing row with that id. Supplied fields replace the row's fields; `config` is replaced wholesale, never deep-merged, so restate every field the row needs. A truthy `name` asserts the existing plugin name rather than renaming it.
-- Non-insert patches without a nonempty `id`, and targets that match no row, are warned about and skipped.
+- `insert: [rows]` appends rows at the root. With an `id`, it appends to the named group's `config` list. A missing group or a target without `group: true` causes a warning and skips the insert.
+- A non-insert patch requires an existing `id` and never creates a row. The Loader skips the patch and warns if the id is empty, the target is absent (`patch: entry "<id>" not found`), or a truthy `name` differs from the target's plugin name.
+- The last successful override of each field wins. Setting only `disabled` preserves the previous `config`. Supplying `config` replaces the entire value, so include every setting the plugin needs. Replacing a group's entry list removes the old children from the index and lets later patches target the new children.
 
 A row has `id`, `name` (the plugin package specifier; inserted relative paths are anchored beside their patch file), optional `config`, and optional `disabled`, `inject`, `intercept`, and `isolate`.
 
@@ -18,6 +18,8 @@ A row has `id`, `name` (the plugin package specifier; inserted relative paths ar
 - `isolate` maps service names to `true` or a realm label; a preset plugin that provides a service isolates the provider and all consumers together. Scope controls contributions and event visibility; `isolate` controls service instances.
 
 `plugin_manager` `list_plugins`, or **Plugins** without it, reports each row's `enabled` flag and `fiberPhase`; `set_plugin` and `set_bundle` answer `overridden` when a higher-priority layer wins.
+
+Use `dsh --profile <name> --dump-config --explain` to inspect composition before app arguments are evaluated or plugins activate. YAML comments show layer order, overlay insertions, changes to top-level rows, counts of unchanged base and bundle rows, and skipped-patch warnings. Each chain starts with the row's origin and lists layers that changed its serialized value. A child change appears on its parent group. Identical restatements and changes undone within one layer add no step.
 
 ## Installable plugin packages
 

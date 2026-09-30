@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { inspect } from 'node:util'
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import {
@@ -13,6 +13,11 @@ import {
 } from '../src/index.ts'
 
 const NAME = 'dsh-test-bin'
+
+beforeEach(() => {
+  vi.stubEnv('DSH_STRICT_STARTUP', undefined)
+  return () => { vi.unstubAllEnvs() }
+})
 
 const tempRoots: string[] = []
 afterAll(() => {
@@ -784,7 +789,8 @@ describe('auditStartupEntries', () => {
     await: error === undefined ? async () => undefined : async () => { throw error },
   })
 
-  it('ignores active, disabled, and absent required entries', async () => {
+  it.each([undefined, '1'])('ignores active, disabled, and absent required entries with DSH_STRICT_STARTUP=%s', async (strict) => {
+    vi.stubEnv('DSH_STRICT_STARTUP', strict)
     const warn = vi.fn()
     await expect(auditStartupEntries(ctxWith([]), NAME, warn)).resolves.toBeUndefined()
     for (const disabled of [false, true]) {
@@ -797,7 +803,8 @@ describe('auditStartupEntries', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 
-  it('warns once for optional import, apply, and dependency failures', async () => {
+  it.each([undefined, '0', 'true'])('warns once for optional failures with DSH_STRICT_STARTUP=%s', async (strict) => {
+    vi.stubEnv('DSH_STRICT_STARTUP', strict)
     const warn = vi.fn()
     const original = new Error('todo apply failure')
     await auditStartupEntries(ctxWith([
@@ -816,6 +823,29 @@ describe('auditStartupEntries', () => {
       'waiting-tool (./waiting.mjs): pending (waiting for service: missing)',
       '',
     ].join('\n'))
+  })
+
+  it('requires each failed, pending and rejected row under DSH_STRICT_STARTUP=1', async () => {
+    vi.stubEnv('DSH_STRICT_STARTUP', '1')
+    const warn = vi.fn()
+    const ctx = ctxWith([
+      { fiber: fiber(3, new Error('todo apply failure')), options: { id: 'tool-todo', name: './todo.mjs' } },
+      { fiber: fiber(0, undefined, { missing: {} }), options: { id: 'waiting', name: './waiting.mjs' } },
+      { disabled: true, options: { id: 'off', name: './disabled.mjs' } },
+    ], [null, { name: 7 }])
+    const error = await auditStartupEntries(ctx, NAME, warn).catch((cause: unknown) => cause)
+    expect(error).toBeInstanceOf(StartupError)
+    expect(error).toMatchObject({
+      message: expect.stringContaining('startup failed: 4 required plugins did not activate'),
+      entries: [
+        { id: 'tool-todo', required: true, fiberState: 3 },
+        { id: 'waiting', required: true, outcome: { kind: 'pending', missing: ['missing'] } },
+        { id: '(no id)', module: 'undefined', required: true, fiberState: undefined },
+        { id: '(no id)', module: '7', required: true, fiberState: undefined },
+      ],
+    })
+    expect(error).toHaveProperty('message', expect.stringContaining('  tool-todo (required)\n    Package: ./todo.mjs'))
+    expect(warn).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -1059,6 +1089,20 @@ describe('loadOverlayPatches', () => {
 })
 
 describe('boot', () => {
+  it('disposes the startup tree after an optional import fails in strict mode', async () => {
+    vi.stubEnv('DSH_STRICT_STARTUP', '1')
+    const config = join(tmp(), 'cordis.yml')
+    writeFileSync(config, '- id: tool-todo\n  name: ./missing.mjs\n')
+    const disposed = vi.fn()
+    await expect(boot(NAME, config, [], (ctx) => {
+      ctx.effect(() => disposed)
+    })).rejects.toMatchObject({
+      message: expect.stringContaining('tool-todo (required)'),
+      startup: { configurationPath: config },
+    })
+    expect(disposed).toHaveBeenCalledOnce()
+  })
+
   it('retains import errors and inactive-entry metadata after disposing the startup tree', async () => {
     const dir = tmp()
     const config = join(dir, 'cordis.yml')

@@ -6,13 +6,18 @@ import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { parseEntryYaml, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   PROFILE_COMPATIBILITY_FILENAME, PluginPackages, boot, createRuntimeResolution, getDshRuntimeVersion,
   loadProfileDirectory, prepareProfileEntries, prepareProfilePatches, recomposeProfile, type ProfileContext,
 } from '../src/index.ts'
 
 const runtime = getDshRuntimeVersion()
+
+beforeEach(() => {
+  vi.stubEnv('DSH_STRICT_STARTUP', undefined)
+  return () => { vi.unstubAllEnvs() }
+})
 
 function fixture() {
   const temporary = mkdtempSync(join(tmpdir(), 'dsh-preflight-'))
@@ -302,12 +307,57 @@ describe('manifest resolution', () => {
     ])
   })
 
-  it('denies a group-shaped row and clears its group flag', () => {
+  it('rejects an incompatible row in strict mode until its exact version and runtime are exempted', () => {
+    vi.stubEnv('DSH_STRICT_STARTUP', '1')
+    const f = fixture()
+    f.plugin('denied-plugin', { peer: '^9.0.0' })
+    const base = pathToFileURL(f.dir).href + '/'
+    const rows = [{ id: 'row', name: 'denied-plugin' }]
+    const ctx = context(f)
+    const disabled = [{ id: 'off', name: 'denied-plugin', disabled: true }]
+    expect(prepareProfileEntries(ctx, disabled, base)).toEqual(disabled)
+    f.exemptions({ 'denied-plugin@1.0.0': ['9.9.9'], 'denied-plugin@2.0.0': [runtime] })
+    expect(() => prepareProfileEntries(ctx, rows, base))
+      .toThrow(/^strict startup: profile plugin row "row" is incompatible: Plugin denied-plugin@1\.0\.0 /)
+    expect(f.warnings).toEqual([])
+    f.exemptions({ 'denied-plugin@1.0.0': [runtime] })
+    expect(prepareProfileEntries(ctx, rows, base)).toEqual([{ id: 'row', name: 'denied-plugin' }])
+  })
+
+  it('refuses an incompatible preset row without an id in strict mode', () => {
+    vi.stubEnv('DSH_STRICT_STARTUP', '1')
+    const f = fixture()
+    f.plugin('denied-plugin', { peer: '^9.0.0' })
+    const rows = [{ name: 'denied-plugin' } as EntryOptions]
+    expect(() => prepareProfileEntries(context(f), rows, pathToFileURL(f.dir).href + '/'))
+      .toThrow(/^strict startup: profile plugin denied-plugin is incompatible:/)
+    expect(f.warnings).toEqual([])
+  })
+
+  it('aborts strict boot before importing a denied plugin in a nested Include', async () => {
+    vi.stubEnv('DSH_STRICT_STARTUP', '1')
+    const f = fixture()
+    f.plugin('denied-plugin', { peer: '^9.0.0' })
+    const path = join(f.dir, 'nested.yml')
+    writeFileSync(path, '- id: nested\n  name: denied-plugin\n')
+    const include = { id: 'include', name: 'cordis:include', config: { path: pathToFileURL(path).href } }
+    const group = { id: 'group', name: 'cordis:group', group: true, config: [include] }
+    await expect(f.run([{ insert: [group] }])).rejects.toMatchObject({
+      message: expect.stringContaining('preflight: plugin tree failed to load: strict startup:'),
+      cause: { name: 'ProfileCompatibilityError', plugin: 'row "nested"', reason: expect.stringContaining('denied-plugin@1.0.0') },
+    })
+    expect(existsSync(join(f.dir, 'effects'))).toBe(false)
+    expect(f.warnings.join('\n')).not.toContain('disabling profile plugin')
+  })
+
+  it.each([undefined, '0', 'true'])('disables a denied group and clears its group flag with DSH_STRICT_STARTUP=%s', (strict) => {
+    vi.stubEnv('DSH_STRICT_STARTUP', strict)
     const f = fixture()
     f.plugin('denied-plugin', { peer: '^9.0.0' })
     const rows = prepareProfileEntries(context(f), [{ id: 'row', name: 'denied-plugin', group: true, config: [] }],
       pathToFileURL(f.dir).href + '/')
     expect(rows[0]).toMatchObject({ disabled: true, group: false })
+    expect(f.warnings).toEqual([expect.stringContaining('dsh: disabling profile plugin row "row":')])
   })
 
   it('ignores a native Include whose path is not a literal YAML or JSON file', () => {
