@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { MemorySessionDataService, createUnpublishedSession } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { type ToolCallId , createMessage, createToolResultMessage } from '@deepseek-ai/dsh-llm'
+import { type ToolCallId, createMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import {
   type SessionId,
@@ -50,6 +50,18 @@ new PersistedSessionDataService(METER_CTX)
 new SessionProjectionRegistry(METER_CTX)
 const METER = new TokenMeter(METER_CTX)
 
+function reply(session: Session, turn: number, step: number, content: ContentBlock[]): void {
+  session.append('step/start', { turn, step })
+  session.append('assistant/message', {
+    turn, step, stream: [],
+    message: createMessage({
+      role: 'assistant', content,
+      source: { kind: 'model', provider: MODEL, model: MODEL },
+    }),
+  }, { surfaceOp: 'append' })
+  session.append('step/end', { turn, step })
+}
+
 function appendToolStep(
   session: Session,
   turn: number,
@@ -83,6 +95,7 @@ function appendToolStep(
     ...extra,
   }, { surfaceOp: 'append' })
   session.append('step/end', { turn, step: 1 })
+  reply(session, turn, 2, [{ type: 'text', text: 'Result processed.' }])
   session.append('turn/end', { turn, reason: { kind: 'completed' } })
   return result.seq
 }
@@ -205,6 +218,72 @@ describe('ToolResultPruner content transform', () => {
 })
 
 describe('ToolResultPruner session transaction', () => {
+  async function pendingResults() {
+    const ctx = serviceContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('pending') })
+    appendToolStep(session, 1, 'old', [{ type: 'text', text: 'old'.repeat(100) }])
+    const calls = ['first', 'second'].map(id => brandString<ToolCallId>(id))
+    session.append('turn/start', { turn: 2 })
+    session.append('step/start', { turn: 2, step: 1 })
+    session.append('assistant/message', {
+      turn: 2, step: 1, stream: [],
+      message: createMessage({
+        role: 'assistant',
+        content: calls.map(id => ({ type: 'tool-call', id, name: 'read', arguments: '{}' })),
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    for (const callId of calls) {
+      session.append('tool/call', { turn: 2, step: 1, callId, name: 'read', arguments: '{}' })
+      session.append('tool/result', {
+        turn: 2, step: 1,
+        message: createToolResultMessage({
+          callId, isError: callId === calls[1],
+          content: [{ type: 'text', text: `${'a'.repeat(60)} evidence-${callId} ${'b'.repeat(60)}` }],
+        }),
+        ...callId === calls[1] ? { error: { name: 'ReadError', code: 'READ_FAILED' } } : {},
+      }, { surfaceOp: 'append' })
+    }
+    session.append('step/end', { turn: 2, step: 1 })
+    return { ctx, session, calls, pruner: service(SMALL, ctx) }
+  }
+
+  it('keeps parallel results across attempts, empty replies, new input and replay until a visible reply', async () => {
+    const { ctx, session, calls, pruner } = await pendingResults()
+    const pending = session.deriveMessages().slice(-2)
+    session.append('step/start', { turn: 2, step: 2 })
+    session.append('assistant/attempt', { turn: 2, step: 2, stream: [] })
+    session.append('step/end', { turn: 2, step: 2 })
+    reply(session, 2, 3, [])
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'Continue.' }],
+    }), { surfaceOp: 'append' })
+    expect(pruner.pruneSession(session).pruned.map(entry => entry.callId)).toEqual(['old'])
+    expect(session.deriveMessages().slice(-3, -1)).toEqual(pending)
+    const resumed = await createUnpublishedSession(ctx, { id: session.id, seed: await session.readEvents() })
+    expect(pruner.pruneSession(resumed)).toEqual({ pruned: [], charsRemoved: 0 })
+    reply(resumed, 2, 4, [{ type: 'text', text: 'Read both results.' }])
+    expect(pruner.pruneSession(resumed).pruned.map(entry => entry.callId)).toEqual(calls)
+    expect(pruner.pruneSession(resumed).pruned).toEqual([])
+  })
+
+  it('uses surface order when a consumed result was rewritten after its reader', async () => {
+    const ctx = serviceContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('rewritten') })
+    appendToolStep(session, 1, 'old', [{ type: 'text', text: 'x'.repeat(200) }])
+    const first = service({ thresholdChars: 100, headChars: 30, tailChars: 30 }, ctx).pruneSession(session)
+    expect(first.pruned).toHaveLength(1)
+    expect(service().pruneSession(session).pruned[0]?.originalSeq).toBe(first.pruned[0]?.replacementSeq)
+  })
+
+  it('allows the explicit overflow pass to trim unread results once', async () => {
+    const { session, calls, pruner } = await pendingResults()
+    expect(pruner.pruneSession(session).pruned.map(entry => entry.callId)).toEqual(['old'])
+    expect(pruner.pruneSession(session, 'context-overflow').pruned.map(entry => entry.callId)).toEqual(calls)
+    expect(pruner.pruneSession(session, 'context-overflow')).toEqual({ pruned: [], charsRemoved: 0 })
+    expect(JSON.stringify(await session.readEvents())).toContain('evidence-second')
+  })
+
   it('prunes a stable snapshot, preserves all data, and cites the replaced result', async () => {
     const ctx = serviceContext()
     const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('preserve') })

@@ -52,6 +52,7 @@ const PRUNE_MARKER_CHARS = 39
 const POLICY_CONFIG_KEYS = [
   'thresholdRatio',
   'headroomTokens',
+  'appendOnly',
   'retainTail',
   'retainRatio',
   'retainTokens',
@@ -149,6 +150,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
   return deepFreeze({
     thresholdRatio,
     headroomTokens,
+    ...config.appendOnly === undefined ? {} : { appendOnly: config.appendOnly },
     retainTail,
     ...retention,
     quoteRatio: config.quoteRatio ?? DEFAULT_QUOTE_RATIO,
@@ -188,6 +190,7 @@ export function resolveTargetPolicy(
     target: { provider: target.provider, model: target.model },
     thresholdRatio: override?.thresholdRatio ?? config.thresholdRatio,
     headroomTokens: override?.headroomTokens ?? config.headroomTokens,
+    appendOnly: override?.appendOnly ?? config.appendOnly ?? false,
     retainTail: override?.retainTail ?? config.retainTail,
     ...resolveRetention(override ?? {}, inheritedRetention),
     quoteRatio: override?.quoteRatio ?? config.quoteRatio,
@@ -292,6 +295,7 @@ export function resolveCompactSpec(
   return deepFreeze({
     target: { ...policy.target },
     contextWindow,
+    appendOnly: policy.appendOnly,
     retainTail: policy.retainTail,
     thresholdRatio: policy.thresholdRatio,
     thresholdTokens,
@@ -399,6 +403,7 @@ function validatePolicy(
 ): void {
   const thresholdRatio = config.thresholdRatio
   const headroomTokens = config.headroomTokens
+  const appendOnly = config.appendOnly
   const retainTail = config.retainTail
   const retainRatio = config.retainRatio
   const retainTokens = config.retainTokens
@@ -414,6 +419,7 @@ function validatePolicy(
   const maxOverflowRetries = config.maxOverflowRetries
   if (thresholdRatio !== undefined) assertRatio(`${name}.thresholdRatio`, thresholdRatio)
   if (headroomTokens !== undefined) assertNonNegativeInteger(`${name}.headroomTokens`, headroomTokens)
+  if (appendOnly !== undefined) assertBoolean(`${name}.appendOnly`, appendOnly)
   if (retainTail !== undefined) assertBoolean(`${name}.retainTail`, retainTail)
   if (retainRatio !== undefined) assertRatio(`${name}.retainRatio`, retainRatio)
   if (retainTokens !== undefined) assertNonNegativeInteger(`${name}.retainTokens`, retainTokens)

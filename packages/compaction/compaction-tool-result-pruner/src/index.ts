@@ -128,25 +128,32 @@ export class ToolResultPruner extends Service {
   }
 
   /**
-   * Prune every over-budget tool result from one stable current-surface snapshot.
+   * Prune over-budget tool results followed by a request-visible assistant reply
+   * in one stable snapshot of the current surface.
    * Each replacement preserves the complete event data except for `content`,
    * cites the shadowed node so replay can recover the replacement input, and is
    * immediately preceded by a `compaction/prune` shadow-price event pricing the
    * shadowed node through the injected token meter, so pure consumers can
    * subtract it without per-node state.
    * @param session - session whose current surface is rewritten.
+   * @param mode - `context-overflow` also permits trimming unread results when the request cannot fit.
    * @returns landed replacements and aggregate Unicode-code-point savings.
    * @throws when the session rejects a replacement; replacements committed
    * earlier in the pass remain durable.
    */
-  pruneSession(session: Session): PruneResult {
+  pruneSession(session: Session, mode: 'consumed' | 'context-overflow' = 'consumed'): PruneResult {
     const candidates: SnapshotCandidate[] = []
+    let consumed = 0
     for (const seq of [...session.surface.nodes]) {
       // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       const event = session.eventAt(seq)
       /* v8 ignore next -- surface seqs are validated contiguous log references. */
       if (event?.type === 'tool/result') candidates.push({ seq, event })
+      if (event?.type === 'assistant/message' && session.deriveEventMessage(event) !== null) {
+        consumed = candidates.length
+      }
     }
+    if (mode !== 'context-overflow') candidates.length = consumed
 
     const pruned: PrunedEntry[] = []
     let charsRemoved = 0

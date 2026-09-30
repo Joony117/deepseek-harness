@@ -1,0 +1,25 @@
+# Keep the priced history independent of the temporary workspace path.
+- id: working-directory-context
+  disabled: true
+
+- id: agent-instructions
+  disabled: true
+
+- id: compaction-basic
+  name: '@deepseek-ai/dsh-compaction-basic'
+  config:
+    appendOnly: true
+    thresholdRatio: 0.04
+    retainTail: true
+    retainTokens: 20
+    maxTokens: 64
+
+- id: tool-result-pruner
+  config:
+    thresholdChars: 100
+    headChars: 20
+    tailChars: 20
+
+- id: tool-fs
+  config:
+    applyPatch: false

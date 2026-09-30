@@ -4,14 +4,20 @@
  * @module @deepseek-ai/dsh-compaction-basic
  */
 
+import { randomUUID } from 'node:crypto'
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
+import { z as schema } from 'zod'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
-import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, errorChain } from '@deepseek-ai/dsh-llm'
-import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
+import type { EpochHeader, Session, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { ProjectionDefinition, ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, errorChain } from '@deepseek-ai/dsh-llm'
+import type { LlmCallConfig, RequestUserInput } from '@deepseek-ai/dsh-llm'
+import type { TokenMeasurement } from '@deepseek-ai/dsh-token-meter'
+import { estimateContent, estimateToolsTokens, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandId } from '@deepseek-ai/dsh-commands/types'
@@ -31,13 +37,59 @@ import {
   compactSurfaceRegion,
   selectCompactableRange,
 } from './region.ts'
-import { isSummaryInputFailure, isSummarySizeFailure, summarizeWithLlm } from './summarizer.ts'
+import { fittedOutputCap } from './output-cap.ts'
+import { isSummaryInputFailure, isSummarySizeFailure, summarizeWithLlm, summaryReservationTokens } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult, SummaryRoute } from './summarizer.ts'
 import type {
   BasicCompactionConfig,
   ModelCompactPolicyConfig,
+  ResolvedCompactSpec,
   ResolvedConfig,
 } from './types.ts'
+
+const automaticStateSchema = schema.object({
+  turn: schema.number().int().nullable(),
+  turnStart: schema.number().int(),
+  active: schema.string().nullable(),
+  overlap: schema.boolean(),
+  lastFailure: schema.number().int(),
+}).strict()
+type AutomaticState = schema.infer<typeof automaticStateSchema>
+
+/** An automatic failure can close only a new pair in the turn where the attempt began. */
+const automaticState = {
+  key: 'compactionAutomaticState',
+  stateVersion: 1,
+  stateSchema: automaticStateSchema,
+  init: () => ({ turn: null, turnStart: -1, active: null, overlap: false, lastFailure: -1 }),
+  apply: (state, event) => {
+    switch (event.type) {
+      case 'turn/start':
+        return { ...state, turn: event.data.turn, turnStart: event.seq }
+      case 'turn/end':
+        return { ...state, turn: null }
+      case 'session/end-seed':
+        return { ...state, active: null, overlap: false }
+      case 'compaction/start':
+        // Overlapping starts violate the single-owner lock. Only the next seed can release it safely.
+        return { ...state, active: event.data.compactionId, overlap: state.active !== null }
+      case 'compaction/end':
+        return {
+          ...state,
+          active: !state.overlap && event.data.compactionId === state.active ? null : state.active,
+          lastFailure: event.data.error === undefined ? state.lastFailure : event.seq,
+        }
+      default:
+        // Other session events do not affect turn ownership or compaction markers.
+        return state
+    }
+  },
+} satisfies ProjectionDefinition<'compactionAutomaticState', AutomaticState>
+
+function cancelled(error: unknown, signal?: AbortSignal): boolean {
+  return signal?.aborted === true || (error instanceof Error && error.name === 'AbortError')
+    || (error instanceof HarnessError && error.code === 'ABORTED')
+}
 
 export type {
   BasicCompactionConfig,
@@ -102,10 +154,53 @@ function conversationTarget(
   return completeRoute(answered ?? undefined) ?? routedTarget(agent.session) ?? completeRoute(agent.options)
 }
 
+/** Price snapshot for the first summary of an opted-in step-pressure transaction. */
+interface AppendOnlyPressure {
+  readonly spec: ResolvedCompactSpec
+  readonly measurement: TokenMeasurement
+}
+
+/** Only the opening marker may have been appended since the pressure measurement. */
+function appendOnlyInput(
+  input: SummarizationInput,
+  session: Session,
+  target: SummaryRoute,
+  { spec, measurement }: AppendOnlyPressure,
+): SummarizationInput {
+  if (session.seq !== measurement.logRevision + 1
+    || target.provider !== spec.target.provider || target.model !== spec.target.model
+    || spec.summarizationProvider.length > 0 || input.contentRetry?.used === true) return input
+
+  // The retained suffix must be entirely answered. Quoted dialogue is already part of the priced surface.
+  const answered = selectCompactableRange(session, measurement, 0, true)
+  if (answered === null || answered.end !== session.surface.nodes.at(-1)) return input
+  const surface = session.deriveMessages()
+  const retained = surface.length - input.messages.length
+  if (retained <= 0 || surface.at(-1)?.role !== 'assistant'
+    || input.messages.some((message, index) => message !== surface[index])) return input
+
+  // The suffix is exactly the messages after the shadowed range at compaction/start.
+  // The directive joins this user turn, leaving every original message intact.
+  const scope: RequestUserInput = {
+    role: 'user',
+    content: [{
+      type: 'text',
+      text: `The last ${retained} messages preceding this instruction will remain verbatim. `
+        + 'Use them only as context. Summarize the earlier messages and exclude the retained messages.\n\n',
+    }],
+  }
+  const surfaceTokens = estimateToolsTokens(session.requestHeader()) + measurement.surfaceTokens
+  const inputTokens = Math.max(measurement.totalTokens, surfaceTokens) + estimateContent(scope.content) + ROLE_OVERHEAD
+  const cap = fittedOutputCap(spec.maxTokens, spec.contextWindow, inputTokens + summaryReservationTokens())
+  if (cap < spec.minSummaryTokens) return input
+  return { ...input, messages: [...surface, scope], inputTokens }
+}
+
 /** Schemas of the policy fields shared by the default policy and exact model overrides. */
 const policySchemas = {
   thresholdRatio: z.number(),
   headroomTokens: z.number().step(1).min(0),
+  appendOnly: z.boolean(),
   retainTail: z.boolean(),
   retainRatio: z.number(),
   retainTokens: z.number().step(1).min(0),
@@ -160,17 +255,51 @@ export class BasicCompactionEngine extends CompactionEngine {
   private readonly pressureFailures = new WeakMap<Agent, { target: string; count: number }>()
   /** Registered at construction; `summarize()` awaits it, so no read precedes readiness. */
   private readonly answeredRoute: Promise<ProjectionHandle<AnsweredRoute>>
+  private readonly automatic?: Promise<ProjectionHandle<AutomaticState>>
 
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
     super(ctx)
     this.config = resolveConfig(config)
     this.answeredRoute = this.ctx.sessionProjections.register(answeredRouteProjectionDefinition)
-    if (this.config.auto) this._registerAutomaticCompaction()
+    if (this.config.auto) {
+      this.automatic = this.ctx.sessionProjections.register(automaticState)
+      this._registerAutomaticCompaction()
+    }
   }
 
-  /** Fail plugin activation when the answered-route projection cannot register. */
+  /** Fail plugin activation when a required projection cannot register. */
   protected async [Service.init](): Promise<void> {
-    await this.answeredRoute
+    await Promise.all([this.answeredRoute, this.automatic])
+  }
+
+  private report(level: 'info' | 'warn', message: string): void {
+    try {
+      this.ctx.logger[level](message)
+    } catch (loggingError: unknown) {
+      // A diagnostic sink cannot decide step admission or overflow recovery.
+      void loggingError
+    }
+  }
+
+  /** Fill a missing lifecycle without competing with the region's single close attempt. */
+  private async recordAutomaticFailure(
+    session: Session,
+    from: SessionLogOffset,
+    trigger: 'step pressure' | 'context overflow recovery',
+    error: unknown,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.automatic === undefined || error instanceof TargetPressureConfigError || cancelled(error, signal)) return
+    try {
+      const handle = await this.automatic
+      const { turn, turnStart, active, lastFailure } = handle.stateOf(session)
+      if (signal.aborted || turn === null || turnStart >= from || active !== null || lastFailure >= from) return
+      const lifecycle = { compactionId: brandString<CompactionId>(randomUUID()), turn }
+      const close = { ...lifecycle, error: `automatic compaction (${trigger}) failed: ${errorChain(error)}` }
+      session.append([['compaction/start', lifecycle], ['compaction/end', close]])
+    } catch (reportError: unknown) {
+      this.report('warn', `could not record automatic compaction failure: ${errorChain(reportError)}`)
+    }
   }
 
   /**
@@ -182,7 +311,7 @@ export class BasicCompactionEngine extends CompactionEngine {
   private _registerAutomaticCompaction(): void {
     const { ctx } = this
     const logResult = (result: CompactionResult, trigger: string): void => {
-      ctx.logger.info(
+      this.report('info',
         `compaction (${trigger}): shadowed ${result.shadowedSeqs.length} surface nodes `
         + `(seqs ${result.shadowedRange.start}-${result.shadowedRange.end}, `
         + `~${result.shadowedTokenCount} tokens)`,
@@ -214,17 +343,21 @@ export class BasicCompactionEngine extends CompactionEngine {
         }
         return next()
       }
+      const from = agent.session.seq
+      let result: CompactionResult | null
       try {
-        const result = await this.compactIfNeeded(agent, 'pressure', signal)
-        if (result !== null) logResult(result, 'step pressure')
+        result = await this.compactIfNeeded(agent, 'pressure', signal)
       } catch (error: unknown) {
         if (error instanceof TargetPressureConfigError) {
           if (this.warnedPressureConfigTargets.has(error.targetKey)) return next()
           this.warnedPressureConfigTargets.add(error.targetKey)
+        } else {
+          await this.recordAutomaticFailure(agent.session, from, 'step pressure', error, signal)
         }
-        const message = error instanceof Error ? error.message : String(error)
-        ctx.logger.warn(`step compaction failed: ${message}; continuing the turn`)
+        this.report('warn', `step compaction failed: ${errorChain(error)}; continuing the turn`)
+        return next()
       }
+      if (result !== null) logResult(result, 'step pressure')
       return next()
     })
     ctx.on('agent/status', ({ agent, status }) => {
@@ -258,24 +391,26 @@ export class BasicCompactionEngine extends CompactionEngine {
       // Resolves whether the compaction replaced the surface the retry is built from.
       const recover = async (): Promise<boolean> => {
         const generation = agent.session.surface.replaceGeneration
+        const from = agent.session.seq
         let result: CompactionResult | null
         try {
           result = await this.compactIfNeeded(agent, 'context-overflow', signal)
         } catch (recoveryError: unknown) {
-          const message = recoveryError instanceof Error ? recoveryError.message : String(recoveryError)
+          await this.recordAutomaticFailure(agent.session, from, 'context overflow recovery', recoveryError, signal)
+          const message = errorChain(recoveryError)
           // A model-free prune can land before later summary work fails. That
           // durable reduction is sufficient retry proof; do not discard it just
           // because the optional second phase threw. Cancellation still wins.
-          if (!signal.aborted && agent.session.surface.replaceGeneration > generation) {
-            ctx.logger.warn(
+          if (!cancelled(recoveryError, signal) && agent.session.surface.replaceGeneration > generation) {
+            this.report('warn',
               `context-overflow compaction failed after durable surface progress: ${message}; `
               + 'retrying from the replacement surface',
             )
             return true
           }
           const unrecovered = cut ? 'sending the request again unchanged' : 'preserving the original request error'
-          ctx.logger.warn(
-            `context-overflow compaction failed: ${message}; ${signal.aborted
+          this.report('warn',
+            `context-overflow compaction failed: ${message}; ${cancelled(recoveryError, signal)
               ? 'cancellation prevents retry'
               : unrecovered}`,
           )
@@ -313,26 +448,43 @@ export class BasicCompactionEngine extends CompactionEngine {
    * @param input - replayed conversation prefix (system, tools, and leading messages) to condense.
    * @param agent - supplies the session history, fallback model, and session id.
    * @param signal - optional cancellation forwarded to the adapter.
+   * @param pressure - original measurement on the first eligible step-pressure request.
    * @returns safe text summary blocks and the exact auxiliary call envelope and output.
    */
   protected async summarize(
     input: SummarizationInput,
     agent: Agent,
     signal?: AbortSignal,
+    pressure?: AppendOnlyPressure,
   ): Promise<SummaryResult> {
     const target = conversationTarget(agent, (await this.answeredRoute).stateOf(agent.session))
     const config = target === undefined
       ? this.config
       : resolveTargetPolicy(this.config, target)
     try {
+      if (pressure !== undefined && target !== undefined) {
+        const expanded = appendOnlyInput(input, agent.session, target, pressure)
+        if (expanded !== input) {
+          try {
+            return await summarizeWithLlm(this.ctx, config, expanded, agent, target, signal)
+          } catch (error: unknown) {
+            signal?.throwIfAborted()
+            // A concurrent edit must pass the region's stability check before any more calls.
+            if (agent.session.seq !== pressure.measurement.logRevision + 1) throw error
+            // Retry the selected region before asking it to omit, shorten or offload any input.
+            const offload = error instanceof LlmError && error.code === IMAGE_OFFLOAD_REQUIRED_CODE
+            if (!isSummarySizeFailure(error) && !offload) throw error
+          }
+        }
+      }
       return await summarizeWithLlm(this.ctx, config, input, agent, target, signal)
     } catch (error: unknown) {
-      if (signal?.aborted === true || target === undefined
+      if (cancelled(error, signal) || target === undefined
         || config.summarizationProvider.length > 0 || isSummaryInputFailure(error)) throw error
       const selected = completeRoute(agent.model.current())
       if (selected === undefined
         || (selected.provider === target.provider && selected.model === target.model)) throw error
-      this.ctx.logger.warn(
+      this.report('warn',
         `compaction summary on ${target.provider}/${target.model} failed: ${errorChain(error)}; `
         + `retrying on the selected model ${selected.provider}/${selected.model}`,
       )
@@ -363,10 +515,12 @@ export class BasicCompactionEngine extends CompactionEngine {
       case 'pressure':
         return this.compactStepPressure(agent, header, signal)
       case 'context-overflow': {
-        this.ctx.get('toolResultPruner')?.pruneSession(agent.session)
+        signal.throwIfAborted()
+        this.ctx.get('toolResultPruner')?.pruneSession(agent.session, 'context-overflow')
         const measurement = this.ctx.tokenMeter.measure(agent.session)
         const range = selectCompactableRange(agent.session, measurement, 0, false)
         if (range === null) return null
+        signal.throwIfAborted()
         return this.compactRegion(range.start, range.end, agent, signal)
       }
       /* v8 ignore next -- closed-union exhaustiveness guard */
@@ -378,9 +532,9 @@ export class BasicCompactionEngine extends CompactionEngine {
   /**
    * Step-boundary pressure on the routed model. After `maxPressureFailures`
    * consecutive failures, or one failure because the summary request does not
-   * fit the context window, the check is skipped until a compaction commits
-   * or the route changes. A failed attempt counts even when its own compaction
-   * committed.
+   * fit the context window, the check pauses for this route. A committed
+   * manual or overflow compaction releases the pause. Switch probes leave
+   * it alone. A failed attempt counts even when its own compaction committed.
    */
   private async compactStepPressure(
     agent: Agent,
@@ -395,12 +549,12 @@ export class BasicCompactionEngine extends CompactionEngine {
     try {
       return await this.compactPressure(agent, header, signal, false)
     } catch (error: unknown) {
-      if (!(error instanceof TargetPressureConfigError) && !signal.aborted) {
+      if (!(error instanceof TargetPressureConfigError) && !cancelled(error, signal)) {
         const tooLarge = isSummarySizeFailure(error)
         const count = tooLarge ? maxFailures : failures + 1
         this.pressureFailures.set(agent, { target, count })
         if (count >= maxFailures) {
-          this.ctx.logger.warn(
+          this.report('warn',
             `step compaction is paused ${tooLarge
               ? 'because the summary request does not fit the context window'
               : `after ${count} consecutive failures`} `
@@ -427,6 +581,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     const meter = this.ctx.tokenMeter
     let measurement = meter.measure(agent.session, header)
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    signal.throwIfAborted()
     assertNoActiveCompaction(agent.session, 'automatic pressure compaction')
     const targetKey = `${target.provider}/${target.model}`
     if (info.context === undefined) {
@@ -451,7 +606,10 @@ export class BasicCompactionEngine extends CompactionEngine {
         + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
       )
     }
-    const result = await this.compactRange(
+    const expand = !requireBelowThreshold && spec.retainTokens > 0 && (spec.appendOnly || info.promptCache === 'append-only')
+    const result = await compactSurfaceRegion(
+      this.regionDependencies(expand ? { spec, measurement } : undefined),
+      agent.session,
       range.start,
       range.end,
       agent,
@@ -467,6 +625,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       },
       signal,
     )
+    if (!requireBelowThreshold) this.pressureFailures.delete(agent)
     measurement = meter.measure(agent.session, header)
     if (measurement.totalTokens < spec.thresholdTokens) return result
 
@@ -602,11 +761,16 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /** Bind the effective token meter and dynamically dispatched summarizer hook. */
-  private regionDependencies(): Parameters<typeof compactSurfaceRegion>[0] {
+  private regionDependencies(pressure?: AppendOnlyPressure): Parameters<typeof compactSurfaceRegion>[0] {
     return {
       meter: this.ctx.tokenMeter,
       fileText: ref => this.ctx.llm.fileRequestText(ref),
-      summarize: (input, owner, abort) => this.summarize(input, owner, abort),
+      summarize: (input, owner, abort) => {
+        // A rebuilt input belongs to region recovery, even when it has the same message count.
+        const first = pressure
+        pressure = undefined
+        return this.summarize(input, owner, abort, first)
+      },
       recover: (error, agent, sourceEventSeqs, signal) => this.ctx.waterfall('compaction/summary-error', {
         session: agent.session,
         sourceEventSeqs,

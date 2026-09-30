@@ -19,6 +19,11 @@ export interface CompactionPolicyConfig {
   /** Tokens of the context window the pressure trigger keeps free. Non-negative integer; defaults to `32768`. */
   headroomTokens?: number
   /**
+   * Let step pressure extend the summary request through an already answered tail on the same model
+   * when the full prefix fits. Defaults to false. A route declaring an append-only cache also opts in.
+   */
+  appendOnly?: boolean
+  /**
    * `true` keeps the newest messages after the checkpoint; `false` records the newest messages and tool calls in
    * the checkpoint as text. Defaults to `false`.
    */
@@ -68,8 +73,9 @@ export interface CompactionPolicyConfig {
   summaryToolResultLimits?: Partial<ToolResultLimits>
   /**
    * Consecutive failed step-boundary compactions on one routed model before steps stop requesting summaries; one
-   * failure because the summary request does not fit the context window stops them at once. A committed compaction
-   * or a model change resumes them. Positive integer; defaults to `3`.
+   * failure because the summary request does not fit the context window stops them at once. A manual or overflow
+   * compaction that commits clears the pause. A switch probe leaves it in place for that route.
+   * Must be a positive integer and defaults to `3`.
    */
   maxPressureFailures?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
@@ -128,12 +134,16 @@ interface ResolvedPolicyFields {
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */
 export type ResolvedConfig = ResolvedPolicyFields & ResolvedRetention & {
+  /** Service preference before exact route overrides and the model's cache declaration. */
+  readonly appendOnly?: boolean
   readonly modelPolicies: readonly Readonly<ModelCompactPolicyConfig>[]
   readonly auto: boolean
 }
 
 /** Fully merged policy for one routed conversation target, before capacity scaling. */
 export type ResolvedTargetPolicy = ResolvedPolicyFields & ResolvedRetention & {
+  /** Whether the configured policy opts in independently of the model's cache declaration. */
+  readonly appendOnly: boolean
   readonly target: Pick<LlmCallConfig, 'provider' | 'model'>
 }
 

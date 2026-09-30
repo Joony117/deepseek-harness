@@ -41,7 +41,9 @@ With these rows, oversized tool results are trimmed automatically during overflo
 
 ### What gets trimmed
 
-Every tool result whose text exceeds the threshold is replaced by a trimmed version: the configured head, a short "middle pruned" marker, and the configured tail. Rich content such as images and structured blocks keeps its order and all logged image-offload selections. The replacement keeps the tool call, step, errors, and metadata — only the text content changes. If a replacement cannot be recorded, the run fails and the trims already applied stay in place.
+`pruneSession(session)` trims an oversized result only after a later assistant reply appears in the current model-visible history. An empty reply, a failed attempt, another tool result or new user input leaves pending results intact. During overflow recovery, `pruneSession(session, 'context-overflow')` can also trim pending results. The model can then miss evidence in the removed middle.
+
+The replacement keeps the configured head and tail around a short marker. Rich blocks keep their order and logged image-offload selections. The tool call, step, errors and metadata stay intact. If a replacement cannot be recorded, the run fails and earlier trims remain in place.
 
 ### Setting the size limits
 
@@ -57,7 +59,7 @@ Character counts are Unicode code points, so slicing never splits an emoji pair,
 
 ### When trimming runs
 
-Trimming only runs during overflow recovery: `dsh-compaction-basic` invokes it after a provider rejects a request as too long or a reply stops at a lowered output cap, before it selects what to condense. Condensation at step boundaries and on a model switch trims nothing, and trimming itself makes no model call.
+`dsh-compaction-basic` invokes the overflow mode before selecting history to condense when a provider rejects an oversized request or a reply stops at a lowered output cap. Step pressure and model switches leave the original results intact. Trimming itself makes no model call.
 
 -----
 
