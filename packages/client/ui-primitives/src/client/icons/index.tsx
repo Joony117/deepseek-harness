@@ -522,6 +522,9 @@ export const IconSparkleRegular = productIcon('sparkle', 'regular')
 /** Medium IconSparkle artwork with a 1.3px stroke. */
 export const IconSparkleMedium = productIcon('sparkle', 'medium')
 
+/** Legacy plugin name for {@link IconSparkleRegular}. The size prop still controls the rendered height. */
+export const IconSparkle16 = IconSparkleRegular
+
 /** Regular one-pixel IconInspectOutline artwork. */
 export const IconInspectOutlineRegular = productIcon('inspect-outline', 'regular')
 

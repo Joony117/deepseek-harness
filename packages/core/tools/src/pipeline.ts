@@ -244,7 +244,15 @@ export class ToolExecutionPipeline {
       ...exec.schema !== undefined ? { schema: exec.schema } : {},
       ...host !== undefined ? { host } : {},
       deferContext(context: UserMessage): void {
-        deferredContexts.push(context)
+        // V4 rejects the retired plugin wrapper. Keep external names separate from built-in source kinds.
+        const source: { kind: string; plugin?: unknown } = context.source
+        if (source.kind !== 'plugin' || typeof source.plugin !== 'string' || source.plugin.length === 0) {
+          deferredContexts.push(context)
+          return
+        }
+        const { plugin, ...fields } = source
+        const translated = { ...fields, kind: `plugin:${plugin}` }
+        deferredContexts.push(deepFreeze({ ...context, source: translated as UserMessage['source'] }))
       },
       concludeTurn(this: ToolExecution): void {
         concludingExecutions.add(this)

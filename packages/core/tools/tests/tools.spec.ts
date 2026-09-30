@@ -36,6 +36,8 @@ declare module '@deepseek-ai/dsh-llm/types' {
     'nested': { kind: 'nested' } & ContextFormed
     'nested-1': { kind: 'nested-1' } & ContextFormed
     'nested-2': { kind: 'nested-2' } & ContextFormed
+    'plugin': { kind: 'plugin'; plugin?: string } & ContextFormed
+    'plugin:dsh-plugin-subscriptions': { kind: 'plugin:dsh-plugin-subscriptions' } & ContextFormed
     'post': { kind: 'post' } & ContextFormed
     'test': { kind: 'test' } & ContextFormed
     'wrapper': { kind: 'wrapper' } & ContextFormed
@@ -1187,6 +1189,42 @@ describe('ToolRuntime', () => {
       { kind: 'nested-2' },
       { kind: 'wrapper' },
       { kind: 'post' },
+    ])
+  })
+
+  it('namespaces deferred plugin sources without changing other messages or nested metadata', async () => {
+    const ctx = await setup()
+    onTestFinished(() => ctx.fiber.dispose())
+    const metadata = { kind: 'plugin', plugin: 'nested' }
+    const legacy = createUserMessage({
+      content: [{ type: 'text', text: 'image' }],
+      source: { kind: 'plugin', plugin: 'dsh-plugin-subscriptions', form: 'instructions', metadata },
+    })
+    const namedUser = createUserMessage({ content: [], source: { kind: 'plugin', plugin: 'user' } })
+    const unchanged = [
+      createUserMessage({ content: [{ type: 'text', text: 'plain' }], source: { kind: 'user' } }),
+      createUserMessage({ content: [], source: { kind: 'plugin:dsh-plugin-subscriptions' } }),
+      createUserMessage({ content: [], source: { kind: 'plugin', plugin: '' } }),
+      createUserMessage({ content: [], source: { kind: 'plugin' } }),
+    ]
+    ctx.tools.register(defineContentToolFixture({
+      name: 'legacy',
+      description: 'defer plugin context',
+      parameters: {},
+      async execute(_args, exec) {
+        exec.deferContext(legacy)
+        exec.deferContext(namedUser)
+        for (const message of unchanged) exec.deferContext(message)
+        return [{ type: 'text', text: 'done' }]
+      },
+    }))
+
+    const result = await executeToolFixture(ctx, { signal: testToolSignal, callId: brandString<ToolCallId>('legacy'), name: 'legacy', arguments: {} })
+
+    expect(result.additionalContexts).toStrictEqual([
+      { ...legacy, source: { kind: 'plugin:dsh-plugin-subscriptions', form: 'instructions', metadata } },
+      { ...namedUser, source: { kind: 'plugin:user' } },
+      ...unchanged,
     ])
   })
 

@@ -39,6 +39,16 @@ export function ToolCallId(id: string): ToolCallId {
   return brandString<ToolCallId>(id)
 }
 
+/** Legacy name for {@link ToolCallId} used by provider plugins. */
+export type CallId = ToolCallId
+
+/**
+ * Compatibility alias for the {@link ToolCallId} constructor.
+ * @param id - the provider-issued or synthesized call id.
+ * @returns the same string with the tool-call-id brand.
+ */
+export const CallId = ToolCallId
+
 /** Provider-issued request identifier retained for diagnostics across package boundaries. */
 export type ProviderRequestId = Branded<'ProviderRequestId'>
 
