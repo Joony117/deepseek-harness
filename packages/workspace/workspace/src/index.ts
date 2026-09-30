@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { mkdir, stat } from 'node:fs/promises'
 import { Context, Service } from '@deepseek-ai/cordis'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import z from '@deepseek-ai/schemastery'
 import pLimit, { type LimitFunction } from 'p-limit'
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
@@ -106,8 +107,7 @@ export class WorkspaceSessionDeleteOriginError extends /* plain-error: Routed by
 }
 
 /**
- * A deleteSession request found that session persistence cannot delete
- * Sessions (`capabilities().delete` is false). Nothing was written.
+ * Session persistence lacks the deletion capability the caller requested.
  */
 export class WorkspaceSessionDeleteUnsupportedError extends /* plain-error: Routed by class like the archive errors. */ Error {
   /**
@@ -193,7 +193,7 @@ export class WorkspaceOrderInvalidError extends Error {
 }
 
 
-/** The session an archive request is about to write into the archive set. */
+/** Session selected for archive, unarchive or a single-Session activity check. */
 export interface SessionActivityRequest {
   readonly sessionId: SessionId
 }
@@ -211,7 +211,7 @@ export interface ArchiveSessionOptions {
 
 /** The Sessions one `workspace/session-stop` dispatch stops. */
 export interface SessionStopRequest {
-  /** The archived Session, or every member of a deletion set, root first. */
+  /** The archived Session, or every member of a cascading deletion, root first. */
   readonly sessionIds: readonly SessionId[]
 }
 
@@ -228,12 +228,11 @@ declare module '@deepseek-ai/cordis' {
 
   interface Events {
     /**
-     * Ask the composed providers what still runs for a session before it is
-     * archived. A listener prepends its own {@link SessionActivity} entries to
-     * the result of `next()`; the registry's innermost callback returns an
-     * empty list, so a composition without providers archives freely. Any
-     * non-empty result refuses the archive without a write.
-     * @param request - the session about to be archived.
+     * Ask what still runs before archival or single-Session deletion. A listener
+     * prepends its own {@link SessionActivity} entries to the result of `next()`.
+     * The registry's innermost callback returns an empty list. Any non-empty
+     * result refuses the operation without writing.
+     * @param request - the Session to check.
      * @param next - delegate to the remaining providers.
      * @mode waterfall
      */
@@ -244,8 +243,8 @@ declare module '@deepseek-ai/cordis' {
     /**
      * Stop the work of Sessions and release their holders. Dispatched for the
      * Session that an archive with `stopActivity` made durable, and for every
-     * member of a permanent deletion before any write lock is taken; a
-     * listener handles both the same way. Each provider stops its own
+     * member of a cascading deletion before any write lock is taken.
+     * Single-Session deletion never requests a stop. Each provider stops its own
      * families: cancelling a turn, disposing subagent descendants, killing
      * owned jobs, or removing active schedules. A holder of an Agent for a
      * Session disposes it, which closes the write handle, and an owner that
@@ -276,10 +275,11 @@ declare module '@deepseek-ai/cordis' {
     /**
      * Announce the members of a permanent deletion that are gone from session
      * persistence and from the registry, so owners remove their data about
-     * them. Dispatched once per deletion with that subset; not dispatched when
-     * no member is gone, including a deletion refused before removal. A
-     * deletion interrupted by a process exit announces nothing. The registry
-     * does not await listeners; a rejection is logged.
+     * them. A cascade reports its confirmed subset even on partial failure.
+     * Single-Session deletion requires complete cleanup and reconciliation.
+     * A refusal, an empty subset or a process exit before confirmation
+     * produces no announcement. The registry logs listener failures and
+     * continues without waiting for listeners.
      * @param request - the deleted Sessions.
      * @mode parallel
      */
@@ -289,6 +289,38 @@ declare module '@deepseek-ai/cordis' {
 
 /** Default maximum Session cwd resolutions in flight during the history bootstrap. */
 const DEFAULT_INDEX_CONCURRENCY = 4
+
+/**
+ * Check activity and family membership before releasing an idle owner and again
+ * under a verified reservation. One direct child implies an unconfirmed subtree.
+ * @param ctx - Host with Session persistence and the activity providers.
+ * @param sessionId - only Session covered by the confirmation.
+ * @param signal - optional cancellation while reading headers.
+ * @returns settlement when no activity or protected child was found.
+ */
+export async function checkSingleSessionDeletion(ctx: Context, sessionId: SessionId, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted()
+  const persistence = ctx.get('sessionPersistence')
+  const capabilities = persistence?.capabilities()
+  if (persistence === undefined || !capabilities?.delete || !capabilities.verifiedDelete) {
+    throw new WorkspaceSessionDeleteUnsupportedError(sessionId)
+  }
+  const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+  signal?.throwIfAborted()
+  if (activity.length > 0) {
+    throw new HarnessError('This Session still has active work.', 'WORKSPACE_SESSION_DELETE_ACTIVE')
+  }
+  const stored = await persistence.list(signal === undefined ? {} : { signal })
+  signal?.throwIfAborted()
+  if (stored.some(({ header }) => header.id === sessionId && header.origin === 'subagent')) {
+    throw new WorkspaceSessionDeleteOriginError(sessionId)
+  }
+  const protectedChild = ({ header }: { header: SessionHeader }): boolean =>
+    header.parentSession === sessionId && (header.origin === 'subagent' || header.origin === 'side')
+  if (stored.some(protectedChild) || ctx.get('sessions')?.list().some(protectedChild)) {
+    throw new HarnessError('This Session has a subagent or side conversation.', 'WORKSPACE_SESSION_DELETE_DESCENDANTS')
+  }
+}
 
 /** Default wait for `workspace/session-stop` listeners during a deletion. */
 const DEFAULT_DELETE_RELEASE_TIMEOUT_MS = 3_000
@@ -732,12 +764,16 @@ export class WorkspaceRegistry extends Service {
   }
 
   /**
-   * Permanently delete one Session together with its subagent and
-   * side-conversation descendants, removing their stored history and every
-   * registry reference. Deletions run one at a time, outside the queue of
-   * other registry writes.
+   * Permanently delete Session history and registry references. Deletions
+   * run one at a time, outside the queue of other registry writes.
    *
-   * Before anything is written the root must exist and must not be a
+   * The single scope requires verified deletion. It refuses attached Sessions,
+   * activity, subagent roots and roots with subagent or side descendants. It
+   * never stops work and announces only a fully reconciled absence. A verified
+   * clean absence can finish a previous deletion.
+   *
+   * Without options the registry deletes the root and its subagent and
+   * side-conversation descendants. The root must exist and must not be a
    * subagent whose creator still exists and session persistence must support
    * deletion. The registry dispatches `workspace/session-stop` for the whole
    * set, waits up to `deleteReleaseTimeoutMs`, and then takes each member's
@@ -753,18 +789,66 @@ export class WorkspaceRegistry extends Service {
    * is not recovered. The deletion dispatches no `workspace/session-archived`
    * and asks no `workspace/session-activity` provider.
    * @param sessionId - The Session to delete.
+   * @param options - Select single-Session verification and optional cancellation before removal.
    * @returns the deleted Session ids, root first.
-   * @throws {WorkspaceUnknownSessionError} when the root does not exist.
-   * @throws {WorkspaceSessionDeleteOriginError} when the root is a subagent whose creator still exists.
+   * @throws {WorkspaceUnknownSessionError} when the default cascade cannot find the root.
+   * @throws {WorkspaceSessionDeleteOriginError} when the requested scope protects the subagent root.
+   * @throws {HarnessError} when single-Session checks, removal or reconciliation fail.
    * @throws {WorkspaceSessionDeleteUnsupportedError} when session persistence cannot delete.
    * @throws {WorkspaceSessionReleaseTimeoutError} when releasing the live holders does not finish in time.
    * @throws {SessionAlreadyOwnedError} when another process holds a member's write lock.
    * @throws {WorkspaceSessionDeleteFailedError} when removing stored history or registry references fails.
    */
-  deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
-    const result = this.deletionTail.then(() => this.deleteSerialized(sessionId))
+  deleteSession(
+    sessionId: SessionId,
+    options?: { readonly scope: 'single', readonly signal?: AbortSignal },
+  ): Promise<readonly SessionId[]> {
+    const result = this.deletionTail.then(() => {
+      if (options?.scope === 'single') return this.deleteSingle(sessionId, options.signal)
+      return this.deleteSerialized(sessionId)
+    })
     this.deletionTail = result.then(() => {}, () => {})
     return result
+  }
+
+  private requireDetached(sessionId: SessionId): void {
+    const attached = this.ctx.get('sessions')?.get(sessionId)
+    if (attached === undefined) return
+    if (attached.header.origin === 'subagent') throw new WorkspaceSessionDeleteOriginError(sessionId)
+    throw new HarnessError('This Session still has a live owner.', 'WORKSPACE_SESSION_DELETE_ATTACHED')
+  }
+
+  private async deleteSingle(sessionId: SessionId, signal?: AbortSignal): Promise<readonly SessionId[]> {
+    signal?.throwIfAborted()
+    this.requireDetached(sessionId)
+    const persistence = this.ctx.sessionPersistence
+    const capabilities = persistence.capabilities()
+    if (!capabilities.delete || !capabilities.verifiedDelete) throw new WorkspaceSessionDeleteUnsupportedError(sessionId)
+    const options = signal === undefined ? {} : { signal }
+    const reservation = await persistence.reserveDeletion(sessionId, { verified: true, ...options })
+    try {
+      signal?.throwIfAborted()
+      const stored = await persistence.stat(sessionId, options)
+      if (stored?.header.origin === 'subagent') throw new WorkspaceSessionDeleteOriginError(sessionId)
+      await checkSingleSessionDeletion(this.ctx, sessionId, signal)
+      this.requireDetached(sessionId)
+      signal?.throwIfAborted()
+      await reservation.delete()
+      // After removal, even a disconnected caller needs registry reconciliation.
+      try {
+        const { gone, remaining } = await this.enqueueOperation(() => this.forgetDeletedSessions([sessionId]))
+        if (gone.length !== 1 || gone[0] !== sessionId || remaining.length > 0 || await persistence.stat(sessionId) !== undefined) {
+          throw new HarnessError('Session absence could not be confirmed.', 'WORKSPACE_SESSION_DELETE_CHANGED')
+        }
+        this.requireDetached(sessionId)
+        this.announceDeletion(gone)
+        return gone
+      } catch (cause) {
+        throw new HarnessError('Session removal could not be reconciled.', 'WORKSPACE_SESSION_DELETE_INCOMPLETE', { cause })
+      }
+    } finally {
+      await this.releaseReservations([reservation])
+    }
   }
 
   private async deleteSerialized(rootId: SessionId): Promise<readonly SessionId[]> {

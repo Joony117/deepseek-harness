@@ -7,6 +7,7 @@ import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type {
   SessionControlBaseline,
   SessionControlFrame,
+  SessionDeleteValue,
   SessionProjectionHints,
   SessionRenameValue,
   SessionSearchFrame,
@@ -541,6 +542,16 @@ export class SessionManager {
       } })
     }
     return result
+  }
+
+  /**
+   * Request permanent deletion of one Session. Only a Host event removes its row.
+   * @param sessionId - Session selected by the owner.
+   * @param signal - optional cancellation before removal begins.
+   * @returns confirmation or the Host refusal, without opening the Session.
+   */
+  delete(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>> {
+    return this.remote.session.delete({ sessionId }, signal)
   }
 
   /**

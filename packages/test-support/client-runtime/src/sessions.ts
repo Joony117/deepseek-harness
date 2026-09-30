@@ -18,12 +18,13 @@ import {
   shiftRetention,
 } from '@deepseek-ai/dsh-api-session-controller/src/client/sessions/facets.ts'
 import type {
-  SessionRequestId, SessionSearchFrame, SessionSearchStreamRequest,
+  SessionDeleteValue, SessionRequestId, SessionSearchFrame, SessionSearchStreamRequest,
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ObservableSnapshot, SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import { sessionSnapshot } from './fixtures.ts'
 import type {
   SessionFixture, SessionFixtureSnapshot, Stabilizer,
@@ -340,7 +341,7 @@ export class TestSessions implements ISessions {
 
   /** Calls observed on the service-level face, newest last. */
   readonly calls: {
-    method: 'create' | 'refreshProjections' | 'refresh' | 'searchStream' | 'fork'
+    method: 'create' | 'refreshProjections' | 'refresh' | 'searchStream' | 'fork' | 'delete'
     args: unknown[]
   }[] = []
 
@@ -740,6 +741,17 @@ export class TestSessions implements ISessions {
   fork(opts: Parameters<ISessions['fork']>[0]): Promise<SessionId> {
     this.calls.push({ method: 'fork', args: [opts] })
     return Promise.resolve(opts.sessionId)
+  }
+
+  /**
+   * Record a deletion request without synthesizing a Host removal event.
+   * @param sessionId - target Session.
+   * @param signal - optional caller cancellation.
+   * @returns a successful acknowledgement.
+   */
+  delete(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>> {
+    this.calls.push({ method: 'delete', args: [sessionId, signal] })
+    return Promise.resolve({ ok: true, value: { deleted: true } })
   }
 
   /**

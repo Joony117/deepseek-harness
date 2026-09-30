@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
@@ -13,6 +13,7 @@ import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
+import type { SessionDeleteRefusal, SessionSummary } from './types.ts'
 
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
@@ -113,10 +114,44 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
   )
 }
 
+/** Per-identity admission fence and the exact lifecycle whose removal it owns. */
+interface Deletion extends Disposable {
+  /** Drain work admitted before the fence, including any Workspace attachment. */
+  settle(): Promise<void>
+  retiring?: Session
+  cold?: SessionSummary
+}
+
+const refusalMessages: Record<SessionDeleteRefusal, string> = {
+  'running': 'Stop the active work before deleting this Session.',
+  'subagent-owned': 'Subagent routing owns this Session.',
+  'foreign-agent': 'Another service owns this Session.',
+  'stale-handle': 'The Session owner changed. Refresh the Session list.',
+  'persistence-conflict': 'Session storage is busy. Wait for the current operation to finish.',
+  'deleting': 'This Session is already being deleted.',
+}
+
+/**
+ * Build a deletion refusal with a stable reason for the caller.
+ * @param sessionId - Session selected by the owner.
+ * @param reason - condition preventing deletion.
+ * @returns the typed Remote failure.
+ */
+export function deleteUnavailable(sessionId: SessionId, reason: SessionDeleteRefusal): RemoteError<'session/delete-unavailable'> {
+  return new RemoteError('session/delete-unavailable', refusalMessages[reason], { sessionId, reason })
+}
+
+function deletionBusy(): ApiSessionAgentError {
+  return new RemoteError('session/agent-busy', 'This Session is being deleted.', { reason: 'deleting' })
+}
+
 /** Owns every operation that may create, resume, or configure a Web Agent. */
 export class ApiSessionAgentController {
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
+  private readonly handles = new Map<SessionId, AgentHandle>()
+  private readonly publications = new Map<SessionId, Set<Promise<void>>>()
+  private readonly deletions = new Map<SessionId, Deletion>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
 
   /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
@@ -127,6 +162,12 @@ export class ApiSessionAgentController {
    */
   initialize(): void {
     const ctx = this.ctx
+    ctx.on('agent/disposed', ({ agent }) => {
+      if (this.handles.get(agent.id)?.agent === agent) this.handles.delete(agent.id)
+    })
+    ctx.on('session/disposed', (session) => {
+      if (this.handles.get(session.id)?.agent.session === session) this.handles.delete(session.id)
+    })
     ctx.typert.lookups.configure('agent', async (sessionId: SessionId) => {
       const found = await this.resolveAgent(sessionId)
       if ('error' in found) throw found.error
@@ -142,6 +183,98 @@ export class ApiSessionAgentController {
       if ('error' in found) throw found.error
       return found.agent.ctx
     })
+  }
+
+  /**
+   * Retain only handles acquired by this controller.
+   * @param handle - exact creation or resume result.
+   * @returns the published Agent.
+   */
+  retain(handle: AgentHandle): Agent {
+    this.handles.set(handle.agent.id, handle)
+    return handle.agent
+  }
+
+  /**
+   * Reject admission while a deletion owns this identity.
+   * @param sessionId - identity about to receive work.
+   */
+  assertAdmission(sessionId: SessionId): void {
+    if (this.deletions.has(sessionId)) throw deletionBusy()
+  }
+
+  /**
+   * Track the whole publication, including Workspace attachment after the Agent is live.
+   * @param sessionId - source or newly minted Session identity.
+   * @returns a guard to release when publication settles.
+   */
+  publishing(sessionId: SessionId): Disposable {
+    this.assertAdmission(sessionId)
+    const pending = this.publications.get(sessionId) ?? new Set<Promise<void>>()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    pending.add(promise)
+    this.publications.set(sessionId, pending)
+    return {
+      [Symbol.dispose]: () => {
+        pending.delete(promise)
+        if (pending.size === 0) this.publications.delete(sessionId)
+        resolve()
+      },
+    }
+  }
+
+  /**
+   * Exclude new work synchronously. A rejected resume must not release a pending create.
+   * @param sessionId - identity selected for deletion.
+   * @returns the sole guard, held through registry publication or failure.
+   */
+  beginDeletion(sessionId: SessionId): Deletion {
+    if (this.deletions.has(sessionId)) throw deleteUnavailable(sessionId, 'deleting')
+    this.deletionTarget(sessionId)
+    const deletion: Deletion = {
+      settle: async () => {
+        await Promise.allSettled([
+          this.resumes.get(sessionId), this.claims.get(sessionId), ...(this.publications.get(sessionId) ?? []),
+        ])
+      },
+      [Symbol.dispose]: () => { this.deletions.delete(sessionId) },
+    }
+    this.deletions.set(sessionId, deletion)
+    return deletion
+  }
+
+  /**
+   * Find the deletion responsible for a disposal, excluding later same-id lifecycles.
+   * @param session - lifecycle being retired.
+   * @returns the owning deletion if this exact Session is being retired.
+   */
+  removalOf(session: Session): Deletion | undefined {
+    const deletion = this.deletions.get(session.id)
+    return deletion?.retiring === session ? deletion : undefined
+  }
+
+  private deletionTarget(sessionId: SessionId): { live: Agent | undefined, attached: Session | undefined } {
+    const live = this.ctx.agents.get(sessionId)
+    const attached = this.ctx.sessions.get(sessionId)
+    if (live?.session.header.origin === 'subagent' || attached?.header.origin === 'subagent') {
+      throw deleteUnavailable(sessionId, 'subagent-owned')
+    }
+    if (live?.status === 'running') throw deleteUnavailable(sessionId, 'running')
+    return { live, attached }
+  }
+
+  /**
+   * Check running state and the ownership of both registries immediately before disposal.
+   * @param sessionId - Session under the deletion fence.
+   * @returns the exact idle handle or undefined for a detached Session.
+   */
+  idleOwner(sessionId: SessionId): AgentHandle | undefined {
+    const { live, attached } = this.deletionTarget(sessionId)
+    const handle = this.handles.get(sessionId)
+    if (live === undefined && attached === undefined && handle === undefined) return undefined
+    if (handle === undefined) throw deleteUnavailable(sessionId, 'foreign-agent')
+    if (handle.agent !== live || attached !== live.session) throw deleteUnavailable(sessionId, 'stale-handle')
+    return handle
   }
 
   /**
@@ -166,6 +299,7 @@ export class ApiSessionAgentController {
     sessionId: SessionId,
     observation?: SessionObservation,
   ): Promise<ApiSessionAgentResult> {
+    if (this.deletions.has(sessionId)) return { error: deletionBusy() }
     const live = this.liveAgent(sessionId)
     if (live !== undefined) return live
     const attached = this.ctx.sessions.get(sessionId)
@@ -180,6 +314,7 @@ export class ApiSessionAgentController {
     }
     try {
       const agent = await resume
+      if (this.deletions.has(sessionId)) return { error: deletionBusy() }
       // A shared resume can publish an identity that subagent routing adopts
       // before every waiter observes it; apply the live ownership policy again.
       const published = this.liveAgent(sessionId)
@@ -191,6 +326,7 @@ export class ApiSessionAgentController {
       if (error instanceof ApiSessionSubagentOwnership) {
         return { error: apiSessionSubagentOwnershipError(error.sessionId) }
       }
+      if (this.deletions.has(sessionId)) return { error: deletionBusy() }
       const raced = this.liveAgent(sessionId)
       if (raced !== undefined) return raced
       const racedSession = this.ctx.sessions.get(sessionId)
@@ -221,6 +357,7 @@ export class ApiSessionAgentController {
    * arrival order, including their preset resolution, and check the named
    * Session's directory and ownership before resolving the preset.
    * @param request - optional Session to reuse, directory, preset, and placement rule.
+   * @param publication - optional caller lifetime extending admission through Workspace attachment.
    * @returns the reused or created Session and the preset it ran when this request finished.
    * @throws ApiSessionCwdConflict when the named Session belongs to another directory.
    * @throws ApiSessionSubagentOwnership when subagent routing owns the named Session.
@@ -228,10 +365,14 @@ export class ApiSessionAgentController {
    * or `agent-preset/not-found` or `agent-preset/invalid` for an unavailable preset.
    * @throws ApiSessionPresetConflict when no roster is composed and the request names a preset for a reused Session.
    */
-  async createSession(request: ApiSessionCreateRequest): Promise<ApiSessionCreated> {
+  async createSession(request: ApiSessionCreateRequest, publication?: DisposableStack): Promise<ApiSessionCreated> {
     const named = request.sessionId
-    if (named === undefined) return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset)))
-    return this.inOrder(named, async () => this.created(await this.claim(named, request)))
+    if (named === undefined) {
+      return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset), publication))
+    }
+    this.assertAdmission(named)
+    publication?.use(this.publishing(named))
+    return this.inOrder(named, async () => this.created(await this.claim(named, request, publication)))
   }
 
   /**
@@ -312,11 +453,11 @@ export class ApiSessionAgentController {
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    return (await this.ctx.agents.resume({
+    return this.retain(await this.ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions: this.agentOptions(),
       setup: composition.setup,
-    })).agent
+    }))
   }
 
   private async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
@@ -331,7 +472,7 @@ export class ApiSessionAgentController {
   }
 
   /** @returns the reused Session, a new Session under `sessionId` when none is stored, or a new Session under a minted identity. */
-  private async claim(sessionId: SessionId, request: ApiSessionCreateRequest): Promise<Agent> {
+  private async claim(sessionId: SessionId, request: ApiSessionCreateRequest, publication?: DisposableStack): Promise<Agent> {
     const attached = this.ctx.sessions.get(sessionId)
     const live = this.ctx.agents.get(sessionId)
     if (attached !== undefined && hasApiSessionSubagentOwner(attached)) {
@@ -342,7 +483,7 @@ export class ApiSessionAgentController {
         throw new ApiSessionCwdConflict(live.id, request.cwd, live.session.header.cwd)
       }
       const composition = await this.composeAgent(request.agentPreset)
-      return await this.reuseLive(live, request, composition) ?? this.createMinted(request.cwd, composition)
+      return await this.reuseLive(live, request, composition) ?? this.createMinted(request.cwd, composition, publication)
     }
     let observation: SessionObservation
     try {
@@ -364,21 +505,20 @@ export class ApiSessionAgentController {
       reusable = request.reusable(sessionId) && !observed.events.some(event => event.type === 'turn/start')
     }
     const composition = await this.composeAgent(request.agentPreset)
-    if (!reusable) return this.createMinted(request.cwd, composition)
+    if (!reusable) return this.createMinted(request.cwd, composition, publication)
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
-      return (await this.ctx.agents.resume({
+      return this.retain(await this.ctx.agents.resume({
         resumeSessionId: sessionId,
         agentOptions: this.agentOptions(),
         setup: this.reuseSetup(composition),
-      })).agent
+      }))
     } catch (error: unknown) {
-      if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition)
+      if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition, publication)
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
       // Another resume in this process may hold the writer for the Agent it published.
-      return this.ctx.agents.get(sessionId) === undefined
-        ? this.createMinted(request.cwd, composition)
-        : this.claim(sessionId, request)
+      if (this.ctx.agents.get(sessionId) === undefined) return this.createMinted(request.cwd, composition, publication)
+      return this.claim(sessionId, request, publication)
     }
   }
 
@@ -432,8 +572,11 @@ export class ApiSessionAgentController {
     return { agent, agentPreset: this.presetForSession(agent.session) }
   }
 
-  private createMinted(cwd: string, composition: ApiSessionComposition): Promise<Agent> {
-    return this.createAgent(brandString<SessionId>(`session-${randomUUID()}`), cwd, composition)
+  private createMinted(cwd: string, composition: ApiSessionComposition, publication?: DisposableStack): Promise<Agent> {
+    const id = brandString<SessionId>(`session-${randomUUID()}`)
+    this.assertAdmission(id)
+    publication?.use(this.publishing(id))
+    return this.createAgent(id, cwd, composition)
   }
 
   private async createAgent(sessionId: SessionId, cwd: string, composition: ApiSessionComposition): Promise<Agent> {
@@ -442,7 +585,7 @@ export class ApiSessionAgentController {
     } catch (error: unknown) {
       throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
     }
-    return (await this.ctx.agents.create({
+    return this.retain(await this.ctx.agents.create({
       sessionId,
       agentOptions: this.agentOptions(),
       meta: {
@@ -450,7 +593,7 @@ export class ApiSessionAgentController {
         ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
       },
       setup: composition.setup,
-    })).agent
+    }))
   }
 
   /** The canonical spelling of a project directory, which new headers record; see SessionHeader.cwd. */

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import Storage from '@deepseek-ai/dsh-storage'
 import type { StorageBackend } from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
@@ -13,6 +14,7 @@ import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
 import type {
   SessionDeletionReservation,
   SessionPersistenceRevision,
+  SessionPersistenceReserveDeletionOptions,
   SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence'
 import { MemoryMediaPool, MemoryStorageBackend } from '../../../storage/storage-domain/tests/helpers/memory-backend.ts'
@@ -50,6 +52,7 @@ class FakePersistence {
   readonly heldElsewhere = new Set<SessionId>()
   readonly reserved = new Set<SessionId>()
   deleteSupported = true
+  verifiedDelete = true
   reserveFailure: SessionId | undefined
   deleteFailure: SessionId | undefined
   releaseFailure = false
@@ -69,11 +72,12 @@ class FakePersistence {
     return Promise.resolve(entry === undefined ? undefined : this.snapshot(entry))
   }
 
-  capabilities(): { readonly delete: boolean } {
-    return { delete: this.deleteSupported }
+  capabilities(): { readonly delete: boolean, readonly verifiedDelete: boolean } {
+    return { delete: this.deleteSupported, verifiedDelete: this.verifiedDelete }
   }
 
-  reserveDeletion(sessionId: SessionId): Promise<SessionDeletionReservation> {
+  reserveDeletion(sessionId: SessionId, options?: SessionPersistenceReserveDeletionOptions): Promise<SessionDeletionReservation> {
+    options?.signal?.throwIfAborted()
     if (this.heldElsewhere.has(sessionId)) return Promise.reject(new SessionAlreadyOwnedError(sessionId))
     if (sessionId === this.reserveFailure) return Promise.reject(new Error(`session "${sessionId}" is owned`))
     this.reserved.add(sessionId)
@@ -215,6 +219,162 @@ describe('deletion set', () => {
     ]
     expect(collectDeletionSet(id('root'), headers)).toEqual(['root', 'agent', 'side', 'nested', 'cycle'])
     expect(collectDeletionSet(id('lonely'), headers)).toEqual(['lonely'])
+  })
+})
+
+declare module '@deepseek-ai/dsh-workspace/types' {
+  interface SessionActivityKindMap {
+    'delete-test': true
+  }
+}
+
+describe('verified single-Session deletion', () => {
+  const single = { scope: 'single' } as const
+  const root = id('root')
+
+  it('reserves only the selected history, keeps ordinary forks and reconciles before announcing', async () => {
+    const dir = await makeDir('single')
+    const persistence = new FakePersistence([header('root', dir), header('fork', dir, { parent: 'root' })])
+    const { ctx, registry, events } = await harness({ persistence })
+    const workspace = await registry.create(dir)
+    await workspace.attachSession(root)
+    await workspace.attachSession(id('fork'))
+    await registry.pinSession(root)
+    const after: SessionId[][] = []
+    ctx.on('workspace/session-deleted', () => { after.push([...workspace.sessionIds, ...registry.pinnedSessionIds]) })
+    const reserve = vi.spyOn(persistence, 'reserveDeletion')
+    const { signal } = new AbortController()
+    await expect(registry.deleteSession(root, { ...single, signal })).resolves.toEqual([root])
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(root, { verified: true, signal })
+    expect([...persistence.stored.keys()]).toEqual(['fork'])
+    expect(persistence.reserved.size).toBe(0)
+    expect(events).toEqual(['activity:root', 'deleted:root'])
+    expect(after).toEqual([['fork']])
+    await expect(registry.pinSession(root)).rejects.toBeInstanceOf(WorkspaceUnknownSessionError)
+  })
+
+  it('refuses unsupported verification without taking an ordinary reservation', async () => {
+    const persistence = new FakePersistence([header('root', undefined)])
+    persistence.verifiedDelete = false
+    const { registry, events } = await harness({ persistence })
+    const reserve = vi.spyOn(persistence, 'reserveDeletion')
+    await expect(registry.deleteSession(root, single)).rejects.toBeInstanceOf(WorkspaceSessionDeleteUnsupportedError)
+    expect(reserve).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+    await expect(registry.deleteSession(root)).resolves.toEqual([root])
+    expect(reserve).toHaveBeenCalledExactlyOnceWith(root)
+  })
+
+  it.each([undefined, 'missing', 'parent'])('protects a detached subagent with creator %s', async (parent) => {
+    const lineage: Lineage = { origin: 'subagent', ...(parent === undefined ? {} : { parent }) }
+    const persistence = new FakePersistence([header('root', undefined, lineage), header('parent', undefined)])
+    const { registry, events } = await harness({ persistence })
+    await expect(registry.deleteSession(root, single)).rejects.toBeInstanceOf(WorkspaceSessionDeleteOriginError)
+    expect(persistence.reserved.size).toBe(0)
+    expect(persistence.stored.has(root)).toBe(true)
+    expect(events).toEqual([])
+  })
+
+  it.each(['side', 'subagent'] as const)('refuses a stored or newly attached %s child without stopping it', async (origin) => {
+    const child = header('child', undefined, { origin, parent: 'root' })
+    const persistence = new FakePersistence([header('root', undefined), child])
+    const { ctx, live, registry, events } = await harness({ persistence })
+    const refusal = { code: 'WORKSPACE_SESSION_DELETE_DESCENDANTS' }
+    await expect(registry.deleteSession(root, single)).rejects.toMatchObject(refusal)
+    expect(persistence.stored.has(child.id)).toBe(true)
+    persistence.stored.delete(child.id)
+    ctx.on('workspace/session-activity', async (_request, next) => {
+      const rest = await next()
+      live.set(child.id, { header: child })
+      return rest
+    })
+    await expect(registry.deleteSession(root, single)).rejects.toMatchObject(refusal)
+    expect(persistence.stored.has(root)).toBe(true)
+    expect(persistence.reserved.size).toBe(0)
+    expect(events).toEqual(['activity:root', 'activity:root'])
+  })
+
+  it('checks activity and attachment under reservation and never calls stop', async () => {
+    const stored = header('root', undefined)
+    const persistence = new FakePersistence([stored])
+    const { ctx, registry, live, events } = await harness({ persistence })
+    const unsubscribe = ctx.on('workspace/session-activity', async (_request, next) => {
+      expect(persistence.reserved.has(root)).toBe(true)
+      return [{ kind: 'delete-test' }, ...await next()]
+    })
+    await expect(registry.deleteSession(root, single)).rejects.toMatchObject({ code: 'WORKSPACE_SESSION_DELETE_ACTIVE' })
+    unsubscribe()
+    ctx.on('workspace/session-activity', async (_request, next) => {
+      const rest = await next()
+      live.set(root, { header: stored })
+      return rest
+    })
+    await expect(registry.deleteSession(root, single)).rejects.toMatchObject({ code: 'WORKSPACE_SESSION_DELETE_ATTACHED' })
+    live.set(root, { header: header('root', undefined, { origin: 'subagent' }) })
+    await expect(registry.deleteSession(root, single)).rejects.toBeInstanceOf(WorkspaceSessionDeleteOriginError)
+    expect(persistence.stored.has(root)).toBe(true)
+    expect(persistence.reserved.size).toBe(0)
+    expect(events).toEqual(['activity:root', 'activity:root'])
+  })
+
+  it('keeps both history and archive state on cancellation and contention', async () => {
+    const persistence = new FakePersistence([header('root', undefined)])
+    const { ctx, registry, events } = await harness({ persistence })
+    await registry.archiveSession(root)
+    events.length = 0
+    const controller = new AbortController()
+    const unsubscribe = ctx.on('workspace/session-activity', async (_request, next) => {
+      controller.abort()
+      return next()
+    })
+    await expect(registry.deleteSession(root, { ...single, signal: controller.signal }))
+      .rejects.toBe(controller.signal.reason)
+    unsubscribe()
+    persistence.heldElsewhere.add(root)
+    await expect(registry.deleteSession(root, single)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+    expect(persistence.reserved.size).toBe(0)
+    expect(registry.archivedSessionIds).toEqual([root])
+    expect(events).toEqual(['activity:root'])
+    persistence.heldElsewhere.clear()
+    await expect(registry.deleteSession(root, single)).resolves.toEqual([root])
+    expect(registry.archivedSessionIds).toEqual([])
+  })
+
+  it('does not turn a failed cleanup into success even after storage reports absence', async () => {
+    const persistence = new FakePersistence([header('root', undefined)])
+    const { registry, events } = await harness({ persistence })
+    const reserve = persistence.reserveDeletion.bind(persistence)
+    vi.spyOn(persistence, 'reserveDeletion').mockImplementationOnce(async (sessionId, options) => {
+      const held = await reserve(sessionId, options)
+      return {
+        ...held,
+        delete: async () => {
+          await held.delete()
+          throw new HarnessError('cleanup failed', 'SESSION_DELETE_INCOMPLETE')
+        },
+      }
+    })
+    await registry.pinSession(root)
+    await expect(registry.deleteSession(root, single)).rejects.toMatchObject({ code: 'SESSION_DELETE_INCOMPLETE' })
+    expect(persistence.stored.has(root)).toBe(false)
+    expect(registry.pinnedSessionIds).toEqual([root])
+    expect(events).toEqual(['activity:root'])
+  })
+
+  it('reports failed registry writes and finishes a clean absence on explicit retry', async () => {
+    const persistence = new FakePersistence([header('root', undefined)])
+    const faults = { global: false }
+    const { registry, events } = await harness({ persistence, faults })
+    await registry.pinSession(root)
+    faults.global = true
+    await expect(registry.deleteSession(root, single)).rejects.toMatchObject({ code: 'WORKSPACE_SESSION_DELETE_INCOMPLETE' })
+    expect(events).toEqual(['activity:root'])
+    expect(persistence.stored.has(root)).toBe(false)
+    expect(registry.pinnedSessionIds).toEqual([root])
+    faults.global = false
+    await expect(registry.deleteSession(root, single)).resolves.toEqual([root])
+    expect(events).toEqual(['activity:root', 'activity:root', 'deleted:root'])
+    expect(registry.pinnedSessionIds).toEqual([])
   })
 })
 

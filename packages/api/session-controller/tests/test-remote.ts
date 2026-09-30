@@ -49,6 +49,8 @@ import type {
   SessionControlFrame,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionForkRequest,
   SessionForkValue,
   SessionFollowFrame,
@@ -78,6 +80,7 @@ export interface TestSessionRemote {
   list(request: SessionListRequest, signal?: AbortSignal): Promise<RemoteResult<SessionListValue>>
   searchStream(request: SessionSearchStreamRequest, signal?: AbortSignal): AsyncIterable<SessionSearchFrame>
   create(request: SessionCreateRequest): Promise<RemoteResult<SessionCreateValue>>
+  delete(request: SessionDeleteRequest, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>>
   selectModel(request: SessionSelectModelRequest): Promise<RemoteResult<SessionSelectModelValue>>
   rename(request: SessionRenameRequest): Promise<RemoteResult<SessionRenameValue>>
   fork(request: SessionForkRequest): Promise<RemoteResult<SessionForkValue>>
@@ -449,6 +452,7 @@ export async function createSessionTestRemote(
       signal,
     ),
     create: request => remoteResult(() => direct.create(request)),
+    delete: (request, signal = new AbortController().signal) => remoteResult(() => direct.delete(request, signal)),
     selectModel: request => remoteResult(() => direct.selectModel(request)),
     rename: request => remoteResult(() => direct.rename(request)),
     fork: request => remoteResult(() => direct.fork(request)),

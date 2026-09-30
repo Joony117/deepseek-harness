@@ -4,6 +4,13 @@
  * The Host derives `POLICY_DECIDED_ACTIONS` from this table and checks it against the policy roles at
  * runtime; these cases pin the diagnostics it reports when the derived action set drifts.
  */
+import { Context } from '@deepseek-ai/cordis'
+import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
+import { createViewerAccessPolicy } from '../src/host/viewer-access-policy.ts'
+import { shareViewerPrincipal } from '../src/host/viewer-principal.ts'
 import { describe, expect, it } from 'vitest'
 import { VIEWER_ENDPOINT_CLASSES, assertSameViewerActions } from '../src/endpoint-classification.ts'
 
@@ -29,6 +36,34 @@ describe('viewer endpoint classification', () => {
 })
 
 describe('owner-only namespaces', () => {
+  it('refuses Session deletion to a viewer who may prompt the shared Session', async () => {
+    expect(VIEWER_ENDPOINT_CLASSES['session/delete']).toBe('owner-only')
+    const ctx = new Context()
+    try {
+      await ctx.plugin(TypertRegistry)
+      await ctx.plugin(RemoteAccessService)
+      const id = brandString<SessionId>('source')
+      const principal = shareViewerPrincipal('share', { providerId: 'feishu', tenantId: 'tenant', subjectId: 'viewer' })
+      ctx.remoteAccess.registerPolicy('share-viewer', createViewerAccessPolicy({
+        share: () => ({
+          shareId: 'share', sessionIds: [id], sessionMode: 'write', allowsFork: true, viewerAdmitted: true, stopped: false,
+        }),
+        viewerAdmitted: () => true,
+        sourceConfined: () => true,
+        forks: { find: () => undefined, listForShare: () => [], allowsPrompt: () => ({ ok: true }) },
+        workspaces: () => [],
+        offeredEndpoints: () => [],
+      }))
+      const decide = (action: 'session/prompt' | 'session/delete') => ctx.remoteAccess.decide({
+        principal, action, resources: [{ kind: 'session', id }], args: { request: { sessionId: id } },
+      })
+      expect(decide('session/prompt')).toEqual({ kind: 'allow' })
+      expect(decide('session/delete')).toMatchObject({ kind: 'deny' })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('classifies every permission preset endpoint, read or write, as owner-only', () => {
     const presets = Object.entries(VIEWER_ENDPOINT_CLASSES)
       .filter(([endpoint]) => endpoint.startsWith('permissionPresets/'))

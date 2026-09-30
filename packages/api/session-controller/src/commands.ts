@@ -15,7 +15,7 @@ import type {
 import type { FileUploadReceiptId, StagedAttachment } from '@deepseek-ai/dsh-client-file-upload/types'
 import type {} from '@deepseek-ai/dsh-client-file-upload'
 import {
-  type ReasoningEffortId, createUserMessage, freezeMessage,
+  type ReasoningEffortId, createUserMessage, errorChain, freezeMessage,
 } from '@deepseek-ai/dsh-llm'
 import type { MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
@@ -25,13 +25,19 @@ import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-ses
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
-import type { Workspace } from '@deepseek-ai/dsh-workspace'
+import {
+  checkSingleSessionDeletion,
+  WorkspaceSessionDeleteOriginError,
+  WorkspaceSessionDeleteUnsupportedError,
+  type Workspace,
+} from '@deepseek-ai/dsh-workspace'
 import {
   ApiSessionAgentController,
   ApiSessionCwdConflict,
   ApiSessionPresetConflict,
   ApiSessionSubagentOwnership,
   apiSessionSubagentOwnershipError,
+  deleteUnavailable,
   hasApiSessionSubagentOwner,
   type ApiSessionCreated,
 } from './agent.ts'
@@ -43,6 +49,8 @@ import type {
   SessionCancelValue,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionForkRequest,
   SessionForkValue,
   SessionPromptRequest,
@@ -91,6 +99,12 @@ export interface ForkPlan {
  * `RemoteError` the caller reports; nothing is stored before the plan returns.
  */
 export type ForkPlanner = (source: SessionObservation) => ForkPlan | Promise<ForkPlan>
+
+/** A committed removal may have lost the history even though cleanup failed. */
+function deletionIncomplete(error: unknown): boolean {
+  return error instanceof Error && 'code' in error
+    && (error.code === 'SESSION_DELETE_INCOMPLETE' || error.code === 'WORKSPACE_SESSION_DELETE_INCOMPLETE')
+}
 
 /** Implements Session business commands delegated by the Session Controller Remote service. */
 export class SessionCommandController {
@@ -143,6 +157,7 @@ export class SessionCommandController {
     }
     let cwd = request.cwd ?? this.defaultCwd
     if (workspace !== undefined) cwd = this.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)
+    using publication = new DisposableStack()
     let created: ApiSessionCreated
     try {
       created = await this.agents.createSession({
@@ -151,7 +166,7 @@ export class SessionCommandController {
         ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }),
         reusable: sessionId => !this.ctx.workspaceRegistry.archivedSessionIds.includes(sessionId)
           && (workspace === undefined || workspace.sessionIds.includes(sessionId)),
-      })
+      }, publication)
     } catch (error) {
       this.rejectCreation(error)
     }
@@ -168,6 +183,47 @@ export class SessionCommandController {
       }
     }
     return { sessionId, ...(created.agentPreset === undefined ? {} : { agentPreset: created.agentPreset }) }
+  }
+
+  /**
+   * Retire only an idle Agent this controller owns. Registry confirmation
+   * publishes removal for both attached and cold Sessions.
+   * @param request - owner-selected Session identity.
+   * @param signal - cancellation until storage starts removal.
+   * @returns confirmation after storage and Workspace reconciliation.
+   */
+  async delete({ sessionId }: SessionDeleteRequest, signal: AbortSignal): Promise<SessionDeleteValue> {
+    try {
+      signal.throwIfAborted()
+      using deletion = this.agents.beginDeletion(sessionId)
+      await deletion.settle()
+      signal.throwIfAborted()
+      const handle = this.agents.idleOwner(sessionId)
+      const capabilities = this.ctx.get('sessionPersistence')?.capabilities()
+      if (!capabilities?.delete || !capabilities.verifiedDelete) throw new WorkspaceSessionDeleteUnsupportedError(sessionId)
+      if (handle !== undefined) {
+        await checkSingleSessionDeletion(this.ctx, sessionId, signal)
+        signal.throwIfAborted()
+        if (this.agents.idleOwner(sessionId) !== handle) throw deleteUnavailable(sessionId, 'stale-handle')
+        deletion.retiring = handle.agent.session
+      }
+      try {
+        await handle?.dispose()
+        signal.throwIfAborted()
+        await this.ctx.workspaceRegistry.deleteSession(sessionId, { scope: 'single', signal })
+      } catch (error) {
+        if (deletion.cold !== undefined && !deletionIncomplete(error) && this.ctx.agents.get(sessionId) === undefined
+          && this.ctx.sessions.get(sessionId) === undefined) {
+          this.ctx.emit('api-session/added', deletion.cold)
+        }
+        throw error
+      }
+      return { deleted: true }
+    } catch (error) {
+      const failure = this.deletionFailure(sessionId, signal, error)
+      this.ctx.emit('api-session/error', sessionId, failure.message)
+      throw failure
+    }
   }
 
   /**
@@ -188,6 +244,7 @@ export class SessionCommandController {
             : { reasoningEffort: brandString<ReasoningEffortId>(request.reasoningEffort) }),
         }
         await this.ctx.llm.resolveCallConfig(selected)
+        this.agents.assertAdmission(agent.id)
         agent.model.select(selected)
         void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
           this.ctx.logger.warn(
@@ -218,6 +275,7 @@ export class SessionCommandController {
       throw new RemoteError('gateway/internal', 'renaming is unavailable: this deployment mounts no session-title service', {})
     }
     try {
+      this.agents.assertAdmission(agent.id)
       const accepted = titles.rename(agent.session, request.title)
       return { title: accepted.title, seq: accepted.eventSeq }
     } catch (error) {
@@ -248,15 +306,7 @@ export class SessionCommandController {
     } catch {
       throw new RemoteError('gateway/bad-request', 'atSeq must be a non-negative safe integer', {})
     }
-    if (request.allowMigration === false && this.ctx.sessions.get(request.sessionId) === undefined) {
-      const stored = await this.ctx.get('sessionPersistence')?.stat(request.sessionId)
-      if (stored?.formatStatus === 'migration-required' && this.ctx.sessions.get(request.sessionId) === undefined) {
-        throw new RemoteError('session/migration-required', 'Open the source Session to complete migration before forking', {
-          sessionId: request.sessionId,
-        })
-      }
-    }
-    return this.forkSession(request.sessionId, () => ({ cut }))
+    return this.forkSession(request.sessionId, () => ({ cut }), request.allowMigration)
   }
 
   /**
@@ -267,6 +317,7 @@ export class SessionCommandController {
    * the Workspace the source belongs to. The source is never changed.
    * @param sessionId - source Session.
    * @param plan - inspects the observed source and returns the cut, child header fields, and setup hooks.
+   * @param allowMigration - false refuses a cold source that needs migration.
    * @returns the new Session identity.
    * @throws {RemoteError} `session/not-found`; whatever `plan` throws; `session/fork-unavailable` when no stored
    *   event satisfies the cut; the `agent-preset/*` refusal of the source's Agent preset, before any child is
@@ -274,7 +325,17 @@ export class SessionCommandController {
    *   cannot be stored or published, in which case a stored child stays a complete stored Session; or
    *   `session/workspace-attach-failed`, carrying the child id, once the child is published.
    */
-  async forkSession(sessionId: SessionId, plan: ForkPlanner): Promise<SessionForkValue> {
+  async forkSession(sessionId: SessionId, plan: ForkPlanner, allowMigration?: boolean): Promise<SessionForkValue> {
+    using publication = new DisposableStack()
+    publication.use(this.agents.publishing(sessionId))
+    if (allowMigration === false && this.ctx.sessions.get(sessionId) === undefined) {
+      const stored = await this.ctx.get('sessionPersistence')?.stat(sessionId)
+      if (stored?.formatStatus === 'migration-required' && this.ctx.sessions.get(sessionId) === undefined) {
+        throw new RemoteError('session/migration-required', 'Open the source Session to complete migration before forking', {
+          sessionId,
+        })
+      }
+    }
     let observed: SessionObservation
     try {
       observed = await this.ctx.sessionQuery.observeSession(sessionId)
@@ -305,6 +366,7 @@ export class SessionCommandController {
       throw new RemoteError('gateway/internal', `failed to resolve fork workspace for session "${sessionId}": ${String(error)}`, {})
     }
     const childId = brandString<SessionId>(`session-${randomUUID()}`)
+    publication.use(this.agents.publishing(childId))
     const composition = await this.agents.composeAgent(this.agents.presetForObservation(source))
     try {
       const agents = this.ctx.agents
@@ -317,16 +379,15 @@ export class SessionCommandController {
           ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
         },
       })
-      await agents.createFromData(child, {
+      this.agents.retain(await agents.createFromData(child, {
         agentOptions,
         setup: async (agentCtx, agent) => {
           await chosen.beforePresetMount?.(agentCtx, agent)
           await composition.setup(agentCtx, agent)
           await chosen.afterPresetMount?.(agentCtx, agent)
         },
-      })
+      }))
     } catch (error) {
-      // TODO: once Sessions can be deleted, delete `childId` here when `createFromData` failed after `data.fork` stored it.
       throw new RemoteError('gateway/internal', `failed to fork session "${sessionId}": ${String(error)}`, {})
     }
     if (workspace !== undefined) {
@@ -356,6 +417,7 @@ export class SessionCommandController {
     if (request.content.length === 0) {
       try {
         return await agent.runMaintenance(() => {
+          this.agents.assertAdmission(agent.id)
           const inbox = agent.inbox
           if (request.mode !== 'queue' || this.continuation.stateOf(agent.session).ending === null
             || inbox.nextTurn.length > 0 || inbox.nextStep.some(message => message.source.kind === 'user')) {
@@ -402,6 +464,7 @@ export class SessionCommandController {
             { sessionId: agent.id },
           )
         }
+        this.agents.assertAdmission(agent.id)
         using binding = this.ctx.fileUploads.bindPrompt(agent, admission.receiptIds, request.requestId)
         if (request.mode === 'steer') agent.steer(message)
         else agent.followup(message)
@@ -564,6 +627,7 @@ export class SessionCommandController {
 
   /** Enforce the queue-mutation ownership fence (ordinary sessions and live own-suffix continuable children). */
   private assertQueueMutable(agent: Agent, sessionId: SessionId): void {
+    this.agents.assertAdmission(sessionId)
     if (!hasApiSessionSubagentOwner(agent.session)) return
     const snapshot = this.ctx.sessionProjections.getProjections(agent.session, ['subagent'])
     // A stopped subagent unit fails the ownership check as its own fold did.
@@ -599,6 +663,49 @@ export class SessionCommandController {
     const found = await this.agents.resolveAgent(sessionId)
     if ('error' in found) throw found.error
     return found.agent
+  }
+
+  private deletionFailure(sessionId: SessionId, signal: AbortSignal, error: unknown): RemoteError {
+    const remote = remoteErrorOf(error)
+    if (remote !== undefined) return remote
+    if (error instanceof WorkspaceSessionDeleteOriginError) return deleteUnavailable(sessionId, 'subagent-owned')
+    if (error instanceof WorkspaceSessionDeleteUnsupportedError) {
+      return new RemoteError('session/delete-unsupported', 'This store cannot verify Session deletion.', { sessionId })
+    }
+    if (signal.aborted && error === signal.reason) return new RemoteError('gateway/cancelled', 'Session deletion cancelled.', {})
+    this.ctx.logger.warn(`session-controller: deletion of "${sessionId}" failed: ${errorChain(error)}`)
+    const seen = new Set<Error>()
+    for (let failure = error; failure instanceof Error && !seen.has(failure); failure = failure.cause) {
+      seen.add(failure)
+      if (deletionIncomplete(failure)) {
+        return new RemoteError('gateway/internal', 'History may be gone. Cleanup or Workspace reconciliation is incomplete. Inspect the store before retrying.', {})
+      }
+      if (failure.name === 'SessionAlreadyOwnedError') return deleteUnavailable(sessionId, 'persistence-conflict')
+      if (!('code' in failure)) continue
+      switch (failure.code) {
+        case 'WORKSPACE_SESSION_DELETE_ACTIVE':
+          return deleteUnavailable(sessionId, 'running')
+        case 'WORKSPACE_SESSION_DELETE_ATTACHED':
+          return deleteUnavailable(sessionId, 'foreign-agent')
+        case 'WORKSPACE_SESSION_DELETE_DESCENDANTS':
+          return new RemoteError('gateway/bad-request', 'This Session has subagents or side conversations. Deletion would affect other histories.', {})
+        case 'SESSION_DELETE_UNSUPPORTED':
+          return new RemoteError('session/delete-unsupported', 'This store cannot verify Session deletion.', { sessionId })
+        case 'SESSION_DELETE_LOADING':
+          return deleteUnavailable(sessionId, 'persistence-conflict')
+        case 'SESSION_DELETE_CHANGED':
+          return new RemoteError('session/delete-unavailable', 'Session storage changed. Refresh and verify the selected Session before retrying.', {
+            sessionId, reason: 'persistence-conflict', storageCode: failure.code,
+          })
+        case 'SESSION_DELETE_UNIDENTIFIED':
+        case 'SESSION_DELETE_UNSAFE':
+        case 'SESSION_DELETE_RESIDUE':
+          return new RemoteError('session/delete-unavailable', 'The Host cannot verify this Session. Inspect storage before retrying.', {
+            sessionId, reason: 'persistence-conflict', storageCode: failure.code,
+          })
+      }
+    }
+    return new RemoteError('gateway/internal', 'Session deletion failed. Check the Host log and refresh before retrying.', {})
   }
 
   private rejectCreation(error: unknown): never {

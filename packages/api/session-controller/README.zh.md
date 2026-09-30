@@ -29,6 +29,12 @@ kind: "package-reference"
 
 fork 保留包含截点的 `atSeq` 请求字段，并默认选择已完成轮次的截点。`session.fork` 运行 Host fork，即 `ctx.sessionController.forkSession(sessionId, plan)`，其他 Host API 域在进程内调用它：它在不恢复来源的情况下观察来源，调用 `plan` 选择截点、子 header 字段与 setup 钩子，向 `data.fork(childId, { at, meta, signal })` 传入控制器卸载时触发的取消信号，等待它返回，再用与其他激活路径相同的 Agent 选项将子数据交给 `ctx.agents.createFromData(child, { agentOptions, setup })`。[Session 子系统页](../../../docs/subsystems/session.zh.md#host-fork)定义了截点种类与钩子。子会话 log 依次包含截至截点的父事件、子会话的标记和修复事件。截点是已存储事件：冷观察的 `persistedEventCount` 同时限定默认截点和显式 `atSeq`，因此冷读取在内存中追加的中断轮次结束事件既不会被选为截点，也不会被继承，存储共享的父前缀正好截至截点。后端在共享或复制父会话的已存储前缀之前先排空父写者；父会话已存储历史短于截点时不会创建子会话。创建参数见 [fork 升级指南](../../../docs/upgrade-guide/v0.2.2-rc.3/session-fork-source/guide.zh.md)。
 
+`session/delete` 只接受所有者提交的 `{ sessionId }`。先确认 `ctx.sessions.delete` 存在，且 `ctx.remoteAccess.source('session', sessionId, 'session/delete')` 允许该操作。直接调用 `ctx.sessions.delete(sessionId, signal?)`，无需打开会话。成功时返回 `{ ok: true, value: { deleted: true } }`。即使先收到回复，也要等到 `api-session/removed` 事件到达后再移除列表行。
+
+Host 阻止新的激活请求，等待已有的恢复、创建和 fork 操作完成，包括将会话加入 Workspace。它只释放自己取得的、仍与当前实例匹配的空闲 Agent。子代理会话即使已离线也不能单独删除。有子代理或侧边对话后代的会话也不能删除。Host 调用 [Workspace 注册表](../../workspace/workspace/README.zh.md) 的单会话操作，不会停止工作。注册表通过 `workspace/session-deleted` 通知已确认删除的会话。控制器只抑制本次操作所释放的会话实例的重复移除通知。
+
+`session/delete-unavailable` 在 `details.sessionId` 中指明会话，原因可以是 `running`、`subagent-owned`、`foreign-agent`、`stale-handle`、`persistence-conflict` 或 `deleting`。冲突带有 `details.storageCode` 时，重试前应先检查存储。`session/delete-unsupported` 表示存储无法验证删除。目标有上述后代时返回 `gateway/bad-request`。只能在移除开始前取消操作。如果连接中断或收到 `gateway/internal`，重试前应检查 Host 日志并刷新列表。即使清理或注册表更新失败，历史也可能已被移除。
+
 提示重试按首次已提交入队记录中的请求标识去重，消息被领取或删除后仍然有效。异步附件准备结束后再次检查，因此并发重试只接受一条输入。接受确认入队，不代表执行或完成。
 
 控制器通过可选服务方法 `agentPresets.presetForSession(session)` 读取 Session 已记录的预设。null 结果表示未记录预设；服务缺席表示控制器无法获知预设身份。

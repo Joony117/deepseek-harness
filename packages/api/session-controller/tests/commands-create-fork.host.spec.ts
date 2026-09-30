@@ -375,13 +375,18 @@ describe('Session fork failures', () => {
     ctx.provide('workspaceRegistry', { list: () => [] } as never)
     const source = await completedSession(ctx, 'preset-source', '/workspace')
     const headers = captureForks(ctx)
-    const controller = new SessionCommandController(ctx, controllerAgents(ctx, {
+    const agents = controllerAgents(ctx, {
       composeAgent: () => Promise.resolve({ agentPreset: 'minimal', setup: () => {} }),
-    }), '/default')
+    })
+    const create = vi.spyOn(ctx.agents, 'createFromData')
+    const retain = vi.spyOn(agents, 'retain')
+    const controller = new SessionCommandController(ctx, agents, '/default')
 
     const forked = await controller.fork({ sessionId: source.id })
     expect(forked.sessionId).toMatch(/^session-/)
     expect(headers).toMatchObject([{ id: forked.sessionId, agentPreset: 'minimal' }])
+    expect(retain).toHaveBeenCalledOnce()
+    expect(retain.mock.calls[0]?.[0]).toBe(await create.mock.results[0]?.value)
     await ctx.fiber.dispose()
   })
 })

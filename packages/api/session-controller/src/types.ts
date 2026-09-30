@@ -145,6 +145,13 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     }
     'session/projections-unavailable': Record<string, never>
     'session/writer-held': { readonly sessionId: SessionId }
+    'session/delete-unavailable': {
+      readonly sessionId: SessionId
+      readonly reason: SessionDeleteRefusal
+      /** Verification failures requiring inspection before a retry. */
+      readonly storageCode?: 'SESSION_DELETE_CHANGED' | 'SESSION_DELETE_UNIDENTIFIED' | 'SESSION_DELETE_UNSAFE' | 'SESSION_DELETE_RESIDUE'
+    }
+    'session/delete-unsupported': { readonly sessionId: SessionId }
     'session/agent-busy': { readonly reason: string }
     'session/invalid-time-zone': { readonly value: string }
     'session/workspace-attach-failed': { readonly sessionId: SessionId; readonly workspaceId: string }
@@ -297,6 +304,27 @@ export interface SessionForkRequest {
 /** Identity of a newly forked Session. */
 export interface SessionForkValue {
   readonly sessionId: SessionId
+}
+
+/** Reason the Host refused to delete the requested Session. */
+export type SessionDeleteRefusal =
+  | 'running'
+  | 'subagent-owned'
+  | 'foreign-agent'
+  | 'stale-handle'
+  | 'persistence-conflict'
+  | 'deleting'
+
+/** One Session selected for permanent removal. Descendants are never included. */
+export interface SessionDeleteRequest {
+  /** Identity the owner confirmed for deletion. */
+  readonly sessionId: SessionId
+}
+
+/** Storage and the Workspace registry confirmed the Session is absent. */
+export interface SessionDeleteValue {
+  /** True for a successful removal or a verified clean absence. */
+  readonly deleted: true
 }
 
 /** Session prompt request. */
@@ -661,7 +689,8 @@ declare module '@deepseek-ai/cordis' {
      */
     'api-session/added'(summary: SessionSummary): void
     /**
-     * A Session left the live Host registry.
+     * A Session left the live Host registry or the Workspace registry confirmed
+     * its permanent deletion. An owner deletion reports only the latter.
      * @mode emit
      * @param sessionId - removed Session identity.
      */

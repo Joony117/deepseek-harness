@@ -1,6 +1,7 @@
 /** Client catalog projection, explicitly retained scopes, streams, and Host operations. */
 import { listedWorkingDirectory } from '@deepseek-ai/dsh-util-workspace-path'
 import { Context } from '@deepseek-ai/cordis'
+import { TestSessions } from '@deepseek-ai/dsh-client-test-runtime'
 import { describe, expect, vi } from 'vitest'
 import type { SessionId } from '@deepseek-ai/dsh-api-remotes/client'
 import type { SessionReference } from '../src/client/contract/sessions.ts'
@@ -57,6 +58,7 @@ const it = createClientTest({ roster: API_ROSTER }).extend<{ bench: BenchFactory
 /** Refresh the manager list from programmable rows and flush the microtask batch. */
 type FeedRow = {
   id: string
+  agentAvailable?: boolean
   cwd?: string
   parentId?: string
   origin?: 'subagent'
@@ -67,7 +69,7 @@ type FeedRow = {
 
 async function feedList(b: Bench, rows: FeedRow[]): Promise<void> {
   b.mock.remote.session.list.mockResolvedValue(ok({
-    items: rows.map(r => ({ agentAvailable: true,
+    items: rows.map(r => ({ agentAvailable: r.agentAvailable ?? true,
       sessionId: sid(r.id), updatedAt: 1, running: r.running ?? false, blank: r.blank ?? false,
       ...(r.cwd !== undefined ? { cwd: r.cwd } : {}),
       ...(r.parentId !== undefined ? { parentSessionId: sid(r.parentId) } : {}),
@@ -1051,6 +1053,70 @@ describe('create', () => {
       rpcError: { code: 'session/workspace-attach-failed' },
     })
     expect(b.svc.list.getSnapshot().byId[sid('published')]).toMatchObject({ id: 'published', blank: true })
+  })
+})
+
+describe('delete', () => {
+  it('forwards the signal without opening a Session and waits for removal on each Client', async ({ bench }) => {
+    const first = bench()
+    const second = bench()
+    const id = sid('deleted')
+    for (const client of [first, second]) await feedList(client, [{ id }])
+    const { signal } = new AbortController()
+    const reply = ok({ deleted: true as const })
+    first.mock.remote.session.delete.mockResolvedValueOnce(reply)
+    await expect(first.svc.delete(id, signal)).resolves.toEqual(reply)
+    expect(first.mock.remote.session.delete).toHaveBeenCalledExactlyOnceWith({ sessionId: id }, signal)
+    for (const client of [first, second]) {
+      expect(client.svc.binding(id)).toBeUndefined()
+      expect(client.svc.list.getSnapshot().ids).toEqual([id])
+      client.svc.handleSessionRemoved(id)
+      await Promise.resolve()
+      expect(client.svc.list.getSnapshot().ids).toEqual([])
+    }
+  })
+
+  it('keeps a refused cold row and reports a transport failure without refreshing it', async ({ bench }) => {
+    const b = bench()
+    const sessionId = sid('busy')
+    await feedList(b, [{ id: sessionId, agentAvailable: false }])
+    const error = new RemoteError('session/delete-unavailable', 'busy', { sessionId, reason: 'persistence-conflict' })
+    b.mock.remote.session.delete.mockResolvedValueOnce(err(error)).mockRejectedValueOnce(new Error('disconnected'))
+    await expect(b.svc.delete(sessionId)).resolves.toEqual({ ok: false, error })
+    await expect(b.svc.delete(sessionId)).rejects.toThrow('disconnected')
+    expect(b.mock.remote.session.list).toHaveBeenCalledOnce()
+    expect(b.svc.list.getSnapshot().ids).toEqual([sessionId])
+  })
+
+  it('replays an authoritative removal over an older refresh even before acknowledgement', async ({ bench }) => {
+    const b = bench()
+    const id = sid('stale')
+    await feedList(b, [{ id }])
+    const gate = Promise.withResolvers<void>()
+    b.unblock.push(gate.resolve)
+    b.mock.remote.session.list.mockImplementationOnce(async () => {
+      await gate.promise
+      return ok({ items: [{ sessionId: id, updatedAt: 1, agentAvailable: false, running: false, blank: false }] })
+    })
+    b.mock.remote.session.delete.mockImplementationOnce(async () => {
+      await gate.promise
+      return ok({ deleted: true as const })
+    })
+    const refresh = b.svc.refresh()
+    const deleting = b.svc.delete(id)
+    b.svc.handleSessionRemoved(id)
+    gate.resolve()
+    await Promise.all([refresh, deleting])
+    expect(b.svc.list.getSnapshot().ids).toEqual([])
+  })
+
+  it('records the target and signal in the shared runtime without changing its list', async ({ bench }) => {
+    const sessions = new TestSessions(async run => { await run() }, bench().ctx)
+    const id = await sessions.add({ id: 'fixture' })
+    const { signal } = new AbortController()
+    await expect(sessions.delete(id, signal)).resolves.toEqual({ ok: true, value: { deleted: true } })
+    expect(sessions.calls).toEqual([{ method: 'delete', args: [id, signal] }])
+    expect(sessions.list.getSnapshot().ids).toEqual([id])
   })
 })
 

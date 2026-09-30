@@ -33,6 +33,8 @@ import type {
   SessionControlFrame,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionFollowFrame,
   SessionFollowRequest,
   SessionForkRequest,
@@ -170,11 +172,19 @@ export class SessionController extends TypertRemoteService {
       ctx.emit('api-session/added', this.listState.summaryFor(session))
     })
     ctx.on('session/disposed', (session) => {
-      ctx.emit('api-session/removed', session.id)
+      if (this.agents.removalOf(session) === undefined) ctx.emit('api-session/removed', session.id)
+    })
+    ctx.on('workspace/session-deleted', ({ sessionIds }) => {
+      for (const id of new Set(sessionIds)) {
+        if (ctx.sessions.get(id) === undefined) ctx.emit('api-session/removed', id)
+      }
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
       if (ctx.sessions.get(agent.id) === agent.session) {
-        ctx.emit('api-session/added', this.listState.summaryFor(agent.session))
+        const summary = this.listState.summaryFor(agent.session)
+        const deletion = this.agents.removalOf(agent.session)
+        if (deletion === undefined) ctx.emit('api-session/added', summary)
+        else deletion.cold = summary
       }
     }
     ctx.on('agent/created', publishAgentAvailability)
@@ -257,6 +267,22 @@ export class SessionController extends TypertRemoteService {
   @Remote('create')
   create(request: SessionCreateRequest): Promise<SessionCreateValue> {
     return this.commands.create(request)
+  }
+
+  /**
+   * Permanently remove one owner-selected Session without stopping work or deleting descendants.
+   * @param request - Session identity used for Gateway resource resolution.
+   * @param signal - cancellation before storage removal.
+   * @returns confirmation after the registry has verified absence.
+   */
+  @Remote('delete')
+  async delete(request: SessionDeleteRequest, signal: AbortSignal): Promise<SessionDeleteValue> {
+    if (principalOf(this.ctx.invocation) !== undefined) {
+      throw new RemoteError('remote-access/denied', 'Only the owner can delete Sessions.', {
+        action: 'session/delete', reason: 'owner-only',
+      })
+    }
+    return this.commands.delete(request, signal)
   }
 
   /**

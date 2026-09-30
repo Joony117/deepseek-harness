@@ -7,9 +7,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import type { AgentContext } from '../scope.ts'
-import type { SessionSearchFrame, SessionSearchStreamRequest } from '../../types.ts'
+import type { SessionDeleteValue, SessionSearchFrame, SessionSearchStreamRequest } from '../../types.ts'
 import type { SessionBinding, SessionListState } from '../sessions/service.ts'
 import type { SessionFace } from './session.ts'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
@@ -156,6 +157,13 @@ export interface ISessions {
     /** False refuses source migration; omission preserves the Host default. */
     allowMigration?: boolean
   }): Promise<SessionId>
+  /**
+   * Request permanent deletion of one Session. Only a Host event removes its row.
+   * @param sessionId - Session selected by the owner.
+   * @param signal - optional cancellation before removal begins.
+   * @returns confirmation or the Host refusal, without opening the Session.
+   */
+  delete?(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>>
   /**
    * Borrow an already-retained Agent-scoped Context without extending its lifetime.
    * @param id - session id.
