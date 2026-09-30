@@ -58,7 +58,11 @@ await ctx.sessionPersistence.flush()                           // backend-wide d
 
 ### 删除会话
 
-删除是可选能力：`capabilities().delete` 报告后端能否删除已存储会话。`reserveDeletion(id)` 不等待地获取并持有该会话的跨进程写锁，返回 `SessionDeletionReservation`；只要有写入者持有该会话，它就以 `SessionAlreadyOwnedError` 拒绝，不支持删除的后端以错误码为 `SESSION_DELETE_UNSUPPORTED` 的 `HarnessError` 拒绝。持有预留期间，已存储会话在任何进程中的 `create` 与写模式打开都会被拒绝；尚无存储历史的会话只在持有预留的进程内被拒绝，因为它不取得跨进程锁。读取、`stat` 与 `list` 照常工作。`reservation.delete()` 删除已存储历史；之后 `stat` 返回 `undefined`，`list` 不再包含该会话，`open` 抛出 `SessionPersistenceNotFoundError`。`reservation.release()` 或释放（dispose）预留会结束预留而不删除。预留只在持有它的进程存活期间有效；删除 fork 父会话不影响以复制的 `parentSource` 创建的 fork。
+调用 `reserveDeletion(id)` 前，先检查 `capabilities().delete`。不支持删除的后端会返回 `SESSION_DELETE_UNSUPPORTED`。预留会立即认领写入权，遇到争用时抛出 `SessionAlreadyOwnedError`。对于已存储的会话，预留还会获取跨进程锁。对于不存在的 id，只有持有预留的后端会排除其他写入者。普通预留允许读取。两种模式都允许 `stat` 和 `list`。
+
+如需验证后再删除，先确认 `delete` 和 `verifiedDelete` 均为 true，再调用 `reserveDeletion(id, { verified: true })`。任一标记缺失或为 false 时，必须拒绝操作。带验证的预留会核对每个已存储代际的身份，并在持有预留的后端中排除冲突的读取和迁移。开始移除前的最后一次检查仍接受取消请求。
+
+调用 `reservation.delete()` 删除历史。成功后，`stat` 返回 `undefined`，`list` 不再包含该会话，`open` 抛出 `SessionPersistenceNotFoundError`。复制了 `parentSource` 的 fork 保留其历史。历史消失后，清理仍可能失败。重试前请查阅[后端恢复说明](../session-persistence-jsonl/README.zh.md#删除会话)。请始终使用 `await using` 或在 `finally` 块中调用 `release()` 释放预留。只释放预留而不执行删除会保留历史。
 
 ### 实时写路径与关闭排空
 

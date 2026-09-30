@@ -11,7 +11,7 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { errorChain } from '@deepseek-ai/dsh-llm'
+import { errorChain, HarnessError } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionHeader, SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
 import {
   assertContiguous,
@@ -39,6 +39,12 @@ export const LIVE_WRITE_BATCH_MAX_DELAY_MS = 200
 
 /** The file-storage primitives the handle drives on its owning service. */
 export interface JsonlHandleStorage {
+  /**
+   * Keep a read visible to deletion even if the handle closes before the read settles.
+   * @param id - session being read.
+   * @returns the operation's read registration.
+   */
+  beginRead(id: SessionId): Disposable
   /** Append encoded lines; `isMaterialized` selects create-vs-extend publication. */
   persistBatch(
     header: SessionHeader,
@@ -131,6 +137,7 @@ export class JsonlSessionHandle implements SessionHandle {
       throw new TypeError(`read length must be a non-negative safe integer, got ${String(length)}`)
     }
     options?.signal?.throwIfAborted()
+    using _read = this.storage.beginRead(this.id)
     let result: SessionHandleReadResult
     const primed = this.state.primed
     if (primed !== undefined) {
@@ -401,6 +408,10 @@ export class JsonlBackendTracker {
   private readonly pending = new Map<SessionId, PendingSession>()
   /** Held deletion reservations; teardown releases what a caller left behind. */
   private readonly reservations = new Map<SessionId, SessionDeletionReservation>()
+  private readonly acquiring = new Set<Promise<SessionDeletionReservation>>()
+  private disposing = false
+  /** Counts operations that can outlive a handle or its last migration waiter. */
+  private readonly readers = new Map<SessionId, number | 'deleting'>()
   private counter = 0
 
   /** @param name - backend label used in in-memory revision tokens and teardown errors. */
@@ -439,12 +450,67 @@ export class JsonlBackendTracker {
   }
 
   /**
+   * Register a read before its first await, through handle adoption or settlement.
+   * @param id - the session being read.
+   * @returns the read registration, scoped to the operation.
+   */
+  beginRead(id: SessionId): Disposable {
+    const count = this.readers.get(id) ?? 0
+    if (count === 'deleting') {
+      throw new HarnessError(`Session "${id}" is reserved for verified deletion`, 'SESSION_DELETE_LOADING')
+    }
+    this.readers.set(id, count + 1)
+    return {
+      [Symbol.dispose]: () => {
+        const remaining = this.readers.get(id)
+        if (typeof remaining === 'number' && remaining > 1) this.readers.set(id, remaining - 1)
+        else this.readers.delete(id)
+      },
+    }
+  }
+
+  /**
+   * Exclude readers for the lifetime of an already acquired write claim.
+   * @param id - the claimed session.
+   * @throws {HarnessError} with `SESSION_DELETE_LOADING` for a local reader or migration.
+   */
+  excludeReaders(id: SessionId): void {
+    if (this.readers.has(id) || [...this.openHandles].some(handle => handle.id === id)) {
+      throw new HarnessError(`Session "${id}" has an active reader or migration`, 'SESSION_DELETE_LOADING')
+    }
+    this.readers.set(id, 'deleting')
+  }
+
+  /**
    * Drop a write claim: roll a failed write open, unmaterialized creation, or deletion reservation back.
    * @param id - the session whose claim is dropped.
    */
   releaseClaim(id: SessionId): void {
     this.writers.delete(id)
     this.pending.delete(id)
+    if (this.readers.get(id) === 'deleting') this.readers.delete(id)
+  }
+
+  /**
+   * Keep teardown waiting for acquisitions that have not adopted a reservation yet.
+   * @param acquire - acquires and registers the reservation or rolls its claim back.
+   * @returns the acquired reservation.
+   */
+  async trackDeletion(acquire: () => Promise<SessionDeletionReservation>): Promise<SessionDeletionReservation> {
+    this.assertAcceptingDeletion()
+    const pending = acquire()
+    this.acquiring.add(pending)
+    try {
+      return await pending
+    } finally {
+      this.acquiring.delete(pending)
+    }
+  }
+
+  private assertAcceptingDeletion(): void {
+    if (this.disposing) {
+      throw new HarnessError(`${this.name} is unloading`, 'SESSION_DELETE_UNAVAILABLE')
+    }
   }
 
   /**
@@ -453,6 +519,7 @@ export class JsonlBackendTracker {
    * @param id - the reserved session.
    */
   adoptDeletion(reservation: SessionDeletionReservation, id: SessionId): void {
+    this.assertAcceptingDeletion()
     this.reservations.set(id, reservation)
   }
 
@@ -595,8 +662,13 @@ export class JsonlBackendTracker {
    */
   install(ctx: Context): () => Promise<void> {
     const { writers, openHandles, reservations, name } = this
+    const stopAcquiring = async (): Promise<void> => {
+      this.disposing = true
+      await Promise.allSettled(this.acquiring)
+    }
     return ctx.effect(function* () {
       yield async () => {
+        await stopAcquiring()
         const errors: unknown[] = []
         for (const reservation of [...reservations.values()]) {
           try {

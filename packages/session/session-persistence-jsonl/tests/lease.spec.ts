@@ -12,7 +12,7 @@
  */
 
 import { existsSync } from 'node:fs'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -42,7 +42,7 @@ const refuse = vi.hoisted(() => ({
   flock: false,
   /** Next flock call fails EWOULDBLOCK. */
   flockBusy: false,
-  /** Next stat of a lock file fails EACCES (unreadable path). */
+  /** Next lstat of a lock file fails EACCES (unreadable path). */
   lockStat: false,
   /** For N further lock-path stats: unlink and recreate the file first, so the locked inode is orphaned. */
   swapLockOnStat: 0,
@@ -64,12 +64,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       return (actual.open as (path: unknown, ...args: never[]) => Promise<unknown>)(path, ...rest)
     }) as typeof actual.open,
-    stat: (async (path: unknown, ...rest: never[]) => {
+    lstat: (async (path: unknown, ...rest: never[]) => {
       const at = String(path)
       if (at.endsWith(LOCK)) {
         if (refuse.lockStat) {
           refuse.lockStat = false
-          denied('stat')
+          denied('lstat')
         }
         if (refuse.dropLockOnStat) {
           refuse.dropLockOnStat = false
@@ -80,8 +80,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
           await actual.writeFile(at, '')
         }
       }
-      return (actual.stat as (path: unknown, ...args: never[]) => Promise<unknown>)(path, ...rest)
-    }) as typeof actual.stat,
+      return (actual.lstat as (path: unknown, ...args: never[]) => Promise<unknown>)(path, ...rest)
+    }) as typeof actual.lstat,
   }
 })
 
@@ -156,6 +156,41 @@ const EVENTS = [
 ] as const
 
 describe('cross-process write lock', () => {
+  it.skipIf(process.platform === 'win32')('preserves existing lock bytes on acquisition and contention', async () => {
+    const root = await freshRoot()
+    const path = join(root, LOCK)
+    const id = meta('preserve').id
+    await writeFile(path, 'existing bytes')
+    const lease = await SessionWriteLease.acquire(root, id)
+    try {
+      await expect(SessionWriteLease.acquire(root, id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      expect(await readFile(path, 'utf8')).toBe('existing bytes')
+    } finally {
+      await lease.release()
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('refuses a lock symlink and preserves its target', async () => {
+    const root = await freshRoot()
+    const target = join(root, 'target')
+    await writeFile(target, 'preserve')
+    await symlink(target, join(root, LOCK))
+    await expect(SessionWriteLease.acquire(root, meta('linked').id)).rejects.toThrow()
+    expect(await readFile(target, 'utf8')).toBe('preserve')
+  })
+
+  it.skipIf(process.platform !== 'win32')('holds the Windows semaphore without creating a lock file', async () => {
+    const root = await freshRoot()
+    const id = meta('semaphore').id
+    const lease = await SessionWriteLease.acquire(root, id)
+    try {
+      await expect(SessionWriteLease.acquire(root, id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      expect(existsSync(join(root, LOCK))).toBe(false)
+    } finally {
+      await lease.release()
+    }
+  })
+
   it('excludes a second instance while the holder is live, and admits it after close', async () => {
     const root = await freshRoot()
     const first = await mount(root)
@@ -297,7 +332,7 @@ describe('cross-process write lock', () => {
     await expect(backend.open(brandString<SessionId>('win-contended'), 'write')).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
   })
 
-  it.skipIf(process.platform === 'win32')('surfaces a lock-path stat refusal from the inode verification', async () => {
+  it.skipIf(process.platform === 'win32')('surfaces a lock-path lstat refusal from the inode verification', async () => {
     const root = await freshRoot()
     const backend = await mount(root)
     const writer = await backend.create(meta('stat-blocked'))

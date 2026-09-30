@@ -14,7 +14,7 @@ import {
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
 import { readdirSync, type Dirent } from 'node:fs'
-import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
+import { open, mkdir, readdir, realpath, link, lstat, rm, stat, truncate } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
@@ -38,7 +38,10 @@ import {
 } from '@deepseek-ai/dsh-session-persistence'
 import { JsonlBackendTracker, JsonlSessionHandle, type StorageHandleState } from './storage.ts'
 import { SessionWriteLease } from './lease.ts'
-import { isDeletionResidue, JsonlSessionDeletionReservation, type JsonlDeletionOwner } from './deletion.ts'
+import {
+  isDeletionResidue, JsonlSessionDeletionReservation, verifiedResidueOwner,
+  type JsonlDeletionOwner, type JsonlDeletionVerification,
+} from './deletion.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { SESSION_FORMAT_VERSION, SessionLogOffset } from '@deepseek-ai/dsh-session'
@@ -203,6 +206,14 @@ interface ResolvedJsonlGeneration {
   readonly sourcePath: string
   readonly sourceVersion: number
   readonly currentPath: string
+}
+
+/** A real session directory and all of its canonical generations, including predecessors. */
+interface DeletionTarget {
+  readonly dir: string
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly generations: readonly ResolvedJsonlGeneration[]
 }
 
 /** One listed generation header and the file revision it was read from. */
@@ -394,7 +405,11 @@ export class JsonlSessionPersistence extends SessionPersistence {
       }
       this.notifyFlushed(id)
     },
-    reportResidue: (path, error) => {
+    reportResidue: (path, error, verified) => {
+      if (verified) {
+        this.ctx.logger.error(`${name}: inspect retained session residue "${path}" before retrying deletion: ${String(error)}`)
+        return
+      }
       this.ctx.logger.warn(`${name}: deleted session residue "${path}" remains until a later listing removes it: ${String(error)}`)
     },
   }
@@ -446,6 +461,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * @returns a commit operation that validates related sources before publishing the history.
    */
   async prepare(id: SessionId, signal?: AbortSignal): Promise<PreparedLegacySession> {
+    using _read = this.tracker.beginRead(id)
     await this.ensureRootEncoding()
     signal?.throwIfAborted()
     const stored = await this.requireStoredLog(id, signal)
@@ -540,6 +556,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * the parent does.
    */
   private async forkPrefix(parentId: SessionId, endSeq: SessionLogOffsetType, signal?: AbortSignal): Promise<readonly SessionEvent[]> {
+    using _read = this.tracker.beginRead(parentId)
     await this.tracker.settleWriter(parentId)
     signal?.throwIfAborted()
     const stored = (await this.requireStoredLog(parentId, signal)).events
@@ -558,6 +575,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    */
   async open(id: SessionId, access: SessionAccess, options?: SessionPersistenceOpenOptions): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
+    using _read = access === 'read' ? this.tracker.beginRead(id) : undefined
     await this.ensureRootEncoding()
     options?.signal?.throwIfAborted()
     if (access === 'read') await this.tracker.closeCompletion(id)
@@ -744,49 +762,180 @@ export class JsonlSessionPersistence extends SessionPersistence {
 
   /**
    * Report the optional operations this backend supports.
-   * @returns `delete: true`.
+   * @returns support for both ordinary and verified deletion.
    */
   capabilities(): SessionPersistenceCapabilities {
-    return { delete: true }
+    return { delete: true, verifiedDelete: true }
   }
 
   /**
    * Claim the session in this process and take its kernel write lock without
    * waiting; a session with no stored directory takes only the claim.
    * @param id - the session to reserve.
-   * @param options - optional cancellation.
+   * @param options - optional verification and cancellation. Verified reservations
+   *   exclude local readers and observe cancellation until the rename starts.
    * @returns the held reservation.
    * @throws {SessionAlreadyOwnedError} when a writer or another reservation
    *   holds the session in this process, or another process holds its lock.
+   * @throws {HarnessError} with `SESSION_DELETE_LOADING` for an active local read or migration,
+   *   or `SESSION_DELETE_RESIDUE` when an earlier verified cleanup still needs review.
    * @throws {Error} when the selected log names a different session, which a
    *   case-insensitive filesystem produces for an id the caller mistyped.
    */
-  async reserveDeletion(id: SessionId, options?: SessionPersistenceReserveDeletionOptions): Promise<SessionDeletionReservation> {
-    options?.signal?.throwIfAborted()
-    await this.ensureRootEncoding()
-    options?.signal?.throwIfAborted()
+  reserveDeletion(id: SessionId, options?: SessionPersistenceReserveDeletionOptions): Promise<SessionDeletionReservation> {
+    return this.tracker.trackDeletion(() => this.acquireDeletion(id, options?.verified === true, options?.signal))
+  }
+
+  private async acquireDeletion(id: SessionId, verified: boolean, signal?: AbortSignal): Promise<SessionDeletionReservation> {
+    signal?.throwIfAborted()
+    if (verified) {
+      const support = this.capabilities()
+      if (!support.delete || !support.verifiedDelete) {
+        throw new HarnessError('This backend cannot verify session deletion', 'SESSION_DELETE_UNSUPPORTED')
+      }
+    } else {
+      await this.ensureRootEncoding()
+      signal?.throwIfAborted()
+    }
     this.tracker.claimWrite(id)
     let lease: SessionWriteLease | undefined
     try {
-      const resolved = await this.findLog(id, options?.signal)
-      const dir = resolved === undefined ? undefined : dirname(resolved.currentPath)
-      if (dir !== undefined) lease = await this.acquireLease(id, undefined, dir)
-      // Directory lookup matches case-insensitively on some filesystems, so the
-      // header decides which session this reservation may remove. An unreadable
-      // header stays deletable: removal is the repair path for damaged logs.
-      const stored = resolved === undefined ? undefined : await this.readListedHeader(resolved, options?.signal)
-      if (stored !== undefined && stored.header.id !== id) {
-        throw /* plain-error: Reserving a log that names another session is a caller defect. */ new Error(
-          `session "${id}": deletion refused because the stored log names session "${stored.header.id}"`,
-        )
+      let dir: string | undefined
+      let verification: JsonlDeletionVerification | undefined
+      if (verified) {
+        // Fence the id before yielding and check its path before the initial encoding walk can enter it.
+        this.tracker.excludeReaders(id)
+        const target = await this.findDeletionTarget(id, signal)
+        await this.ensureRootEncoding()
+        signal?.throwIfAborted()
+        dir = target?.dir
+        if (target !== undefined) {
+          await this.checkDeletionDirectory(target)
+          signal?.throwIfAborted()
+          lease = await this.acquireLease(id, undefined, target.dir)
+        }
+        const revision = await this.verifyDeletionTarget(id, target, signal)
+        verification = {
+          signal,
+          verify: async () => {
+            if (await this.verifyDeletionTarget(id, target, signal) !== revision) {
+              throw new HarnessError(`Session "${id}" changed during deletion`, 'SESSION_DELETE_CHANGED')
+            }
+          },
+        }
+      } else {
+        const resolved = await this.findLog(id, signal)
+        if (resolved !== undefined) {
+          dir = dirname(resolved.currentPath)
+          lease = await this.acquireLease(id, undefined, dir)
+          // Ordinary deletion is also the repair path for unreadable logs.
+          const stored = await this.readListedHeader(resolved, signal)
+          if (stored !== undefined && stored.header.id !== id) {
+            throw /* plain-error: Reserving a log that names another session is a caller defect. */ new Error(
+              `session "${id}": deletion refused because the stored log names session "${stored.header.id}"`,
+            )
+          }
+        }
       }
-      options?.signal?.throwIfAborted()
-      const reservation = new JsonlSessionDeletionReservation(this.deletionOwner, id, dir, lease)
+      signal?.throwIfAborted()
+      const reservation = new JsonlSessionDeletionReservation(this.deletionOwner, id, dir, lease, verification)
       this.tracker.adoptDeletion(reservation, id)
       return reservation
     } catch (error: unknown) {
       throw await this.rollbackWriteClaim(id, lease, error, 'deletion reservation')
     }
+  }
+
+  /** Refuse ambiguous ownership, including a nonempty session directory with no log. */
+  private async findDeletionTarget(id: SessionId, signal?: AbortSignal): Promise<DeletionTarget | undefined> {
+    const encoded = encodeSegment(id)
+    const folded = encoded.toLowerCase()
+    let target: DeletionTarget | undefined
+    for (const project of await this.listProjectDirs(signal)) {
+      signal?.throwIfAborted()
+      // Inspect names without opening a legacy path that could itself be a link.
+      for (const entry of await readdir(project)) {
+        const name = entry.toLowerCase()
+        if (name === folded + logSuffix('none') || name === folded + logSuffix('zstd')) {
+          throw this.legacyLayout(join(project, entry))
+        }
+        if (verifiedResidueOwner(entry)?.toLowerCase() === folded) {
+          throw new HarnessError(
+            `Session "${id}" has unresolved deletion residue. Inspect "${join(project, entry)}" before retrying.`,
+            'SESSION_DELETE_RESIDUE',
+          )
+        }
+      }
+      const dir = join(project, encoded)
+      const info = await lstat(dir, { bigint: true }).catch((error: unknown) => {
+        if (isENOENT(error)) return undefined
+        throw error
+      })
+      if (info === undefined) continue
+      if (!info.isDirectory()) {
+        throw new HarnessError(`Session path "${dir}" is not a real directory`, 'SESSION_DELETE_UNSAFE')
+      }
+      signal?.throwIfAborted()
+      const entries = await readdir(dir, { withFileTypes: true })
+      if (entries.length === 0) continue
+      const incompatible = latestGeneration(dir, entries, this.oppositeCompression())
+      if (incompatible !== undefined) throw this.encodingMismatch(incompatible.path)
+      const generations: ResolvedJsonlGeneration[] = []
+      for (const entry of entries) {
+        const sourceVersion = parseGenerationLogFilename(entry.name, this.compression)
+        if (sourceVersion === undefined) continue
+        const path = join(dir, entry.name)
+        generations.push({ sourcePath: path, sourceVersion, currentPath: path })
+      }
+      if (generations.length === 0) {
+        throw new HarnessError(
+          `Session directory "${dir}" contains files without a session generation. Inspect the files before retrying.`,
+          'SESSION_DELETE_UNIDENTIFIED',
+        )
+      }
+      if (target !== undefined) {
+        throw new HarnessError(`Duplicate JSONL session id "${id}" in multiple project directories`, 'SESSION_DELETE_UNSAFE')
+      }
+      target = { dir, dev: info.dev, ino: info.ino, generations }
+    }
+    signal?.throwIfAborted()
+    return target
+  }
+
+  /** Check that the lease or rename will address the directory originally selected. */
+  private async checkDeletionDirectory(target: DeletionTarget): Promise<void> {
+    const current = await lstat(target.dir, { bigint: true })
+    if (!current.isDirectory() || current.dev !== target.dev || current.ino !== target.ino) {
+      throw new HarnessError(`Session directory "${target.dir}" changed during deletion`, 'SESSION_DELETE_CHANGED')
+    }
+  }
+
+  /** Repeat discovery under the lease and at commit, including when the original lookup found no history. */
+  private async verifyDeletionTarget(
+    id: SessionId, target: DeletionTarget | undefined, signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const current = await this.findDeletionTarget(id, signal)
+    if (current?.dir !== target?.dir || current?.dev !== target?.dev || current?.ino !== target?.ino) {
+      throw new HarnessError(`Session "${id}" changed during deletion`, 'SESSION_DELETE_CHANGED')
+    }
+    if (current === undefined) return undefined
+    const revisions: Array<readonly [string, string]> = []
+    for (const generation of current.generations) {
+      signal?.throwIfAborted()
+      const path = generation.sourcePath
+      const entry = await lstat(path, { bigint: true })
+      if (!entry.isFile()) {
+        throw new HarnessError(`Session generation "${path}" is not a regular file`, 'SESSION_DELETE_UNSAFE')
+      }
+      const metadata = await this.readGenerationHeader(generation, id, signal)
+      // A partial line or compressed frame also returns undefined. Only zero bytes carry no identity.
+      if (metadata === undefined && entry.size > 0n) {
+        throw new HarnessError(`Session generation header "${path}" cannot be parsed`, 'SESSION_DELETE_UNIDENTIFIED')
+      }
+      revisions.push([path, fileRevision(entry)])
+    }
+    await this.checkDeletionDirectory(current)
+    return corpusDigest(revisions)
   }
 
   /**
@@ -803,6 +952,15 @@ export class JsonlSessionPersistence extends SessionPersistence {
   }
 
   // --- handle-facing storage internals (package-private via the handle class below) ---
+
+  /**
+   * Track a handle read independently of a concurrent close.
+   * @param id - session being read.
+   * @returns the read registration to dispose on settlement.
+   */
+  beginRead(id: SessionId): Disposable {
+    return this.tracker.beginRead(id)
+  }
 
   /** Resolve and read one stored log, refusing loudly when the artifact is absent. */
   private async requireStoredLog(id: SessionId, signal?: AbortSignal): Promise<StoredLog> {
@@ -879,6 +1037,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
     sourceRevision: PersistenceRevision,
     signal: AbortSignal,
   ): Promise<PreparedStoredLog> {
+    // The last waiter can leave and evict this preparation before the decode stops.
+    using _migration = this.tracker.beginRead(id)
     signal.throwIfAborted()
     const memoized = this.coldLogMemo.get(id)
     if (memoized?.status === 'prepared' && memoized.revision === sourceRevision) {
@@ -892,7 +1052,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
       this.coldLogMemo.set(id, memoized)
       return memoized
     }
-    return this.prepareStoredMigration(id, selected, signal)
+    return await this.prepareStoredMigration(id, selected, signal)
   }
 
   /** Await shared preparation for one caller and abort it only after its last waiter leaves. */
@@ -924,10 +1084,13 @@ export class JsonlSessionPersistence extends SessionPersistence {
   ): Promise<PreparedStoredLog> {
     let prepared: Awaited<ReturnType<typeof prepareJsonlMigration>>
     let validateRelatedSources: () => Promise<void>
+    const childReads: Disposable[] = []
     try {
       const children = async () => (await this.listArtifacts(signal)).artifacts
         .filter(source => source.header.origin === 'subagent' && source.header.parentSession === id)
       const sources = await children()
+      // Catalog migration reads child logs directly, without opening a handle for each one.
+      for (const source of sources) childReads.push(this.tracker.beginRead(source.header.id))
       const related = await prepareCatalogFacts(id, sources, this.compression, signal)
       for (const failure of related.failures) {
         this.ctx.logger.warn(`${name}: session "${id}" catalog retained a child with unknown descriptor (raw log: ${failure.path}): ${String(failure.error)}`)
@@ -964,6 +1127,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
       })
     } catch (error: unknown) {
       throw this.generationFailure(id, selected, error)
+    } finally {
+      for (const read of childReads) read[Symbol.dispose]()
     }
     const meta = this.currentHeader(prepared.artifact.header)
     assertStoredId(id, meta)
@@ -1965,7 +2130,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue
       const path = join(project, entry.name)
-      // Residue of an interrupted or in-flight deletion is removed, never listed.
+      // Only ordinary deletion authorizes a listing to retry cleanup.
+      if (verifiedResidueOwner(entry.name) !== undefined) continue
       if (isDeletionResidue(entry.name)) await this.removeResidue(path)
       else dirs.push(path)
     }

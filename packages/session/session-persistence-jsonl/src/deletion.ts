@@ -2,17 +2,18 @@
  * Deletion reservations for JSONL session directories. A reservation holds
  * the in-process write claim and, for a stored session, the kernel write
  * lock. Deletion first renames the session directory to a sibling residue
- * name, which removes the session from every lookup in one step, then
- * releases the lock and claim and removes the residue recursively. A crash
- * after the rename leaves only residue, which the next listing of the
- * project directory removes.
+ * name, which removes the session from every lookup in one step. Ordinary
+ * residue is swept on listing. Verified deletion keeps the claim through
+ * cleanup and leaves failed cleanup in a separate namespace for inspection.
  * @module @deepseek-ai/dsh-session-persistence-jsonl/deletion
  */
 
 import { randomBytes } from 'node:crypto'
 import { rename, rm } from 'node:fs/promises'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionDeletionReservation } from '@deepseek-ai/dsh-session-persistence'
+import { encodeSegment } from './format.ts'
 import type { SessionWriteLease } from './lease.ts'
 
 /**
@@ -22,13 +23,39 @@ import type { SessionWriteLease } from './lease.ts'
  */
 export const DELETION_RESIDUE_INFIX = '~deleting-'
 
+/** Verified residue requires operator review and must never enter the ordinary sweep. */
+const VERIFIED_RESIDUE_INFIX = '~verified-deleting-'
+
 /**
- * Whether a directory entry name is deletion residue rather than a session directory.
+ * Identify a verified residue even on a case-insensitive filesystem.
+ * @param name - one project directory entry.
+ * @returns the encoded session id, or undefined outside the verified residue namespace.
+ */
+export function verifiedResidueOwner(name: string): string | undefined {
+  const marker = name.toLowerCase().lastIndexOf(VERIFIED_RESIDUE_INFIX)
+  if (marker < 1 || !/^[a-f0-9]{12}$/i.test(name.slice(marker + VERIFIED_RESIDUE_INFIX.length))) return undefined
+  return name.slice(0, marker)
+}
+
+/**
+ * Whether a directory entry has the exact name produced by ordinary deletion.
  * @param name - one directory entry name inside a project directory.
- * @returns true for a renamed directory awaiting removal.
+ * @returns true for an encoded id and a twelve-digit hexadecimal cleanup token.
  */
 export function isDeletionResidue(name: string): boolean {
-  return name.includes(DELETION_RESIDUE_INFIX)
+  const marker = name.indexOf(DELETION_RESIDUE_INFIX)
+  if (marker < 1 || !/^[a-f0-9]{12}$/.test(name.slice(marker + DELETION_RESIDUE_INFIX.length))) return false
+  const encoded = name.slice(0, marker)
+  const decoded = encoded.replace(/~([0-9A-F]{4})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+  return encodeSegment(decoded) === encoded
+}
+
+/** Checks retained by a verified reservation until the last cancellable step. */
+export interface JsonlDeletionVerification {
+  /** Acquisition signal, also checked immediately before the rename. */
+  readonly signal: AbortSignal | undefined
+  /** @returns resolution if the directory and every generation still match the reserved history. */
+  verify(): Promise<void>
 }
 
 /** Backend bookkeeping one reservation updates when it ends. */
@@ -47,11 +74,12 @@ export interface JsonlDeletionOwner {
    */
   forgetDeleted(id: SessionId, dir: string): void
   /**
-   * Report residue that a failed removal left for a later listing.
+   * Report residue that a failed removal left for a later listing or manual review.
    * @param path - the residue directory.
    * @param error - the removal failure.
+   * @param verified - true for residue requiring manual review.
    */
-  reportResidue(path: string, error: unknown): void
+  reportResidue(path: string, error: unknown, verified?: boolean): void
 }
 
 /** {@link SessionDeletionReservation} over one JSONL session directory. */
@@ -59,23 +87,27 @@ export class JsonlSessionDeletionReservation implements SessionDeletionReservati
   private state: 'held' | 'released' | 'deleted' = 'held'
   /** The in-flight deletion; `release` waits for it so the lock outlives the rename. */
   private deleting: Promise<void> | undefined
+  private releasing: Promise<void> | undefined
 
   /**
    * @param owner - backend bookkeeping updated when the reservation ends.
    * @param id - the reserved session.
    * @param dir - the session directory, absent when the session has no stored history.
    * @param lease - the held kernel lock for `dir`.
+   * @param verification - checks and cleanup policy for a verified reservation, absent for ordinary repair.
    */
   constructor(
     private readonly owner: JsonlDeletionOwner,
     private readonly id: SessionId,
     private readonly dir: string | undefined,
     private readonly lease: SessionWriteLease | undefined,
+    private readonly verification?: JsonlDeletionVerification,
   ) {}
 
   /**
-   * Rename the session directory to residue, end the reservation, and remove the residue.
-   * @returns resolution after the rename and the reservation's release.
+   * Rename the session directory to residue and remove the residue.
+   * @returns settlement after cleanup and release on success.
+   * @throws {HarnessError} with `SESSION_DELETE_INCOMPLETE` if verified cleanup or release fails after rename.
    */
   delete(): Promise<void> {
     if (this.state !== 'held') {
@@ -89,22 +121,80 @@ export class JsonlSessionDeletionReservation implements SessionDeletionReservati
 
   private async removeHistory(): Promise<void> {
     const dir = this.dir
-    if (dir === undefined) {
-      this.state = 'deleted'
-      await this.owner.endReservation(this.id, this.lease)
-      return
+    const verification = this.verification
+    const infix = verification === undefined ? DELETION_RESIDUE_INFIX : VERIFIED_RESIDUE_INFIX
+    let moved: { readonly dir: string; readonly residue: string } | undefined
+    try {
+      if (verification !== undefined) {
+        await verification.verify()
+        verification.signal?.throwIfAborted()
+      }
+      if (dir !== undefined) {
+        const residue = `${dir}${infix}${randomBytes(6).toString('hex')}`
+        await rename(dir, residue)
+        moved = { dir, residue }
+      }
+    } catch (error: unknown) {
+      // Ordinary callers retain ownership on rename failure until explicit release.
+      if (verification !== undefined) {
+        try {
+          await this.releaseHeld()
+        } catch (releaseError: unknown) {
+          throw /* plain-error: Preserve both failures of the verified reservation. */ new AggregateError(
+            [error, releaseError], `Session "${this.id}" deletion and lock release failed`,
+          )
+        }
+      }
+      throw error
     }
-    const residue = `${dir}${DELETION_RESIDUE_INFIX}${randomBytes(6).toString('hex')}`
-    // A failed rename leaves the session intact and the reservation held, so the caller releases it.
-    await rename(dir, residue)
     this.state = 'deleted'
-    this.owner.forgetDeleted(this.id, dir)
+    if (moved === undefined) return this.owner.endReservation(this.id, this.lease)
+    if (verification !== undefined) return this.finishVerifiedRemoval(moved.dir, moved.residue)
+    this.owner.forgetDeleted(this.id, moved.dir)
     await this.owner.endReservation(this.id, this.lease)
     try {
-      await rm(residue, { recursive: true, force: true })
+      await rm(moved.residue, { recursive: true, force: true })
     } catch (error: unknown) {
       // The session is already gone from every lookup; a later listing removes the residue.
-      this.owner.reportResidue(residue, error)
+      this.owner.reportResidue(moved.residue, error)
+    }
+  }
+
+  private async finishVerifiedRemoval(dir: string, residue: string): Promise<void> {
+    const failures: unknown[] = []
+    try {
+      this.owner.forgetDeleted(this.id, dir)
+      await rm(residue, { recursive: true, force: true })
+    } catch (error: unknown) {
+      failures.push(error)
+      this.owner.reportResidue(residue, error, true)
+    } finally {
+      try {
+        await this.owner.endReservation(this.id, this.lease)
+      } catch (error: unknown) {
+        failures.push(error)
+      }
+    }
+    if (failures.length === 0) return
+    let cause = failures[0]
+    if (failures.length > 1) {
+      cause = /* plain-error: Preserve cleanup and lease release failures together. */ new AggregateError(
+        failures, 'Removal and lock release failed',
+      )
+    }
+    throw new HarnessError(
+      `Session "${this.id}" is no longer visible but cleanup failed. Inspect the store before retrying.`,
+      'SESSION_DELETE_INCOMPLETE', { cause },
+    )
+  }
+
+  private async releaseHeld(): Promise<void> {
+    this.state = 'released'
+    this.releasing = this.owner.endReservation(this.id, this.lease)
+    try {
+      await this.releasing
+    } finally {
+      this.releasing = undefined
     }
   }
 
@@ -118,13 +208,12 @@ export class JsonlSessionDeletionReservation implements SessionDeletionReservati
       try {
         await this.deleting
       } catch (error: unknown) {
-        // The failed deletion left the reservation held; release it below.
+        // The delete caller observes the failure. Only an ordinary failed rename still holds a claim.
         void error
       }
     }
-    if (this.state !== 'held') return
-    this.state = 'released'
-    await this.owner.endReservation(this.id, this.lease)
+    if (this.state === 'held') return this.releaseHeld()
+    return this.releasing
   }
 
   /**

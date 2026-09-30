@@ -140,12 +140,19 @@ export interface SessionPersistenceListOptions {
 export interface SessionPersistenceCapabilities {
   /** Whether {@link SessionPersistence.reserveDeletion} can reserve and delete a stored session. */
   readonly delete: boolean
+  /** Whether a reservation can require identity checks and exclusive local read access. Absent means unsupported. */
+  readonly verifiedDelete?: boolean
 }
 
 /** Options for {@link SessionPersistence.reserveDeletion}. */
 export interface SessionPersistenceReserveDeletionOptions {
-  /** Optional cancellation observed before the write lock is taken. */
+  /** Cancel acquisition and, for verified deletion, verification up to the start of removal. */
   readonly signal?: AbortSignal
+  /**
+   * Require verified ownership of all stored generations and exclude local readers and migrations.
+   * Callers must check both deletion capabilities first. Omitted or false selects ordinary deletion.
+   */
+  readonly verified?: boolean
 }
 
 /**
@@ -155,8 +162,9 @@ export interface SessionPersistenceReserveDeletionOptions {
  * While the reservation is held, a stored session's write open and `create`
  * are refused in every process; a session with no stored history is refused
  * only within the holding process, because it takes no cross-process lock.
- * `open(id, 'read')`, `stat`, and `list` keep working. The reservation lasts
- * only while the holding process lives. Disposal releases it like
+ * Ordinary reservations allow read opens. Verified reservations refuse
+ * conflicting reads in the owning backend. Both allow `stat` and `list`.
+ * A reservation lasts only while its process lives. Disposal releases it like
  * {@link release}; disposing after {@link delete} does nothing.
  */
 export interface SessionDeletionReservation extends AsyncDisposable {
@@ -165,6 +173,8 @@ export interface SessionDeletionReservation extends AsyncDisposable {
    * release the reservation. Afterwards `stat` returns `undefined`, `list`
    * omits the session, and `open` throws {@link SessionPersistenceNotFoundError}.
    * Sessions created from it with a copied `parentSource` prefix stay intact.
+   * Verified deletion can reject after logical removal if cleanup fails.
+   * Always release in a finally block, including after a rejected deletion.
    * @throws {Error} when called after {@link release} or a previous `delete`.
    */
   delete(): Promise<void>
@@ -374,13 +384,16 @@ export abstract class SessionPersistence extends Service {
    * Take and keep the session's cross-process write lock for deletion,
    * without waiting. A session that does not exist still yields a
    * reservation, which holds only this process's write claim.
+   * For verified deletion require both `delete` and `verifiedDelete` before
+   * calling. Providers must refuse unsupported verification without falling
+   * back to ordinary deletion.
    * @param id - the session to reserve.
-   * @param options - optional cancellation.
+   * @param options - optional verification and cancellation.
    * @returns the held reservation; the caller must delete or release it.
    * @throws {SessionAlreadyOwnedError} when this process has an active writer
    *   for the session or another process holds its write lock.
    * @throws {HarnessError} with `SESSION_DELETE_UNSUPPORTED` when
-   *   {@link capabilities} reports `delete: false`.
+   *   {@link capabilities} lacks the requested deletion support.
    */
   abstract reserveDeletion(
     id: SessionId,
