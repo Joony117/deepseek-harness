@@ -85,6 +85,8 @@ kind: "package-reference"
 | `models` | 已安装目录 | 整体替换路由目录；每个条目从已安装模型取默认值 |
 | `modelOverrides` | 无 | 重塑个别已安装目录模型，而不替换其余模型 |
 | `compat` | 目录检测 | 无法识别端点的协议兼容开关 |
+| `promptCache` | 缺省（未知） | `append-only` 告知压缩等功能，只有原样保留上一次的完整提示词作为前缀，才可能复用缓存。适配器在路由上每个模型的解析结果中提供此信息，请求内容和 `cacheRetention` 保持不变。 |
+| `preserveThinking` | 关闭 | 设为 `true` 时，请求所配置的端点保留先前的思考内容。适配器仅在 `openai-completions` 请求的顶层添加 `preserve_thinking: true`。设为 `false` 或省略时不发送该字段。保留思考内容可能增加输入 token 数。此开关无法恢复历史中缺失的思考内容。 |
 | `defaultContextWindow` | `1,000,000` | 未描述模型的容量回退 |
 | `defaultMaxTokens` | `128,000` | 未描述模型的输出上限回退 |
 | `requestImagePixelBudget` | `4,194,304` | 每张确定性请求图片的总像素预算 |

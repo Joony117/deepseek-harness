@@ -12,8 +12,10 @@ import type {
 import LlmRuntime, { createToolResultMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, offloadedImageText, type ReasoningEffortId, requestImageHandleText, textOnlyImageText, userAgent } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
+import * as ProviderRow from '@deepseek-ai/dsh-llm-pi-ai/provider'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { getBuiltinModels } from '@earendil-works/pi-ai/providers/all'
+import { liveConfig } from '../../../settings/settings/tests/live-config.ts'
 import { DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM, DEFAULT_MAX_REQUEST_IMAGE_BYTES, DEFAULT_MAX_REQUEST_IMAGES, resolveProfiles } from '../src/config.ts'
 import { memoryAuth } from './auth-double.ts'
 import { assemble } from './assemble.ts'
@@ -212,6 +214,81 @@ describe('PiAiAdapter provider routing', () => {
     expect(server.paths).toEqual(['/v1/chat/completions', '/v1/chat/completions'])
     expect(server.headers[0]?.['x-opencode-session']).toBe('opencode-session')
     expect(server.headers[1]).not.toHaveProperty('x-opencode-session')
+  })
+
+  it('adds retained thinking to a copy of the Chat Completions payload without changing the requested effort', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const profiles = resolveProfiles({
+      deepseek: { baseURL: server.url, promptCache: 'append-only', preserveThinking: true, headers: { 'x-route': 'test' } },
+    })
+    const dispatch = vi.spyOn(profiles.get('deepseek')!.piProvider!, 'streamSimple')
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    ctx.llm.registerAdapter(['deepseek'], new PiAiAdapter({
+      profiles: () => profiles,
+      resolveApiKey: () => Promise.resolve('test-key'),
+      auth: memoryAuth(),
+    }))
+
+    const result = await assemble(ctx, {
+      model: 'deepseek-flash', reasoningEffort: brandString<ReasoningEffortId>('high'), messages: [],
+    })
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({ model: 'deepseek-flash', reasoning_effort: 'high', preserve_thinking: true })
+    expect(server.headers[0]?.['x-route']).toBe('test')
+    const [model, , options] = dispatch.mock.calls[0]!
+    expect(options?.maxRetries).toBe(0)
+    expect(options).not.toHaveProperty('promptCache')
+    const original = Object.freeze({ messages: [], extra: { enabled: false } })
+    expect(await options?.onPayload?.(original, model)).toEqual({ ...original, preserve_thinking: true })
+    expect(await options?.onPayload?.(original, { ...model, api: 'openai-responses' })).toBeUndefined()
+  })
+
+  it('keeps cache and thinking settings local to the provider row and the prepared call across a reload', async () => {
+    const server = await mockServer([{ events: textEvents }, { events: textEvents }, { events: textEvents }])
+    const ctx = await harness(server.url, { promptCache: 'append-only' })
+    onTestFinished(() => ctx.fiber.dispose())
+    const gateway = {
+      provider: 'acme-gateway', apiKeyEnv: 'PI_TEST_KEY', api: 'openai-completions',
+      baseURL: server.url, models: [{ id: 'm' }],
+    }
+    const row = await liveConfig(ctx, ProviderRow, { ...gateway, preserveThinking: true })
+    const route = { provider: gateway.provider, model: 'm' }
+    const before = await ctx.llm.resolveModelInfo(route.provider, route.model)
+    expect(before).not.toHaveProperty('promptCache')
+    const prepared = await ctx.llm.prepareCall(route)
+    await assemble(ctx, { model: 'deepseek-flash', messages: [] })
+
+    await row.replace({ ...gateway, promptCache: 'append-only', preserveThinking: false })
+    expect(row.entry.fiber).toBe(row.fiber)
+    expect(await ctx.llm.resolveModelInfo(route.provider, route.model)).toStrictEqual({ ...before, promptCache: 'append-only' })
+    expect(before).not.toHaveProperty('promptCache')
+    const chunks: unknown[] = []
+    for await (const chunk of prepared.stream({ ...prepared.config, messages: [] })) chunks.push(chunk)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
+    await assemble(ctx, { ...route, messages: [] })
+    expect(server.requests[0]).toMatchObject({ model: 'deepseek-flash' })
+    expect(server.requests[1]).toMatchObject({ model: 'm', preserve_thinking: true })
+    expect(server.requests[2]).toMatchObject({ model: 'm' })
+    for (const body of [server.requests[0], server.requests[2]]) {
+      expect(body).not.toHaveProperty('preserve_thinking')
+      expect(body).not.toHaveProperty('promptCache')
+      expect(body).not.toHaveProperty('prompt_cache')
+    }
+    expect((await ctx.llm.resolveModelInfo('deepseek', 'deepseek-flash')).promptCache).toBe('append-only')
+  })
+
+  it('leaves Anthropic Messages requests unchanged when retained thinking is enabled', async () => {
+    const server = await mockServer([{ events: anthropicTextEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    ctx.llm.registerAdapter(['anthropic'], adapterOf({ anthropic: { baseURL: server.url, preserveThinking: true } }))
+    const result = await assemble(ctx, { provider: 'anthropic', model: 'claude-sonnet-4-6', messages: [] })
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({ model: 'claude-sonnet-4-6' })
+    expect(server.requests[0]).not.toHaveProperty('preserve_thinking')
   })
 
   it('uses a dynamic request effort and reports unsupported efforts before network I/O', async () => {
@@ -579,8 +656,9 @@ describe('PiAiAdapter provider routing', () => {
       headers: { 'retry-after': '7', 'x-request-id': 'req_limited' },
       body: JSON.stringify({ error: { message: 'slow down' } }),
     }])
-    const ctx = await harness(server.url)
+    const ctx = await harness(server.url, { preserveThinking: true })
     const result = await assemble(ctx, { model: 'deepseek-flash', messages: [] })
+    expect(server.requests[0]).toHaveProperty('preserve_thinking', true)
     expect(result.finish).toMatchObject({
       kind: 'error',
       failure: { code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: 7000, requestId: 'req_limited' },

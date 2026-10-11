@@ -132,6 +132,12 @@ export interface PiAiAuthInjection {
   authContext: AuthContext
 }
 
+/** Return a new Chat Completions body. An undefined result keeps pi-ai's original payload. */
+function preserveThinking(payload: unknown, model: Model<Api>): unknown {
+  if (model.api !== 'openai-completions' || typeof payload !== 'object' || payload === null) return undefined
+  return { ...payload, preserve_thinking: true }
+}
+
 /** Copy profile stream knobs into pi-ai's common option vocabulary. */
 function profileOptions(
   profile: ResolvedPiAiProviderProfile,
@@ -144,6 +150,7 @@ function profileOptions(
     ...enabledReasoning === undefined ? {} : { reasoning: enabledReasoning },
     ...profile.thinkingBudgets === undefined ? {} : { thinkingBudgets: profile.thinkingBudgets },
     ...profile.cacheRetention === undefined ? {} : { cacheRetention: profile.cacheRetention },
+    ...profile.preserveThinking === true ? { onPayload: preserveThinking } : {},
     ...profile.transport === undefined ? {} : { transport: profile.transport },
     ...profile.timeoutMs === undefined ? {} : { timeoutMs: profile.timeoutMs },
     ...profile.websocketConnectTimeoutMs === undefined ? {} : { websocketConnectTimeoutMs: profile.websocketConnectTimeoutMs },
@@ -401,6 +408,7 @@ export class PiAiAdapter extends LlmAdapter {
       ...configuredMaxTokens === undefined ? {} : { defaultMaxTokens: configuredMaxTokens },
       ...reasoningInfo(resolvedModel, defaultLevel),
       ...conversationUpdates(resolvedModel),
+      ...profile.promptCache === undefined ? {} : { promptCache: profile.promptCache },
     }
   }
 

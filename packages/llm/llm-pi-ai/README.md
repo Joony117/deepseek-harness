@@ -85,6 +85,8 @@ Each profile may set a `retryPolicy`; omission uses normal mode with five retrie
 | `models` | installed catalog | Replaces the route's catalog wholesale; each entry defaults from the installed model |
 | `modelOverrides` | none | Reshapes individual installed-catalog models without replacing the rest |
 | `compat` | catalog detection | Wire-compatibility switches for unrecognized endpoints |
+| `promptCache` | absent (unknown) | `append-only` tells consumers such as compaction that reuse requires the entire previous prompt as an unchanged prefix. The adapter exposes this on each model's resolved metadata and leaves the request and `cacheRetention` unchanged. |
+| `preserveThinking` | off | Set to `true` to ask the configured endpoint to retain earlier thinking. Only `openai-completions` requests gain the top-level field `preserve_thinking: true`. Set to `false` or omit it to leave the field out. Retained thinking can add prompt tokens. This switch cannot restore thinking missing from the history. |
 | `defaultContextWindow` | `1,000,000` | Capacity fallback for undescribed models |
 | `defaultMaxTokens` | `128,000` | Output-cap fallback for undescribed models |
 | `requestImagePixelBudget` | `4,194,304` | Total-pixel budget for each deterministic request image |

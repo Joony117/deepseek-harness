@@ -460,6 +460,14 @@ export type SystemPromptUpdate = 'in-history'
  */
 export type ToolUpdate = 'in-history' | 'addition-only'
 
+/**
+ * When a route can reuse the cached state of the previous prompt.
+ * `'append-only'` requires the entire previous prompt to remain an unchanged
+ * prefix of the next request. Rewriting earlier input can force the provider
+ * to process it again. An omitted declaration leaves reuse unknown.
+ */
+export type PromptCacheReuse = 'append-only'
+
 /** Exact-route model metadata resolved by its owning adapter. */
 export interface LlmResolvedModelInfo extends LlmModelInfo {
   /** Provider-owned context capacity when known. */
@@ -472,6 +480,8 @@ export interface LlmResolvedModelInfo extends LlmModelInfo {
   systemPromptUpdate?: SystemPromptUpdate
   /** Declared mid-conversation tool declaration handling; absent means every request declares the complete tool list. */
   toolUpdate?: ToolUpdate
+  /** Route's prompt cache reuse policy. Absence makes no promise about reuse. */
+  promptCache?: PromptCacheReuse
 }
 
 /**

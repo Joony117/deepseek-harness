@@ -759,6 +759,7 @@ describe('LlmRuntime', () => {
     [{ provider: 'route', id: 'model', name: '' }, 'empty name'],
     [{ provider: 'route', id: 'model', name: 'Model', description: 1 }, 'non-string description'],
     [{ provider: 'route', id: 'model', name: 'Model', toolUpdate: 'sometimes' }, 'unknown tool update mode'],
+    [{ provider: 'route', id: 'model', name: 'Model', promptCache: 'sometimes' }, 'unknown prompt cache reuse'],
   ] as const)('rejects invalid exact model metadata (%s: %s)', async (metadata, _label) => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
@@ -771,6 +772,35 @@ describe('LlmRuntime', () => {
 
     await expect(ctx.llm.resolveModelInfo('route', 'model'))
       .rejects.toMatchObject({ code: 'INVALID_MODEL_INFO' })
+    await expect(ctx.llm.prepareCall({ provider: 'route', model: 'model' }))
+      .rejects.toMatchObject({ code: 'INVALID_MODEL_INFO' })
+  })
+
+  it.each([false, true])('detaches prompt cache metadata for lookup and call preparation (reasoning enabled = %s)', async (reasoning) => {
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const source: LlmResolvedModelInfo = { provider: 'route', id: 'model', name: 'Model', promptCache: 'append-only' }
+    if (reasoning) source.reasoning = { efforts: [{ id: brandString<ReasoningEffortId>('low'), name: 'Low' }] }
+    const adapter = new ScriptedAdapter(SCRIPT)
+    adapter.resolveModel = () => Promise.resolve(source)
+    ctx.llm.registerAdapter(['route'], adapter)
+    const route = { provider: 'route', model: 'model' }
+    const captured: Readonly<LlmResolvedModelInfo>[] = []
+    const configure: ConfigureCall = (controls, info) => {
+      captured.push(info)
+      return controls
+    }
+
+    const info = await ctx.llm.resolveModelInfo('route', 'model')
+    const prepared = await ctx.llm.prepareCall(route, undefined, configure)
+    expect(info).toStrictEqual(source)
+    expect(prepared.config).not.toHaveProperty('promptCache')
+
+    delete source.promptCache
+    expect(info.promptCache).toBe('append-only')
+    expect(await ctx.llm.resolveModelInfo('route', 'model')).not.toHaveProperty('promptCache')
+    await ctx.llm.prepareCall(route, undefined, configure)
+    expect(captured).toStrictEqual([info, source])
   })
 
   it('preserves modality metadata through exact model resolution', async () => {

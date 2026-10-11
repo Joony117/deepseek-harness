@@ -11,8 +11,8 @@ import z from '@deepseek-ai/schemastery'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type { CredentialRef } from '@deepseek-ai/dsh-credentials'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
-import { resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
-import type { ResolvedRetryPolicy, RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
+import { LlmError, resolveRetryPolicy, RetryPolicySchema } from '@deepseek-ai/dsh-llm'
+import type { PromptCacheReuse, ResolvedRetryPolicy, RetryPolicyConfig } from '@deepseek-ai/dsh-llm'
 import { deepEqualJson } from '@deepseek-ai/dsh-util-values'
 import {
   CACHE_CONTROL_FORMATS,
@@ -167,6 +167,18 @@ export interface PiAiProviderProfile {
   thinkingBudgets?: ThinkingBudgets
   /** Prompt-cache retention preference. */
   cacheRetention?: CacheRetention
+  /**
+   * Declare prompt cache reuse for every model on this route. `append-only`
+   * requires an unchanged prompt prefix. Omission leaves the policy unknown.
+   * This metadata is independent of the SDK's `cacheRetention` preference.
+   */
+  promptCache?: PromptCacheReuse
+  /**
+   * Ask the endpoint to retain earlier thinking by sending top-level
+   * `preserve_thinking: true` on OpenAI Chat Completions requests only.
+   * False or omission leaves the request unchanged.
+   */
+  preserveThinking?: boolean
   /** Streaming transport preference. */
   transport?: Transport
   /** HTTP/provider SDK timeout in milliseconds. */
@@ -384,6 +396,8 @@ const profile = z.object({
   reasoning: z.union(THINKING_LEVELS),
   thinkingBudgets,
   cacheRetention: z.union(['none', 'short', 'long']),
+  promptCache: z.union(['append-only']),
+  preserveThinking: z.boolean(),
   transport: z.union(['sse', 'websocket', 'websocket-cached', 'auto']),
   timeoutMs: z.natural(),
   websocketConnectTimeoutMs: z.natural(),
@@ -506,6 +520,13 @@ export function resolveProfiles(
     }
     if (source.displayName !== undefined && source.displayName.length === 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" has an empty displayName`)
+    }
+    const promptCache: string | undefined = source.promptCache
+    if (promptCache !== undefined && promptCache !== 'append-only') {
+      throw new LlmError(`llm-pi-ai: provider "${provider}" promptCache must be "append-only" when set`, 'INVALID_CONFIG')
+    }
+    if (source.preserveThinking !== undefined && typeof source.preserveThinking !== 'boolean') {
+      throw new LlmError(`llm-pi-ai: provider "${provider}" preserveThinking must be a boolean`, 'INVALID_CONFIG')
     }
     assertValidHeaders(provider, source.headers)
     const streamIdleTimeoutMs = source.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS

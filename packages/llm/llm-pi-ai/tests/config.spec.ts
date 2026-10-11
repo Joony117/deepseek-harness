@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { assertServiceable, Config, resolveProfiles, type Options } from '../src/config.ts'
+import { assertServiceable, Config, ProviderConfig, resolveProfiles, type Options } from '../src/config.ts'
 
 /** Validate one hand-declared route, with the caller's fields layered onto it. */
 const routeWith = (profile: Record<string, unknown>): (() => unknown) =>
@@ -17,6 +17,35 @@ const routeWith = (profile: Record<string, unknown>): (() => unknown) =>
 /** Validate that route with the caller's fields on its single model entry. */
 const configWith = (model: Record<string, unknown>): (() => unknown) =>
   routeWith({ models: [{ id: 'm', ...model }] })
+
+describe('provider prompt cache and thinking settings', () => {
+  it.each([true, false])('keeps preserveThinking = %s independent of cache retention', (preserveThinking) => {
+    const fields = { promptCache: 'append-only', preserveThinking, cacheRetention: 'none' }
+    const config = routeWith(fields)() as Options
+    expect(resolveProfiles(config.providers).get('acme-gateway')).toMatchObject(fields)
+  })
+
+  it('leaves both declarations absent by default', () => {
+    const config = routeWith({})() as Options
+    const profile = resolveProfiles(config.providers).get('acme-gateway')
+    expect(profile).not.toHaveProperty('promptCache')
+    expect(profile).not.toHaveProperty('preserveThinking')
+  })
+
+  it.each([{ promptCache: 'sometimes' }, { promptCache: true }, { preserveThinking: 'false' }, { preserveThinking: 1 }])(
+    'rejects an invalid declaration in both provider schemas (%j)', (fields) => {
+      expect(routeWith(fields)).toThrow()
+      expect(() => ProviderConfig({ provider: 'acme-gateway', ...fields })).toThrow()
+    },
+  )
+
+  it.each(['promptCache', 'preserveThinking'])('rejects explicit null for %s when resolving the profile', (field) => {
+    const config = routeWith({ [field]: null })() as Options
+    expect(() => assertServiceable(config)).toThrow(expect.objectContaining({
+      code: 'INVALID_CONFIG', message: expect.stringContaining(field),
+    }))
+  })
+})
 
 describe('reasoning schema boundary', () => {
   it('accepts an empty provider section and propagates unexpected catalog failures', () => {
