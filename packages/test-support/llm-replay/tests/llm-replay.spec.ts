@@ -1013,6 +1013,116 @@ describe('deriveReplayScript', () => {
     ])
   })
 
+  const accepted = { type: 'text', text: 'visible checkpoint' } as const
+  const rejectedTool = { type: 'tool-call', id: brandString<ToolCallId>('ignored'), name: 'inspect', arguments: '{}' } as const
+  const hidden = { type: 'reasoning', text: '## Primary Request and Intent\ndraft' } as const
+  const usage = { inputTokens: 22, outputTokens: 3 }
+
+  function markedSummary(): SessionEvent<'compaction/summary'> {
+    return {
+      type: 'compaction/summary',
+      seq: SessionSeq(2),
+      time: 0,
+      data: {
+        compactionId: COMPACTION_ID,
+        summary: [accepted],
+        rawOutput: [accepted],
+        llmStreamCall: true,
+        shadowedRange: { start: SessionSeq(1), end: SessionSeq(1) },
+        shadowedSeqs: [SessionSeq(1)],
+        shadowedTokenCount: 20,
+        provider: 'mock',
+        model: 'mock',
+        usage,
+      },
+    }
+  }
+
+  it.each([
+    [rejectedTool, 'stop'],
+    [hidden, 'stop'],
+    [{ type: 'reasoning', text: 'incomplete draft' }, 'max-tokens'],
+  ] as const)('replays the rejected reply before the complete accepted reply and the next call %#', (block, kind) => {
+    const event = markedSummary()
+    if (event.data.llmStreamCall !== true) throw new Error('expected a marked summary')
+    event.data.rejectedOutput = [block]
+    event.data.rawOutput = [hidden, accepted]
+    const script = deriveReplayScript([streamEvent(1, 1, 1, TEXT_CHUNKS), event, streamEvent(3, 1, 2, TEXT_CHUNKS)])
+    expect(script).toEqual([
+      { kind: 'chunks', chunks: TEXT_CHUNKS },
+      { kind: 'chunks', chunks: [
+        { type: 'block-start', index: 0, blockType: block.type },
+        { type: 'block-end', index: 0, block },
+        { type: 'finish', reason: { kind } },
+      ] },
+      { kind: 'chunks', chunks: [
+        { type: 'block-start', index: 0, blockType: 'reasoning' },
+        { type: 'block-end', index: 0, block: hidden },
+        { type: 'block-start', index: 1, blockType: 'text' },
+        { type: 'block-end', index: 1, block: accepted },
+        { type: 'usage', usage },
+        { type: 'finish', reason: { kind: 'stop' } },
+      ] },
+      { kind: 'chunks', chunks: TEXT_CHUNKS },
+    ])
+  })
+
+  it('restores old and retried V4 summaries with omission, shortening and image metadata', () => {
+    const source = (extra: Record<string, unknown>): string => [
+      sessionJsonl([], { version: 4 }).trimEnd(),
+      JSON.stringify({ type: 'turn/start', data: { turn: 1 } }),
+      JSON.stringify({ type: 'step/start', data: { turn: 1, step: 1 } }),
+      ...['first', 'second'].map(id => JSON.stringify({
+        type: 'user/message', surfaceOp: 'append',
+        data: { role: 'user', source: { kind: 'user' }, id, content: [{ type: 'text', text: id }] },
+      })),
+      JSON.stringify({ type: 'step/end', data: { turn: 1, step: 1 } }),
+      JSON.stringify({ type: 'compaction/start', data: { compactionId: COMPACTION_ID, turn: 1 } }),
+      JSON.stringify({
+        type: 'compaction/summary',
+        data: {
+          ...markedSummary().data, shadowedRange: { start: 2, end: 3 }, shadowedSeqs: [2, 3], ...extra,
+        },
+      }),
+    ].join('\n')
+    const old = parseSessionLog(source({}))
+    expect(deriveReplayScript(old)).toHaveLength(1)
+    const retry = { rejectedOutput: [rejectedTool] }
+    expect(deriveReplayScript(parseSessionLog(source(retry)))).toHaveLength(2)
+    const extra = {
+      ...retry,
+      omittedSeqs: [2],
+      toolResultLimits: { thresholdChars: 100, headChars: 64, tailChars: 16 },
+      rawOutput: [accepted, {
+        type: 'image',
+        attachment: {
+          attachmentId: `sha256:${'a'.repeat(64)}`, mediaType: 'image/png', bytes: 1, width: 40, height: 20,
+          coordinateSpace: { width: 20, height: 10 },
+        },
+      }],
+    }
+    const recording = source(extra)
+    const restored = parseSessionLog(recording)
+    expect(restored.at(-1)?.data).toMatchObject(extra)
+    expect(parseSessionLog(prepareSessionSnapshotFixtureForComparison(recording))).toEqual(restored)
+    expect(deriveReplayScript(restored)).toHaveLength(2)
+  })
+
+  it.each([
+    ['llmStreamCall', 'yes'],
+    ['usage', { inputTokens: 'unknown', outputTokens: 1 }],
+    ['rawOutput', null],
+    ['rawOutput', [{ type: 'text', text: 42 }]],
+    ['rejectedOutput', {}],
+    ['rejectedOutput', []],
+    ['rejectedOutput', [null]],
+    ['rejectedOutput', [{ type: 'tool-call' }]],
+  ] satisfies Array<[string, unknown]>)('refuses malformed persisted %s before returning a partial script', (field, value) => {
+    const event = markedSummary()
+    Object.assign(event.data, { [field]: value })
+    expect(() => deriveReplayScript([event])).toThrow(field)
+  })
+
   it('does not infer an LLM call from compaction/summary without raw output', () => {
     const event: SessionEvent<'compaction/summary'> = {
       type: 'compaction/summary',
@@ -1054,12 +1164,8 @@ describe('deriveReplayScript', () => {
   })
 
   it('rejects a durable compact stream marker whose complete output is absent', () => {
-    const event = {
-      type: 'compaction/summary',
-      seq: SessionSeq(1),
-      time: 0,
-      data: { llmStreamCall: true },
-    } as unknown as SessionEvent
+    const event = markedSummary()
+    Reflect.deleteProperty(event.data, 'rawOutput')
 
     expect(() => deriveReplayScript([event]))
       .toThrow('llm-replay: compaction/summary marks an LLM stream call without rawOutput')

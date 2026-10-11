@@ -61,22 +61,19 @@ declare module '@deepseek-ai/dsh-session/types' {
       shadowedTokenCount: number
       /** The provider route that wrote the summary. */
       provider: string
-      /**
-       * The model that wrote the summary — the summarize call's envelope,
-       * reported by the backend that made the call, logged so the one-shot
-       * request is reconstructable from log + code and "which model wrote
-       * this summary" has a durable answer (the reconstructability Agent Note).
-       */
+      /** The model that wrote the summary, as reported by the backend that made the call. */
       model: string
       /** The generation cap the summarize call sent, when one applied. */
       maxTokens?: number
-      /** Provider-reported token usage for the summarization request, when emitted. */
+      /** Provider-reported usage for the accepted output only, when emitted. */
       usage?: TokenUsage
     } & (
       | {
         /** Complete provider output before the backend's safe summary projection. */
         rawOutput: ContentBlock[]
-        /** Identifies exactly one call through this context's `ctx.llm.stream()`. */
+        /** Complete first reply discarded before the accepted retry on this route, when present. */
+        rejectedOutput?: ContentBlock[]
+        /** Identifies local `ctx.llm.stream()` calls in order, rejected output first when present. */
         llmStreamCall: true
       }
       | {

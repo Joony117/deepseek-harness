@@ -94,6 +94,8 @@ The Service Definition exports `toolPairingBalancedBefore(session, seq)` and `to
 
 A successful backend run records `compaction/start`, a log-only `compaction/summary`, the replacement `user/message` checkpoint, and `compaction/end`. The checkpoint replaces only the selected range. When the summary request could not carry all of that range, `compaction/summary` names the nodes it left out in `omittedSeqs` and the character budgets its tool results were cut to in `toolResultLimits`; `shadowedSeqs` stays the complete replaced range. The [agent loop](../../core/agent-loop/README.md#understand-the-implementation) rebuilds current system instructions before the next model attempt.
 
+For a local summary marked `llmStreamCall: true`, `rawOutput` holds the complete accepted reply. If the same request needed a visible-answer retry, `rejectedOutput` holds the first reply. Both can contain reasoning or tool arguments. The replacement uses the projected `summary`, and `usage` describes only the accepted call. Unmarked summaries identify no local stream calls.
+
 The replacement sits inside the lock bracket, so a crash between `compaction/start` and `compaction/end` leaves a detectable orphaned lock rather than a `compaction/end` that falsely claims success. `deriveMessages()` renders the summary as a user-role message at the selected range’s position; the shadowed events stay in the raw log, so replay is deterministic. The per-event payloads are enumerated in the [compaction subsystem reference](../../../docs/subsystems/compaction.md).
 
 ### Source map

@@ -602,11 +602,12 @@ async function summarizeCompaction(
 ): Promise<SummarizedCompaction> {
   let toolResultLimits: ToolResultLimits | undefined = options.toolResultLimits
   let omissionsLeft = options.maxSummaryOmissions
+  const contentRetry = { used: false }
   let summaryResult: SummaryResult
   for (;;) {
     signal?.throwIfAborted()
     try {
-      summaryResult = await dependencies.summarize(prepared.input, agent, signal)
+      summaryResult = await dependencies.summarize({ ...prepared.input, contentRetry }, agent, signal)
       break
     } catch (error: unknown) {
       if (signal?.aborted === true) throw error
@@ -723,6 +724,16 @@ function assertSelectedSpanStable(
   }
 }
 
+/** Only a locally streamed summary identifies calls for replay. */
+function summaryCallRecord(result: SummaryResult) {
+  if (result.llmStreamCall !== true) return result.rawOutput === undefined ? {} : { rawOutput: result.rawOutput }
+  return {
+    rawOutput: result.rawOutput,
+    llmStreamCall: true as const,
+    ...result.rejectedOutput === undefined ? {} : { rejectedOutput: result.rejectedOutput },
+  }
+}
+
 /** Append one completed summary record and replacement body without yielding. */
 function commitCompactionBody(
   session: Session,
@@ -743,16 +754,13 @@ function commitCompactionBody(
     usage,
     checkpointMessage,
   } = summarized
-  const callRecord = summarized.llmStreamCall === true
-    ? { rawOutput: summarized.rawOutput, llmStreamCall: true as const }
-    : summarized.rawOutput === undefined ? {} : { rawOutput: summarized.rawOutput }
   const summaryEvent = session.append('compaction/summary', {
     compactionId: startEvent.data.compactionId,
     ...startEvent.data.sourceCommandId === undefined
       ? {}
       : { sourceCommandId: startEvent.data.sourceCommandId },
     summary,
-    ...callRecord,
+    ...summaryCallRecord(summarized),
     shadowedRange: { start, end },
     shadowedSeqs: [...shadowedSeqs],
     ...omittedSeqs.length === 0 ? {} : { omittedSeqs: [...omittedSeqs] },

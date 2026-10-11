@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-This package keeps long agent conversations working near the model's context limit. As token pressure builds, it replaces the history the model has already answered with one checkpoint: a summary followed by the newest messages and tool calls, recorded as text. Optionally, the newest messages follow the checkpoint instead. After a context-overflow error, it condenses and retries, optionally trimming oversized tool outputs first. You can also request condensation with `/compact`. Condensation uses one extra model request and retains only its summary text. It cannot reduce the system prompt, tools, session prefix, or input that no response has answered yet.
+This package keeps long agent conversations working near the model's context limit. As token pressure builds, it replaces the history the model has already answered with one checkpoint: a summary followed by the newest messages and tool calls, recorded as text. Optionally, the newest messages follow the checkpoint instead. After a context-overflow error, it condenses and retries, optionally trimming oversized tool outputs first. You can also request condensation with `/compact`. Condensation uses a separate model request and can ask once more for a visible checkpoint. It cannot reduce the system prompt, tools, session prefix, or input that no response has answered yet.
 
 ## Table of Contents
 
@@ -97,7 +97,7 @@ If no model is available to write the summary (no configured target and no route
 
 ### When the summary request does not fit
 
-The summary request carries the history it replaces, so it can be too large for the model that writes the summary, for example when that model has a smaller context window than the one the conversation moved to. Before sending, the engine estimates the request's input and caps the summary output at `min(maxTokens, room − margin)`: `room` is the summary model's context window minus that input, and `margin` is a quarter of the room, at most 32,768 tokens, held back because the input is an estimate. When the cap is below `minSummaryTokens`, nothing is sent.
+Before sending, the engine takes the larger of the priced region and the estimated messages and tools it will send. It reserves the instruction and one retry reminder, including role framing for each. On a model with a known context window, `room` is the window minus that total. Both attempts use `min(maxTokens, room − margin)`, where `margin` is one quarter of the remaining room, up to 32,768 tokens. If the cap falls below `minSummaryTokens`, the engine rejects the request locally with `COMPACTION_SUMMARY_TOO_LARGE` and reports the largest prefix that fits. A model with no declared capacity receives the configured cap.
 
 In that case, and when the provider rejects a sent request as too long, the same condensation sends a smaller request. First, once, it cuts the middle of every tool result longer than `summaryToolResultLimits.thresholdChars`, in the request only: the session keeps those results whole until the checkpoint replaces them. This needs `dsh-compaction-tool-result-pruner` mounted; without it, or when no result is that long, this request is skipped. Then, up to `maxSummaryOmissions` times, it leaves the oldest messages out of the request and keeps the newest ones that fit the budget: the largest input that still leaves `minSummaryTokens` of output, or half of the rejected request's estimate after a provider rejection. An earlier checkpoint at the head of the history stays in every request. The cut may fall anywhere that keeps each tool call with its result. When the kept messages do not start with a user message, a fixed user message saying that earlier messages are omitted leads them, because some providers reject a conversation that starts otherwise; it exists in the request only.
 
@@ -141,7 +141,7 @@ The backend is built on four commitments:
 
 - **One measurement service prices every decision.** The singleton `ctx.tokenMeter` measures the latest canonical logged envelope and current surface at one consumed-log revision. When the routed adapter declares request-image pricing, the meter applies it to image history. Model-switch pressure and tail selection use destination pricing; region shrink validation uses the last committed route; logged replacement shadow prices stay on the route-independent heuristic so pure projection folds remain consistent.
 - **The log-recorded bracket is the transaction.** All entry points share one bracket-first region transaction: validate the range and live lock, append `compaction/start` synchronously, prepare and await the summary, revalidate, append `compaction/summary` plus the replacement, and make exactly one closing attempt. Automatic and explicit-region calls require a numeric open-turn owner and whole-surface stability; `compactNow()` reserves idle admission, uses `turn: null`, accepts append-only context outside its selected span, flushes every closed attempt, and releases admission in `finally`.
-- **Summarization reuses the provider's warm prefix.** Replaying the system prompt held by the `system/message` at surface node 0, the last routed request's tools, and the shadowed-region messages byte-for-byte, and carrying that request's reasoning effort when the summary targets its route, makes the auxiliary call a genuine prefix of the conversation, so only the trailing instruction and the summary output are uncached.
+- **The summarizer preserves the conversation prefix where possible.** It uses the logged system head, active tools and selected history. On the latest provider and model it inherits a supported reasoning effort, leaving an absent or unsupported choice to the adapter. On a different route or without a routed request it requests `off` only when that exact level is advertised.
 - **`summarize()` is the sole subclass hook.** A template- or remote-summarizer subclass can override it while pressure, the quoted dialogue or kept tail, cited source events, shrink validation, and shadowed-token accounting stay on the token meter.
 
 ### Automatic triggers and overflow recovery
@@ -156,7 +156,13 @@ Pressure policy resolves capacity from the adapter that owns the durable route. 
 
 ### Summarization mechanics
 
-A direct `ctx.llm.stream()` call uses the configured provider/model pair, falling back to the model that produced the latest assistant message, then the latest logged request target, and then the `AgentOptions` pair, without running the loop-only `agent/request` extension point. When the adapter declares the model's context window, the call's `maxTokens` is the configured cap reduced to the room the estimated input leaves ([`src/output-cap.ts`](src/output-cap.ts)), and a cap below `minSummaryTokens` throws `COMPACTION_SUMMARY_TOO_LARGE` with the largest input that route accepts, before any request; a model without declared capacity gets the configured cap unchecked. `summarize()` retries once on `agent.model.current()` when a conversation-routed call fails with anything but that error, `CONTEXT_WINDOW_EXCEEDED`, `IMAGE_OFFLOAD_REQUIRED`, or cancellation, and the selected model names another complete route; nothing records the fallback. The call replays the derived `system/message` at surface node 0 as the leading entry of `messages`, followed by the shadowed-region messages (including a shadowed in-history `system/message` in its surface position), and supplies the latest request header's active tools for route-specific projection, including when the summary goes to a different model than that header names. The selected adapter must resolve image references in the replayed messages or explicitly reject them. The call appends the compaction instruction as the final user message, preserving the provider's warm prefix where projection permits. An empty-content system head contributes no message but remains outside the compacted range. The final instruction is a frozen `RequestUserInput` without durable identity or source; the replayed history and persisted checkpoint remain durable messages. The call sets `GenerateOptions.purpose` to `compaction`; only returned text enters the checkpoint, excluding reasoning and tool calls. Image output fails with `UNSUPPORTED_CONTENT` rather than disappearing. The replacement user message frames the summary with `<compacted-summary>` tags and the quoted dialogue, when kept, with `<recent-messages>` tags after it, or before it under `quoteBeforeSummary: true`; the raw summary remains on the `compaction/summary` event. The call also carries `Session.toolHistory()` so the runtime can project deferred and retained definitions; a prefix missing update messages uses active declarations without developer updates.
+The default backend calls `ctx.llm.stream()` with `GenerateOptions.purpose` set to `compaction`, outside the loop's `agent/request` hook. An explicit provider and model take precedence. Otherwise the backend uses the last answering model, then the latest request header, then `AgentOptions`. On an eligible conversation-route failure it tries a distinct, complete `agent.model.current()` route under that route's policy. Cancellation, size errors, `IMAGE_OFFLOAD_REQUIRED` and terminal checkpoint rejection bypass that fallback.
+
+The request carries the derived `system/message` at surface node 0 if nonempty, the selected messages in surface order, the latest header's tools and `Session.toolHistory()`. The adapter must resolve image references or reject the request. If tool updates are missing, the runtime uses active declarations. An instruction extends a trailing user turn by copying its content into a frozen `RequestUserInput` without a durable identity. Otherwise it starts a new user turn. A retry extends that same turn with a reminder and leaves the original history and first request unchanged.
+
+The engine asks once more if the reply contains tool calls without usable text, drafts the primary heading in a reasoning block without the visible heading, or reaches the output cap with reasoning alone. Input recovery and route fallback share that allowance. The engine discards tool calls without executing them and keeps the rejected blocks out of the retry prompt. A second unusable reply fails the transaction. Empty answers and truncated visible text cannot become checkpoints.
+
+The backend rejects image output with `UNSUPPORTED_CONTENT`, joins text blocks, strips closed `think`, `reasoning`, `thought` and `analysis` blocks, discards text before the first visible `## Primary Request and Intent` heading when present and removes trailing summary closing tags. Plain text without that heading remains eligible. The replacement frames the normalized text in `<compacted-summary>` and any recorded dialogue in `<recent-messages>`. The evidence limit and accuracy requirements are instructions to the model. The backend cannot verify the evidence.
 
 ### The region transaction
 
@@ -245,26 +251,44 @@ The summarizer receives the logged system head and selected conversation with th
 ```markdown
 You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
-Include:
-- Current progress and key decisions made
-- Important context, constraints, or user preferences
+Output only the checkpoint text. Do not call any tool. Start with the first heading below and use these sections in order. Use terse bullets and write "(none)" for an empty section.
+
+## Primary Request and Intent
+- Preserve the user’s goals, explicit instructions and corrections.
+## Key Technical Concepts
+- Note relevant technologies and conventions.
+## Files and Code
+- Give exact paths, important changes and useful snippets.
+## Errors and Fixes
+- Record errors, resolutions and remaining blockers.
+## Pending Jobs
 - What remains to be done (clear next steps)
-- Any critical data, examples, or references needed to continue
+## Current Work
+- Summarize current progress and key decisions.
+## Next Step
+- Give the next action that follows from the latest request.
+## Critical Context
+- Keep constraints, user preferences, critical data, examples and references needed to continue.
+## Evidence Appendix
+- Use at most 10 short lines of evidence directly observed in tool results. Keep exact paths, shown hashes or counts, commands with observed exit codes, verbatim restored rows, critical config or code lines and dump locations. Drop superseded entries. Never infer or recall values.
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
 
-- Output only the checkpoint text: do not call any tool.
-- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
+```
 
+##### Reminder on the single retry
+
+```text
+Tool calls are disabled for this request. Any tool call is discarded. Do not call a tool. Write the whole checkpoint as your visible answer, starting with "## Primary Request and Intent", in the structure above.
 ```
 
 #### Token effect
 
-This is a separate model call: the replayed conversation prefix plus the fixed instruction as input, with output capped at `maxTokens` or, when smaller, the room the input leaves in the model's context window minus its margin. A `compaction/summary-error` recovery repeats the call. A request that did not fit is followed by at most `1 + maxSummaryOmissions` smaller ones; one refused before sending costs no tokens.
+The output budget covers the longer prompt before either call. A retry incurs another model call. A successful retry stores both replies in the Session log, including any reasoning and tool arguments, but `usage` counts only the accepted call. Input recovery can cause additional calls. A request rejected locally costs no model tokens.
 
 #### KV Cache effect
 
-The replayed system prompt, tools, and shadowed-region messages match the conversation's last routed request byte-for-byte, and a summary on that request's route also carries its reasoning effort, so the provider's warm prefix cache is reused up to the trailing instruction; only that instruction, and the summary output, is uncached. Routing the summarizer to a different provider/model, or compacting a non-head range, forgoes this reuse. A resent request reuses the prefix only up to its first cut tool result, or up to the system head once it leaves out the oldest messages.
+A provider can reuse a matching prefix up to the first changed message. Tool result cuts, omitted history, a different route or an interior range can reduce reuse. The retry keeps the original input blocks and extends only the final user turn.
 
 ## Known Limitations and Deferred Work
 
@@ -288,7 +312,7 @@ These limits define when automatic condensation is a poor fit or needs special c
 - **A kept tail is never shortened** — under `retainTail: true` the tail extends back to the input that opens its oldest kept step. When that tail alone holds the request at or above the threshold, the pressure check fails after committing its checkpoint; if the provider then rejects the request as too long, overflow recovery compacts the whole answered history without a tail.
 - **Unread tool results are condensed only by overflow recovery** — under pressure, a model switch, and `/compact`, tool results that no assistant message has followed stay whole after the checkpoint, with the assistant message that called them. When that step alone holds the request at or above the threshold, no pressure check can bring it below, and a model switch is rejected; if the provider then rejects the request as too long, overflow recovery compacts the whole answered history, those results included.
 - **`compactRegion` requires an open turn** — a manual call on a fully-closed session throws ("no open turn") rather than compacting.
-- **Summarization failure preserves the latest durable surface** — pre-step pressure logs a warning and continues; model-switch pressure rejects the destination request. Earlier checkpoints survive either failure. Summarization truncation at `maxTokens`, which hidden reasoning tokens can consume, follows the same rule.
+- **Summarization failure preserves the latest durable surface.** Step pressure logs a warning and continues. Model-switch pressure rejects the destination request. A retry uses the same cap, so another reasoning-only truncation still fails.
 - **Cross-model image pricing can reject a useful summary** — switch pressure uses destination pricing, while shrink validation uses the committed route. Different image prices can make a summary fail shrink validation even when it would reduce destination pressure.
 
 <a id="dev-note"></a>

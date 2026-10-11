@@ -37,7 +37,10 @@ import type {
   ToolUpdate,
 } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { LlmAdapter, LlmError, type ReasoningEffortId, expandAssistantStream, offloadedImageText, requestImageHandleText, resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
+import {
+  HarnessError, LlmAdapter, LlmError, type ReasoningEffortId, expandAssistantStream, offloadedImageText,
+  requestImageHandleText, resolveRetryPolicy,
+} from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 
 const PACKED_CHUNK_ROW_TYPES = new Set(['text-chunks', 'reasoning-chunks', 'tool-call-chunks'])
@@ -456,10 +459,10 @@ export function parseSessionHeader(text: string): {
 /**
  * Reconstruct the per-`stream()` replay script from a recorded session log.
  *
- * Reads one embedded stream from each Assistant settlement. A `compaction/summary` explicitly marked
- * as one local LLM-stream call becomes a canonical successful stream from its
- * complete `rawOutput` at the summary's log position. A
- * missing assistant terminator means the live stream threw, so derivation
+ * Reads one embedded stream from each Assistant settlement. A marked
+ * `compaction/summary` contributes the rejected call, if recorded, followed
+ * by the accepted call with its usage. A missing assistant terminator
+ * means the live stream threw, so derivation
  * rejects and the scenario must provide an explicit override. Multiple calls
  * may share one turn and step when the loop retries.
  * @param events - the recorded session's events.
@@ -479,26 +482,19 @@ export function deriveReplayScript(events: SessionEvent[]): ReplayEntry[] {
   }
   for (const event of events) {
     if (event.type === 'compaction/summary') {
-      // JSONL decoding crosses an untyped durable boundary, so retain its wider
-      // shape even though current in-process producers enforce this correlation.
       const persisted: {
-        readonly llmStreamCall?: true
+        readonly llmStreamCall?: unknown
         readonly rawOutput?: ContentBlock[]
-        readonly usage?: TokenUsage
+        readonly rejectedOutput?: ContentBlock[]
+        readonly usage?: unknown
       } = event.data
-      if (persisted.llmStreamCall === true) {
-        if (persisted.rawOutput === undefined) {
-          throw new Error('llm-replay: compaction/summary marks an LLM stream call without rawOutput')
-        }
-        const chunks: StreamChunk[] = []
-        for (const [index, block] of persisted.rawOutput.entries()) {
-          chunks.push({ type: 'block-start', index, blockType: block.type })
-          chunks.push({ type: 'block-end', index, block })
-        }
-        if (persisted.usage !== undefined) chunks.push({ type: 'usage', usage: persisted.usage })
-        chunks.push({ type: 'finish', reason: { kind: 'stop' } })
-        script.push({ kind: 'chunks', chunks })
+      if (persisted.llmStreamCall === undefined) continue
+      if (persisted.llmStreamCall !== true) invalidSummary('has an invalid llmStreamCall marker')
+      if (persisted.rawOutput === undefined) invalidSummary('marks an LLM stream call without rawOutput')
+      if (persisted.rejectedOutput !== undefined) {
+        script.push(summaryEntry('rejectedOutput', persisted.rejectedOutput))
       }
+      script.push(summaryEntry('rawOutput', persisted.rawOutput, persisted.usage))
       continue
     }
     if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
@@ -506,6 +502,58 @@ export function deriveReplayScript(events: SessionEvent[]): ReplayEntry[] {
     close(`${String(event.data.turn)}/${String(event.data.step)}`, chunks)
   }
   return script
+}
+
+function invalidSummary(detail: string): never {
+  throw new HarnessError(`llm-replay: compaction/summary ${detail}`, 'INVALID_REPLAY_STATE')
+}
+
+/** Check the durable fields used in block assembly. Extension blocks keep their own payloads. */
+function replayableBlock(block: unknown): boolean {
+  if (!isRecord(block)) return false
+  switch (block['type']) {
+    case 'text':
+    case 'reasoning':
+      return typeof block['text'] === 'string'
+    case 'tool-call':
+      return typeof block['id'] === 'string' && typeof block['name'] === 'string' && typeof block['arguments'] === 'string'
+    case 'file':
+    case 'image':
+      return isRecord(block['attachment'])
+    case 'tool-addition':
+    case 'tool-removal':
+      return typeof block['toolName'] === 'string'
+    default:
+      return typeof block['type'] === 'string' && block['type'].length > 0
+  }
+}
+
+function replayableUsage(value: unknown): value is TokenUsage {
+  if (!isRecord(value) || typeof value['inputTokens'] !== 'number' || typeof value['outputTokens'] !== 'number') return false
+  return ['totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']
+    .every(key => value[key] === undefined || typeof value[key] === 'number')
+}
+
+/** Restore each recorded reply in block order. Only the accepted reply has usage. */
+function summaryEntry(field: 'rawOutput' | 'rejectedOutput', blocks: ContentBlock[], usage?: unknown): ReplayEntry {
+  if (!Array.isArray(blocks) || !blocks.every(replayableBlock) || (field === 'rejectedOutput' && blocks.length === 0)) {
+    invalidSummary(`has invalid ${field}`)
+  }
+  const chunks: StreamChunk[] = []
+  for (const [index, block] of blocks.entries()) {
+    chunks.push({ type: 'block-start', index, blockType: block.type })
+    chunks.push({ type: 'block-end', index, block })
+  }
+  if (usage !== undefined) {
+    if (!replayableUsage(usage)) invalidSummary('has invalid usage')
+    chunks.push({ type: 'usage', usage })
+  }
+  // A reasoning-only reply without a checkpoint heading triggers the retry only at the cap.
+  const capped = field === 'rejectedOutput' && blocks.some(block => block.type === 'reasoning')
+    && !blocks.some(block => block.type === 'tool-call'
+      || (block.type === 'reasoning' && /^## Primary Request and Intent\b/m.test(block.text)))
+  chunks.push({ type: 'finish', reason: { kind: capped ? 'max-tokens' : 'stop' } })
+  return { kind: 'chunks', chunks }
 }
 
 /**

@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包让长时 agent（智能体）会话在接近模型上下文上限时仍能正常工作。token 压力上升时，它会把模型已经回答过的历史替换为一个检查点：一份摘要，摘要后面以文本形式记录最新的消息与工具调用。部署也可以改为把最新的消息保留在检查点之后。上下文溢出错误发生后，它会压缩并重试，并可以选择先修剪超大工具输出。你也可以通过 `/compact` 按需压缩。压缩使用一次额外的模型请求，并且只保留该请求返回的摘要文本。它无法缩减系统提示词、工具、会话前缀，也无法缩减尚未得到回答的输入。
+本包让长时 agent（智能体）会话在接近模型上下文上限时仍能正常工作。token 压力上升时，它会把模型已经回答过的历史替换为一个检查点：一份摘要，摘要后面以文本形式记录最新的消息与工具调用。部署也可以改为把最新的消息保留在检查点之后。上下文溢出错误发生后，它会压缩并重试，并可以选择先修剪超大工具输出。你也可以通过 `/compact` 按需压缩。压缩使用独立的模型请求，必要时可再请求一次可见的检查点。它无法缩减系统提示词、工具、会话前缀，也无法缩减尚未得到回答的输入。
 
 ## 目录
 
@@ -97,7 +97,7 @@ kind: "package-reference"
 
 ### 摘要请求放不下时
 
-摘要请求带着它要替换的历史，因此可能超出撰写摘要的模型的容量，例如该模型的上下文窗口比会话切换到的模型更小。发送之前，引擎先估算请求的输入，并把摘要输出上限设为 `min(maxTokens, room − margin)`：`room` 是摘要模型的上下文窗口减去这份输入，`margin` 是 `room` 的四分之一、最多 32,768 tokens，因为输入只是估算值，所以留出这部分。上限低于 `minSummaryTokens` 时，请求不会发出。
+发送前，引擎比较所选区域的计价与实际要发送的消息和工具的估算值，取两者中较大的值。引擎为摘要指令和一次重试提示分别预留空间，包括各自的角色开销。模型的上下文窗口已知时，`room` 是窗口容量减去上述总量。两次请求的输出上限均为 `min(maxTokens, room − margin)`，其中 `margin` 为剩余空间的四分之一，最多 32,768 个 token。若上限低于 `minSummaryTokens`，引擎在本地以 `COMPACTION_SUMMARY_TOO_LARGE` 拒绝请求，并报告可容纳的最大前缀。模型未声明容量时，使用配置的上限。
 
 遇到这种情况，或提供方以过长为由拒绝了已发出的请求时，同一次压缩会改发更小的请求。第一步只做一次：把每个长度超过 `summaryToolResultLimits.thresholdChars` 的工具结果截去中段，而且只改请求，会话中的这些结果保持完整，直到检查点替换它们。这一步需要挂载 `dsh-compaction-tool-result-pruner`；没有挂载，或没有结果达到这个长度时，跳过这次请求。第二步最多做 `maxSummaryOmissions` 次：从请求中去掉最旧的消息，只保留预算放得下的最新消息；预算是仍能留出 `minSummaryTokens` 输出的最大输入，提供方拒绝时则取被拒请求估算值的一半。历史开头已有的检查点始终留在请求中。截断可以落在任何不拆开工具调用与其结果的位置。保留的消息不以用户消息开头时，请求会在它们之前加一条固定的用户消息，说明更早的消息已省略，因为有些提供方不接受不以用户消息开头的对话；这条消息只存在于请求中。
 
@@ -141,7 +141,7 @@ kind: "package-reference"
 
 - **一个测量服务为每个决策定价。** 单例 `ctx.tokenMeter` 会在同一个已消费日志 revision 上测量最新规范已记录 envelope 与当前表层。路由适配器声明请求图片定价时，meter 会将其应用于图片历史。模型切换的压力与尾部选择使用目标定价；区域缩减验证使用上次已提交路由；已记录的替换影子价仍使用与路由无关的启发式规则，使纯投影 fold 保持一致。
 - **日志记录的标记对就是事务。** 所有入口点共享一个先记录标记的区域事务：验证范围与活动锁，同步追加 `compaction/start`，准备并等待摘要，重新验证，再追加 `compaction/summary` 与替换，最后恰好进行一次闭合尝试。自动调用与显式范围调用要求数字标识的开放轮次归属与整个表层稳定；`compactNow()` 会预留空闲接纳，使用 `turn: null`，允许所选 span 之外追加仅追加上下文，flush 每次已闭合尝试，并在 `finally` 中释放接纳预留。
-- **摘要复用提供方的热前缀。** 逐字回放 surface 节点 0 处 `system/message` 所承载的系统提示词、上次已路由请求的工具与已遮蔽区域消息，并在摘要目标与该请求同路由时沿用其 reasoning effort，使辅助调用成为会话的真正前缀，因此只有尾随指令与摘要输出未缓存。
+- **摘要器尽可能保留会话前缀。** 它使用已记录的系统头、有效工具和所选历史。提供方和模型均与最新请求一致时，它沿用该路由支持的推理强度，缺失或不受支持时使用适配器默认值。路由不同时或尚无路由记录时，只有目标明确提供 `off` 档位才会请求该档位。
 - **`summarize()` 是唯一的子类钩子。** 基于模板或远程摘要器的子类可以覆盖它，同时压力、引用的对话或保留的尾部、被引用的源事件、缩减验证与已遮蔽 token 计量仍由 token meter 负责。
 
 ### 自动触发与溢出恢复
@@ -156,7 +156,13 @@ kind: "package-reference"
 
 ### 摘要机制
 
-直接 `ctx.llm.stream()` 调用使用已配置的提供方／模型对，回退到产生最新助手消息的模型，再回退到最新已记录请求目标，最后回退到 `AgentOptions` 对，而不运行仅用于 agent loop 的 `agent/request` 扩展点。适配器声明了模型的上下文窗口时，调用的 `maxTokens` 是已配置的上限按估算输入剩下的空间收紧后的值（[`src/output-cap.ts`](src/output-cap.ts)）；这个值低于 `minSummaryTokens` 时，在发出任何请求之前抛出 `COMPACTION_SUMMARY_TOO_LARGE`，并带上该路由能接受的最大输入；没有声明容量的模型直接使用已配置的上限，不做检查。由会话路由决定目标的调用失败时，只要失败不是上述错误、`CONTEXT_WINDOW_EXCEEDED`、`IMAGE_OFFLOAD_REQUIRED` 或取消，并且当前选中的模型是另一条完整路由，`summarize()` 就在 `agent.model.current()` 上重试一次；这次回退不留任何记录。该调用将 surface 节点 0 处派生的 `system/message` 作为 `messages` 的首项回放，后接已遮蔽区域消息（包括位于其 surface 位置的被遮蔽历史内 `system/message`），并提供最新请求 header 的有效工具供路由特定投影使用；摘要发给与该 header 不同的模型时也是如此。所选适配器必须解析回放消息中的图片引用或明确拒绝它们。调用将压缩指令作为最后一条 user 消息追加，在投影允许时保留提供方的热前缀 cache。空内容系统头节点不贡献消息，但仍处于压缩范围之外。最终指令是冻结的 `RequestUserInput`，不含持久身份或来源；回放历史和持久化检查点仍然使用持久消息。调用将 `GenerateOptions.purpose` 设为 `compaction`；只有返回文本进入检查点，推理与工具调用都会被排除。图片输出会以 `UNSUPPORTED_CONTENT` 失败，而不是消失。替换 user 消息用 `<compacted-summary>` 标签框定摘要；保留引用的对话时，用 `<recent-messages>` 标签把它框定在摘要之后（设置 `quoteBeforeSummary: true` 后在摘要之前）；原始摘要保留在 `compaction/summary` 事件上。 调用还携带 `Session.toolHistory()`，供运行时投影延迟和保留定义；若前缀缺少更新消息，则使用有效声明且不发送 developer 更新。
+默认后端直接调用 `ctx.llm.stream()`，将 `GenerateOptions.purpose` 设为 `compaction`，不经过循环的 `agent/request` 钩子。显式配置的提供方和模型优先。否则后端依次选择上次回答的模型、最新请求头中的路由、`AgentOptions`。会话路由发生允许回退的故障时，若 `agent.model.current()` 指向另一条完整路由，后端会按该路由的策略再尝试一次。取消、输入过大、`IMAGE_OFFLOAD_REQUIRED` 和检查点被最终拒绝时均不回退。
+
+请求携带表层节点 0 处派生的非空 `system/message`、按表层顺序排列的所选消息、最新请求头中的工具以及 `Session.toolHistory()`。适配器必须解析图片引用或拒绝请求。缺少工具更新时，运行时使用有效声明。若末条消息来自用户，摘要器会将其内容复制到冻结的 `RequestUserInput` 中并追加指令，该消息没有持久身份。其他情况下，指令单独构成一条用户消息。重试时，摘要器在同一条用户消息中追加提示，保留原始历史和首次请求不变。
+
+回复含有工具调用却没有可用文本、推理块内写出了首个标题但可见文本中缺少该标题，或仅输出推理就耗尽输出额度时，引擎会再请求一次。输入恢复与路由回退共享这一次机会。引擎丢弃工具调用而不执行，也不会把被拒绝的内容块发回模型。第二次回复仍不可用时，事务失败。空回复和被截断的可见文本都不能成为检查点。
+
+后端以 `UNSUPPORTED_CONTENT` 拒绝图片输出，拼接文本块，移除已闭合的 `think`、`reasoning`、`thought` 和 `analysis` 块。若有可见的 `## Primary Request and Intent` 标题，则从第一个这样的标题开始保留文本，并去掉末尾的摘要闭合标签。无此标题的普通文本仍可使用。替换消息用 `<compacted-summary>` 包裹规范化后的文本，用 `<recent-messages>` 包裹引用的对话。证据条数和准确性是对模型的要求。后端无法核实证据。
 
 ### 区域事务
 
@@ -245,26 +251,44 @@ This is an automatically generated checkpoint condensing an earlier span of the 
 ```markdown
 You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
-Include:
-- Current progress and key decisions made
-- Important context, constraints, or user preferences
+Output only the checkpoint text. Do not call any tool. Start with the first heading below and use these sections in order. Use terse bullets and write "(none)" for an empty section.
+
+## Primary Request and Intent
+- Preserve the user’s goals, explicit instructions and corrections.
+## Key Technical Concepts
+- Note relevant technologies and conventions.
+## Files and Code
+- Give exact paths, important changes and useful snippets.
+## Errors and Fixes
+- Record errors, resolutions and remaining blockers.
+## Pending Jobs
 - What remains to be done (clear next steps)
-- Any critical data, examples, or references needed to continue
+## Current Work
+- Summarize current progress and key decisions.
+## Next Step
+- Give the next action that follows from the latest request.
+## Critical Context
+- Keep constraints, user preferences, critical data, examples and references needed to continue.
+## Evidence Appendix
+- Use at most 10 short lines of evidence directly observed in tool results. Keep exact paths, shown hashes or counts, commands with observed exit codes, verbatim restored rows, critical config or code lines and dump locations. Drop superseded entries. Never infer or recall values.
 
-Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
 
-- Output only the checkpoint text: do not call any tool.
-- If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
+```
 
+##### 单次重试时追加的提示
+
+```text
+Tool calls are disabled for this request. Any tool call is discarded. Do not call a tool. Write the whole checkpoint as your visible answer, starting with "## Primary Request and Intent", in the structure above.
 ```
 
 #### Token 影响
 
-这是一次独立模型调用：输入是已回放会话前缀加固定指令，输出上限是 `maxTokens`，或者是输入在模型上下文窗口里剩下的空间减去留出的部分（取较小者）。`compaction/summary-error` 恢复会重复这次调用。放不下的请求之后最多再发 `1 + maxSummaryOmissions` 个更小的请求；发送前被拒绝的请求不消耗 token。
+引擎在首次调用前就按较长的提示计算输出预算。重试会多调用一次模型。重试成功后，Session 日志保留两次回复，包括推理和工具参数，但 `usage` 只统计被采纳的那次调用。输入恢复可能增加调用次数。在本地被拒绝的请求不消耗模型 token。
 
 #### KV Cache 影响
 
-已回放系统提示词、工具与已遮蔽区域消息与会话最后一个已路由请求逐字匹配，且摘要目标与该请求同路由时还会沿用其 reasoning effort，因此提供方的热前缀 cache 可复用至尾随指令之前；只有该指令与摘要输出未缓存。将摘要器路由到不同提供方／模型，或压缩非头部范围，都会放弃该复用。重发的请求只能复用到第一个被截短的工具结果之前；去掉最旧消息之后，只能复用到系统头为止。
+提供方可以复用第一条变更消息之前匹配的前缀。截短工具结果、省略历史、更换路由或选取中间的范围都可能减少复用。重试保留原始输入块，只扩展最后一条用户消息。
 
 ## 已知限制与暂缓事项
 
@@ -288,7 +312,7 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
 - **保留的尾部不会缩短**——`retainTail: true` 下，尾部会向前延伸到最旧一个保留步骤开头的输入。如果仅这段尾部就让请求不低于阈值，压力检查会在检查点提交之后失败；如果提供方随后因请求过长而拒绝，溢出恢复会压缩全部已回答的历史，不保留尾部。
 - **未读的工具结果只有溢出恢复才会压缩**——在压力检查、模型切换和 `/compact` 中，还没有助手消息跟在后面的工具结果，连同发起这些调用的助手消息，都原样留在检查点之后。如果仅这一步就让请求不低于阈值，压力检查无法把它降到阈值以下，模型切换会被拒绝；如果提供方随后因请求过长而拒绝，溢出恢复会压缩全部已回答的历史，包括这些结果。
 - **`compactRegion` 要求存在未结束的轮次**——在完全关闭的会话上手动调用会抛出异常（「no open turn」），而不是执行压缩。
-- **摘要失败会保留最新持久表层**——步前压力检查会记录警告并继续；模型切换压力检查会拒绝目标请求。两种失败都会保留之前的检查点。因达到 `maxTokens` 而发生的摘要截断（隐藏推理 token 可能会耗尽该额度）遵循同一规则。
+- **摘要失败时保留最新的持久表层。** 步骤压力检查记录警告并继续，模型切换压力检查则拒绝目标请求。重试沿用原上限，因此再次只输出推理就被截断时仍会失败。
 - **跨模型图片定价可能拒绝有效摘要**——切换时按目标定价计算压力，但按已提交路由验证缩减。不同的图片价格可能使摘要未通过缩减验证，即使它能降低目标压力。
 
 <a id="dev-note"></a>

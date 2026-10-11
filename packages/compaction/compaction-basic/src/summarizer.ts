@@ -1,5 +1,5 @@
 /**
- * Default one-shot summarization and durable checkpoint framing.
+ * Default checkpoint summarization and durable checkpoint framing.
  *
  * @module @deepseek-ai/dsh-compaction-basic/summarizer
  */
@@ -10,10 +10,10 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type {
-  ContentBlock, FinishReason, GenerateOptions, RequestMessage, RequestUserInput, TokenUsage, ToolSchema,
+  ContentBlock, GenerateOptions, RequestMessage, RequestUserInput, TokenUsage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { estimateContent, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
+import { estimateContent, estimateSystemMessage, estimateToolsTokens, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
 import { fittedOutputCap, inputBudget } from './output-cap.ts'
 
 interface SummaryConfig {
@@ -45,14 +45,18 @@ export function isSummarySizeFailure(error: unknown): boolean {
     || (error instanceof LlmError && error.code === CONTEXT_WINDOW_EXCEEDED_CODE)
 }
 
+/** A rejected checkpoint must not receive another content retry on a fallback route. */
+class RejectedSummaryError extends HarnessError {}
+
 /**
- * Whether a summary failed because of the request's input: no other model is tried for it.
+ * Whether input recovery, cancellation or a terminal rejection rules out another model.
  * @param error - failure of one summary request.
- * @returns true for an input that does not fit the context window or needs an image offload.
+ * @returns true when the selected route must not be tried as a fallback.
  */
 export function isSummaryInputFailure(error: unknown): boolean {
   return isSummarySizeFailure(error)
-    || (error instanceof LlmError && error.code === IMAGE_OFFLOAD_REQUIRED_CODE)
+    || error instanceof RejectedSummaryError
+    || (error instanceof LlmError && (error.code === IMAGE_OFFLOAD_REQUIRED_CODE || error.code === 'ABORTED'))
 }
 
 /** Exact provider/model pair that receives one summarization request. */
@@ -66,31 +70,60 @@ const SUMMARY_CLOSE_TAG = '</compacted-summary>'
 const RECENT_OPEN_TAG = '<recent-messages>'
 const RECENT_CLOSE_TAG = '</recent-messages>'
 
-/**
- * The summarization directive, delivered as the FINAL user message after the
- * replayed conversation rather than as a distinct summarizer system prompt.
- * Keeping the conversation's own system prompt, tools, and message prefix in
- * front of it makes the auxiliary call a genuine prefix of the last routed
- * request, so the provider's KV cache is reused instead of invalidated.
- */
+const FIRST_SECTION_HEADING = '## Primary Request and Intent'
+const FIRST_SECTION_HEADING_RE = new RegExp(`^${FIRST_SECTION_HEADING}\\b`, 'm')
+const REASONING_BLOCK_RE = /<(think|reasoning|thought|analysis)\b[^>]*>[\s\S]*?<\/\1>/gi
+const TRAILING_WRAPPER_CLOSE_RE = /(?:\s*<\/(?:summary|compacted-summary)>)+$/i
+
 const COMPACTION_INSTRUCTION = [
   'You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.',
   '',
-  'Include:',
-  '- Current progress and key decisions made',
-  '- Important context, constraints, or user preferences',
+  'Output only the checkpoint text. Do not call any tool. Start with the first heading below and use these sections in order. Use terse bullets and write "(none)" for an empty section.',
+  '',
+  FIRST_SECTION_HEADING,
+  '- Preserve the user’s goals, explicit instructions and corrections.',
+  '## Key Technical Concepts',
+  '- Note relevant technologies and conventions.',
+  '## Files and Code',
+  '- Give exact paths, important changes and useful snippets.',
+  '## Errors and Fixes',
+  '- Record errors, resolutions and remaining blockers.',
+  '## Pending Jobs',
   '- What remains to be done (clear next steps)',
-  '- Any critical data, examples, or references needed to continue',
+  '## Current Work',
+  '- Summarize current progress and key decisions.',
+  '## Next Step',
+  '- Give the next action that follows from the latest request.',
+  '## Critical Context',
+  '- Keep constraints, user preferences, critical data, examples and references needed to continue.',
+  '## Evidence Appendix',
+  '- Use at most 10 short lines of evidence directly observed in tool results. Keep exact paths, shown hashes or counts, commands with observed exit codes, verbatim restored rows, critical config or code lines and dump locations. Drop superseded entries. Never infer or recall values.',
   '',
-  'Be concise, structured, and focused on helping the next LLM seamlessly continue the work.',
-  '',
-  '- Output only the checkpoint text: do not call any tool.',
-  `- If the conversation contains an earlier ${SUMMARY_OPEN_TAG} block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.`,
+  `If the conversation contains an earlier ${SUMMARY_OPEN_TAG} block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.`,
   '',
 ].join('\n')
 
-/** Estimated price of the instruction message appended to every summary request. */
-const INSTRUCTION_TOKENS = estimateContent([{ type: 'text', text: COMPACTION_INSTRUCTION }]) + ROLE_OVERHEAD
+const INSTRUCTION: RequestUserInput = deepFreeze({
+  role: 'user',
+  content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
+})
+
+const NO_TOOLS_NUDGE: RequestUserInput = deepFreeze({
+  role: 'user',
+  content: [{
+    type: 'text',
+    text: 'Tool calls are disabled for this request. Any tool call is discarded. Do not call a tool. Write the whole checkpoint as your visible answer, starting with "## Primary Request and Intent", in the structure above.',
+  }],
+})
+
+/**
+ * Reserve both directives with role framing, even when they share a user turn.
+ * @returns tokens to add to the priced prefix before fitting either summary call.
+ */
+export function summaryReservationTokens(): number {
+  return estimateContent(INSTRUCTION.content) + ROLE_OVERHEAD
+    + estimateContent(NO_TOOLS_NUDGE.content) + ROLE_OVERHEAD
+}
 
 /**
  * Leads the conversation of a summary request that omits the oldest selected messages when the
@@ -135,6 +168,8 @@ export interface SummarizationInput {
   readonly messages: readonly RequestMessage[]
   /** Estimated tokens of `tools` and `messages` in one request. */
   readonly inputTokens: number
+  /** One allowance shared by all routes and input revisions of a region transaction. */
+  readonly contentRetry?: { used: boolean }
 }
 
 /** Safe summary content plus the exact auxiliary call envelope recorded with it. */
@@ -143,13 +178,15 @@ export type SummaryResult = {
   provider: string
   model: string
   maxTokens?: number
-  /** Provider-reported usage for this summarization request. */
+  /** Provider-reported usage for the accepted output only. */
   usage?: TokenUsage
 } & (
   | {
     /** Complete provider output before the text-only summary projection. */
     rawOutput: ContentBlock[]
-    /** Identifies exactly one call through this context's `ctx.llm.stream()`. */
+    /** First reply discarded before this call on the same route, when present. */
+    rejectedOutput?: ContentBlock[]
+    /** Local `ctx.llm.stream()` calls, rejected output first when present. */
     llmStreamCall: true
   }
   | {
@@ -161,11 +198,9 @@ export type SummaryResult = {
 )
 
 /**
- * Run the default cache-reusing `ctx.llm.stream()` summarization call: replay
- * the conversation prefix, then append the compaction instruction as the final
- * user message so the provider's warm prefix cache is reused. When the summary
- * targets the latest routed request's route, it carries that request's
- * reasoning effort so the request parameters match the cached request.
+ * Request a visible checkpoint with the original tools and conversation prefix.
+ * The latest route inherits its supported effort. Other routes request `off` only
+ * if advertised. A rejected checkpoint can consume one visible-answer retry.
  * @param ctx - context providing the LLM service.
  * @param config - resolved backend configuration.
  * @param input - replayed conversation prefix (system, tools, and leading messages) to condense.
@@ -187,8 +222,9 @@ export async function summarizeWithLlm(
     : { provider: config.summarizationProvider, model: config.summarizationModel }
   const target = configured ?? conversation
   if (target === undefined) {
-    throw new Error(
+    throw new HarnessError(
       'no provider/model available for summarization: set both BasicCompactionConfig summarization fields, route one request, or set both AgentOptions fields',
+      'COMPACTION_MISSING_TARGET',
     )
   }
 
@@ -196,36 +232,27 @@ export async function summarizeWithLlm(
   let maxTokens = config.maxTokens
   if (info.context !== undefined) {
     const { contextWindow } = info.context
-    maxTokens = fittedOutputCap(config.maxTokens, contextWindow, input.inputTokens + INSTRUCTION_TOKENS)
+    const reservation = summaryReservationTokens()
+    // An expanded prefix can cost more than the selected region's estimate.
+    const prefixTokens = Math.max(input.inputTokens, estimatePrefix(input, target))
+    maxTokens = fittedOutputCap(config.maxTokens, contextWindow, prefixTokens + reservation)
     if (maxTokens < config.minSummaryTokens) {
       throw new SummaryTooLargeError(
-        `summarization input of about ${input.inputTokens} tokens leaves fewer than ${config.minSummaryTokens} output tokens `
+        `summarization input of about ${prefixTokens} tokens leaves fewer than ${config.minSummaryTokens} output tokens `
         + `in the ${contextWindow}-token context window of ${target.provider}/${target.model}`,
-        inputBudget(config.minSummaryTokens, contextWindow) - INSTRUCTION_TOKENS,
+        inputBudget(config.minSummaryTokens, contextWindow) - reservation,
       )
     }
   }
 
-  const assembler = new BlockAssembler()
-  const messages: RequestMessage[] = [
-    ...input.messages,
-    deepFreeze({
-      role: 'user',
-      content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
-    }),
-  ]
   const routed = agent.session.requestHeader()?.config
-  const routedEffort = routed !== undefined && routed.provider === target.provider && routed.model === target.model
-    ? routed.reasoningEffort
-    : undefined
-  const reasoningEffort = routedEffort !== undefined
-    && info.reasoning?.efforts.some(effort => effort.id === routedEffort) === true
-    ? routedEffort
-    : undefined
+  const sameRoute = routed?.provider === target.provider && routed.model === target.model
+  const requestedEffort = sameRoute ? routed.reasoningEffort : 'off'
+  const reasoningEffort = info.reasoning?.efforts.find(effort => effort.id === requestedEffort)?.id
   const options: GenerateOptions = {
     provider: target.provider,
     model: target.model,
-    messages,
+    messages: appendDirective(input.messages, INSTRUCTION),
     toolHistory: agent.session.toolHistory(),
     ...input.tools === undefined ? {} : { tools: [...input.tools] },
     maxTokens,
@@ -234,24 +261,82 @@ export async function summarizeWithLlm(
     purpose: 'compaction',
     ...signal === undefined ? {} : { signal },
   }
-  for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk)
-  const error = finishError(assembler.finish)
-  if (error !== undefined) throw error
-
-  const rawOutput = assembler.blocks()
-  const summary = summaryText(rawOutput)
-  if (!summary.some(block => block.text.trim().length > 0)) {
-    throw new Error('summarization produced no text summary content')
+  const contentRetry = input.contentRetry ?? { used: false }
+  let call = await streamSummary(ctx, options, contentRetry.used)
+  let rejectedOutput: ContentBlock[] | undefined
+  if (call.retry && !contentRetry.used) {
+    signal?.throwIfAborted()
+    contentRetry.used = true
+    rejectedOutput = call.rawOutput
+    const retry = { ...options, messages: appendDirective(options.messages, NO_TOOLS_NUDGE) }
+    call = await streamSummary(ctx, retry, true)
+    if (retry.provider !== options.provider || retry.model !== options.model) {
+      throw new RejectedSummaryError('summarization retry changed model route', 'COMPACTION_RETRY_ROUTE_CHANGED')
+    }
+  }
+  const Failure = contentRetry.used ? RejectedSummaryError : HarnessError
+  if (call.truncated) {
+    throw new Failure('summarization truncated at the token cap (incomplete checkpoint)', 'MAX_TOKENS')
+  }
+  if (call.retry || call.summary.length === 0) {
+    throw new Failure('summarization produced no text summary content', 'COMPACTION_NO_SUMMARY')
   }
   return {
-    summary,
-    rawOutput,
+    summary: call.summary,
+    rawOutput: call.rawOutput,
     llmStreamCall: true,
+    ...rejectedOutput === undefined ? {} : { rejectedOutput },
     provider: options.provider,
     model: options.model,
     maxTokens,
-    ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+    ...call.usage === undefined ? {} : { usage: call.usage },
   }
+}
+
+/** Price the actual replay prefix independently of the route-scaled region measurement. */
+function estimatePrefix(input: SummarizationInput, target: SummaryRoute): number {
+  let tokens = input.tools === undefined ? 0 : estimateToolsTokens({ config: target, tools: [...input.tools] })
+  for (const message of input.messages) {
+    if (message.role === 'system') tokens += estimateSystemMessage(message)
+    else tokens += estimateContent(message.content) + ROLE_OVERHEAD
+  }
+  return tokens
+}
+
+/** Extend the final user turn without mutating history or sending a rejected assistant reply. */
+function appendDirective(prefix: readonly RequestMessage[], directive: RequestUserInput): RequestMessage[] {
+  const last = prefix.at(-1)
+  if (last?.role !== 'user') return [...prefix, directive]
+  const content = Object.freeze([...last.content, ...directive.content])
+  return [...prefix.slice(0, -1), Object.freeze({ role: 'user' as const, content })]
+}
+
+/** Only truncation confined to reasoning can be retried at the same cap. */
+async function streamSummary(ctx: Context, options: GenerateOptions, retryUsed: boolean) {
+  options.signal?.throwIfAborted()
+  const assembler = new BlockAssembler()
+  for await (const chunk of ctx.llm.stream(options)) assembler.push(chunk)
+  options.signal?.throwIfAborted()
+  const finish = assembler.finish
+  if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
+  const rawOutput = assembler.blocks()
+  if (contentHasImage(rawOutput)) {
+    const message = 'compaction summary cannot contain image output'
+    if (retryUsed) throw new RejectedSummaryError(message, 'UNSUPPORTED_CONTENT')
+    throw new LlmError(message, 'UNSUPPORTED_CONTENT')
+  }
+  const summary = summaryText(rawOutput)
+  const truncated = finish.kind === 'max-tokens'
+  const retry = truncated
+    ? summary.length === 0 && rawOutput.some(block => block.type === 'reasoning' && block.text.trim().length > 0)
+    : needsVisibleAnswer(rawOutput, summary)
+  return { rawOutput, summary, retry, truncated, usage: assembler.usage }
+}
+
+function needsVisibleAnswer(blocks: readonly ContentBlock[], summary: readonly { text: string }[]): boolean {
+  if (summary.length === 0 && blocks.some(block => block.type === 'tool-call')) return true
+  return blocks.some(block => block.type === 'reasoning' && FIRST_SECTION_HEADING_RE.test(block.text))
+    && !summary.some(block => FIRST_SECTION_HEADING_RE.test(block.text))
 }
 
 /**
@@ -283,29 +368,17 @@ export function frameSummary(
   ]
 }
 
-/** Map a terminal summarization finish to its fail-closed error. */
-function finishError(finish: FinishReason): Error | undefined {
-  switch (finish.kind) {
-    case 'error':
-    case 'aborted': {
-      return LlmError.fromFailure(finish.failure)
-    }
-    case 'max-tokens': {
-      const error = new Error('summarization truncated at the token cap (incomplete checkpoint)') as Error & { code?: string }
-      error.code = 'MAX_TOKENS'
-      return error
-    }
-    default:
-      return undefined
-  }
+/** Remove closed scratchpads before looking for the first visible checkpoint heading. */
+function normalizeSummaryText(raw: string): string {
+  const visible = raw.replace(REASONING_BLOCK_RE, '')
+  const heading = FIRST_SECTION_HEADING_RE.exec(visible)
+  return visible.slice(heading?.index ?? 0).trim().replace(TRAILING_WRAPPER_CLOSE_RE, '').trim()
 }
 
-/** Reject visual output and keep only text before synthesizing a user message. */
+/** Join text across block boundaries before matching tags and headings. */
 function summaryText(
   blocks: readonly ContentBlock[],
 ): Array<Extract<ContentBlock, { type: 'text' }>> {
-  if (contentHasImage(blocks)) {
-    throw new LlmError('compaction summary cannot contain image output', 'UNSUPPORTED_CONTENT')
-  }
-  return blocks.filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+  const text = normalizeSummaryText(blocks.filter(block => block.type === 'text').map(block => block.text).join(''))
+  return text.length === 0 ? [] : [{ type: 'text', text }]
 }

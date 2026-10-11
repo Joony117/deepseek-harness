@@ -5,7 +5,9 @@ import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
 import { answeredRouteProjectionDefinition } from '@deepseek-ai/dsh-compaction-basic/src/answered-route.ts'
-import { frameSummary, OMISSION_NOTE_TOKENS, SummaryTooLargeError } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
+import {
+  frameSummary, OMISSION_NOTE_TOKENS, summaryReservationTokens, SummaryTooLargeError,
+} from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
@@ -20,6 +22,7 @@ import LlmRuntime, { createUserMessage, type ToolCallId, CONTEXT_WINDOW_EXCEEDED
 import type { ContextFormed, LlmAttemptId, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock,
+  FinishReason,
   GenerateOptions,
   LlmFailure,
   LlmCallConfig,
@@ -34,6 +37,7 @@ import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import { estimateContent, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
 import { agentEvents, type Agent, type RequestFinishAction } from '@deepseek-ai/dsh-agent'
 import ToolResultPruner, {
   codePointLength, PRUNE_MARKER, resolveConfig as resolvePruneConfig,
@@ -2116,7 +2120,7 @@ describe('compaction region transaction', () => {
     await compact.compactRegion(nodes[1]!, nodes[2]!, agent(session, MODEL), SIGNAL)
 
     const { input } = compact.calls[0]!
-    expect(input).toEqual({ messages: prefix, tools, inputTokens: input.inputTokens })
+    expect(input).toMatchObject({ messages: prefix, tools, contentRetry: { used: false } })
     expect(input.inputTokens).toBeGreaterThan(0)
   })
 
@@ -2661,6 +2665,8 @@ describe('summary request that does not fit the summary route', () => {
 class ScriptedAdapter extends LlmAdapter {
   lastOptions: GenerateOptions | undefined
   usage: TokenUsage | undefined
+  readonly calls: GenerateOptions[] = []
+  readonly replies: Array<{ blocks: ContentBlock[]; finish?: FinishReason; usage?: TokenUsage }> = []
 
   constructor(
     private readonly blocks: readonly ContentBlock[],
@@ -2671,7 +2677,9 @@ class ScriptedAdapter extends LlmAdapter {
 
   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     this.lastOptions = options
-    for (const [index, block] of this.blocks.entries()) {
+    this.calls.push(options)
+    const reply = this.replies.shift() ?? { blocks: this.blocks, finish: this.finish, usage: this.usage }
+    for (const [index, block] of reply.blocks.entries()) {
       yield { type: 'block-start', index, blockType: block.type }
       if (block.type === 'text') {
         yield { type: 'text-delta', index, text: block.text }
@@ -2681,8 +2689,8 @@ class ScriptedAdapter extends LlmAdapter {
         yield { type: 'block-end', index, block }
       }
     }
-    if (this.usage !== undefined) yield { type: 'usage', usage: this.usage }
-    yield { type: 'finish', reason: this.finish }
+    if (reply.usage !== undefined) yield { type: 'usage', usage: reply.usage }
+    yield { type: 'finish', reason: reply.finish ?? { kind: 'stop' } }
   }
 }
 
@@ -2700,14 +2708,7 @@ class ExposedCompactionEngine extends BasicCompactionEngine {
     input: SummarizationInput,
     owner: Agent,
     signal?: AbortSignal,
-  ): Promise<{
-    summary: ContentBlock[]
-    rawOutput?: ContentBlock[]
-    provider: string
-    model: string
-    maxTokens?: number
-    usage?: TokenUsage
-  }> {
+  ): Promise<SummaryResult> {
     return this.summarize(input, owner, signal)
   }
 }
@@ -2737,7 +2738,187 @@ function memoryProvider(ctx: Context): MemorySessionDataService {
   return provider
 }
 
-describe('default one-shot summarizer', () => {
+describe('default checkpoint summarizer', () => {
+  const heading = '## Primary Request and Intent'
+  const visible = { type: 'text', text: `${heading}\n- Continue the task.` } satisfies ContentBlock
+  const tool = { type: 'tool-call', id: brandString<ToolCallId>('discarded'), name: 'inspect', arguments: '{}' } satisfies ContentBlock
+  const reasoning = { type: 'reasoning', text: `draft\n${heading}\nprivate answer` } satisfies ContentBlock
+
+  it('joins split text, removes closed scratchpads before anchoring and keeps the complete raw output', async () => {
+    const raw: ContentBlock[] = [
+      { type: 'text', text: `preface\n<ThInK mode="draft">\n${heading}\nhidden</think>\n## Primary Re` },
+      { type: 'text', text: 'quest and Intent\n<analysis>one</analysis><reasoning>two\n</reasoning>' },
+      { type: 'text', text: '<thought>three</thought>- Continue the task.\n</SUMMARY> </compacted-summary>\n' },
+    ]
+    const { compact, ctx, adapter } = await summarizerHarness(raw)
+    const result = await compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL))
+    expect(result).toMatchObject({ summary: [visible], rawOutput: raw })
+    expect(result).not.toHaveProperty('rejectedOutput')
+    expect(adapter.calls).toHaveLength(1)
+  })
+
+  it('preserves heading-free content and embedded closing tags', async () => {
+    const text = 'Keep `</summary>` in the example.'
+    const { compact, ctx } = await summarizerHarness([{ type: 'text', text: ` <think>draft</think>${text}  ` }])
+    const result = await compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL))
+    expect(result.summary).toEqual([{ type: 'text', text }])
+  })
+
+  it.each([
+    ['tool calls', [tool], { kind: 'tool-calls' }],
+    ['a hidden checkpoint', [reasoning], { kind: 'stop' }],
+    ['a visible stub', [reasoning, { type: 'text', text: 'Done.' }], { kind: 'stop' }],
+    ['reasoning at the cap', [{ type: 'reasoning', text: 'still drafting' }], { kind: 'max-tokens' }],
+  ] satisfies Array<[string, ContentBlock[], FinishReason]>)('retries %s once on the same prefix and logs only final usage', async (_case, rejected, finish) => {
+    const { adapter, compact, ctx } = await summarizerHarness([reasoning, visible])
+    adapter.replies.push({ blocks: rejected, finish, usage: { inputTokens: 88, outputTokens: 8 } })
+    adapter.usage = { inputTokens: 99, outputTokens: 12 }
+    const session = await conversation(ctx, 3, 'history '.repeat(300), 'system')
+    const tools = [{ name: tool.name, description: 'read', parameters: { type: 'object' } }]
+    session.append('request/header', { header: { config: { provider: MODEL, model: MODEL }, tools }, reason: 'resume' })
+    const nodes = session.surface.nodes
+    const prefix = session.deriveMessages()
+    const result = await compact.compactRegion(nodes[1]!, nodes.at(-1)!, agent(session, MODEL), SIGNAL)
+
+    expect(adapter.calls).toHaveLength(2)
+    const [first, second] = adapter.calls
+    expect(first?.messages.slice(0, -1)).toEqual(prefix)
+    expect(second).toEqual({ ...first, messages: second?.messages })
+    expect(second?.tools).toEqual(tools)
+    expect(second?.messages.slice(0, -1)).toEqual(prefix)
+    const retry = second?.messages.at(-1)
+    expect(retry?.role).toBe('user')
+    expect(retry?.content.slice(0, -1)).toEqual(first?.messages.at(-1)?.content)
+    expect(retry?.content.at(-1)).toEqual({
+      type: 'text',
+      text: 'Tool calls are disabled for this request. Any tool call is discarded. Do not call a tool. Write the whole checkpoint as your visible answer, starting with "## Primary Request and Intent", in the structure above.',
+    })
+    expect(Object.isFrozen(retry)).toBe(true)
+    expect(result.summary).toEqual([visible])
+    expect(checkpointText(session)).not.toContain('private answer')
+    const events = session.snapshotEvents()
+    expect(events.filter(event => event.type === 'compaction/summary')).toHaveLength(1)
+    expect(events[result.summarySeq]?.data).toMatchObject({
+      summary: [visible], rawOutput: [reasoning, visible], rejectedOutput: rejected,
+      llmStreamCall: true, usage: adapter.usage,
+    })
+    expect(events[result.summarySeq + 1]).toMatchObject({
+      type: 'user/message', sourceEventSeqs: [result.startSeq, result.summarySeq, ...result.shadowedSeqs],
+    })
+    expect(events.some(event => event.type === 'tool/call')).toBe(false)
+  })
+
+  it('extends a user-ended prefix on a capped reasoning retry without changing the first request or history', async () => {
+    const { adapter, compact, ctx } = await summarizerHarness([visible])
+    adapter.replies.push({ blocks: [reasoning], finish: { kind: 'max-tokens' } })
+    const input = promptInput('prefix')
+    const original = structuredClone(input.messages)
+    await compact.runSummarize(input, agent(await conversation(ctx, 1), MODEL), SIGNAL)
+    expect(input.messages).toEqual(original)
+    expect(adapter.calls.map(call => call.messages.map(message => message.role))).toEqual([['user'], ['user']])
+    const [first, second] = adapter.calls.map(call => call.messages[0]!.content)
+    expect(first).toHaveLength(2)
+    expect(first?.[0]).toEqual(original[0]?.content[0])
+    expect(second?.slice(0, -1)).toEqual(first)
+    expect(second).not.toContainEqual(reasoning)
+  })
+
+  it.each([
+    ['another tool call', [tool], { kind: 'stop' }],
+    ['another hidden checkpoint', [reasoning], { kind: 'stop' }],
+    ['another reasoning-only cap', [reasoning], { kind: 'max-tokens' }],
+    ['a truncated visible answer', [visible], { kind: 'max-tokens' }],
+    ['a blank answer', [{ type: 'text', text: '  ' }], { kind: 'stop' }],
+    ['an image', [{ type: 'image', attachment: {
+      attachmentId: brandString<AttachmentId>(`sha256:${'d'.repeat(64)}`), mediaType: 'image/png', bytes: 1, width: 1, height: 1,
+    } }], { kind: 'stop' }],
+  ] satisfies Array<[string, ContentBlock[], FinishReason]>)('fails after %s without a third call or replacement', async (_case, blocks, finish) => {
+    const { adapter, compact, ctx } = await summarizerHarness(blocks, finish)
+    adapter.replies.push({ blocks: [tool] })
+    const fallback = new ScriptedAdapter([visible])
+    ctx.llm.registerAdapter(['other'], fallback)
+    const session = await conversation(ctx, 3)
+    const owner = agent(session, MODEL, { provider: 'other', model: 'other' })
+    const nodes = [...session.surface.nodes]
+    await expect(compact.compactRegion(nodes[0]!, nodes.at(-1)!, owner)).rejects.toThrow(/no text summary content|token cap|image output/)
+    expect(adapter.calls).toHaveLength(2)
+    expect(fallback.calls).toHaveLength(0)
+    expect(session.surface.nodes).toEqual(nodes)
+    expect(session.snapshotEvents().filter(event => event.type.startsWith('compaction/')).map(event => event.type))
+      .toEqual(['compaction/start', 'compaction/end'])
+  })
+
+  it('keeps the spent retry across an input-size recovery', async () => {
+    const { adapter, compact, ctx } = await summarizerHarness([tool])
+    adapter.replies.push({ blocks: [tool] }, {
+      blocks: [], finish: { kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'too long' } },
+    })
+    const session = await conversation(ctx, 8)
+    const nodes = [...session.surface.nodes]
+    await expect(compact.compactRegion(nodes[0]!, nodes.at(-1)!, agent(session, MODEL))).rejects.toThrow(/no text summary/)
+    expect(adapter.calls).toHaveLength(3)
+    expect(adapter.calls[2]!.messages.length).toBeLessThan(adapter.calls[0]!.messages.length)
+    expect(session.surface.nodes).toEqual(nodes)
+  })
+
+  it.each([true, false])('keeps retry ownership across route failure (fallback succeeds: %s)', async (succeeds) => {
+    const { adapter, compact, ctx } = await summarizerHarness([], {
+      kind: 'error', failure: { code: 'PROVIDER', message: 'unavailable' },
+    })
+    adapter.replies.push({ blocks: [tool] })
+    const fallback = new ScriptedAdapter(succeeds ? [visible] : [tool])
+    ctx.llm.registerAdapter(['other'], fallback)
+    const session = await conversation(ctx, 3)
+    const owner = agent(session, MODEL, { provider: 'other', model: 'other' })
+    const result = compact.compactRegion(session.surface.nodes[0]!, session.surface.nodes.at(-1)!, owner)
+    if (succeeds) {
+      const { summarySeq } = await result
+      const data = session.snapshotEvents()[summarySeq]?.data
+      expect(data).toMatchObject({ provider: 'other', rawOutput: [visible] })
+      expect(data).not.toHaveProperty('rejectedOutput')
+    } else {
+      await expect(result).rejects.toThrow(/no text summary/)
+    }
+    expect(adapter.calls).toHaveLength(2)
+    expect(fallback.calls).toHaveLength(1)
+  })
+
+  it('honors cancellation before sending a visible-answer retry', async () => {
+    const { adapter, compact, ctx } = await summarizerHarness([visible])
+    const controller = new AbortController()
+    const stream = vi.spyOn(adapter, 'stream').mockImplementationOnce(async function * () {
+      yield { type: 'block-end', index: 0, block: tool }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      controller.abort()
+    })
+    const owner = agent(await conversation(ctx, 1), MODEL)
+    await expect(compact.runSummarize(promptInput('history'), owner, controller.signal)).rejects.toBeDefined()
+    expect(stream).toHaveBeenCalledTimes(1)
+  })
+
+  it('fits both attempts to a 262144-token window even when the replay prefix outgrows the selected span', async () => {
+    const { ctx, compact } = await summarizerHarness([], undefined, 'unused-route', {
+      auto: false, maxTokens: 64_159, minSummaryTokens: 16_384,
+    })
+    const adapter = new WindowedScriptedAdapter([visible])
+    adapter.contextWindow = 262_144
+    adapter.replies.push({ blocks: [tool] })
+    ctx.llm.registerAdapter([MODEL], adapter)
+    const prefix = promptInput('x'.repeat((199_034 - ROLE_OVERHEAD - 4) * 4), 1_000)
+    const prefixTokens = estimateContent(prefix.messages[0]!.content) + ROLE_OVERHEAD
+    expect(prefixTokens).toBe(199_034)
+    const output = await compact.runSummarize(prefix, agent(await conversation(ctx, 1), MODEL))
+    const retry = adapter.calls[1]!.messages.at(-1)!
+    const reservation = retry.content.slice(1).reduce((sum, block) => sum + estimateContent([block]) + ROLE_OVERHEAD, 0)
+    expect(reservation).toBe(summaryReservationTokens())
+    const room = adapter.contextWindow - prefixTokens - reservation
+    expect(output.maxTokens).toBe(Math.floor(room * 0.75))
+    for (const call of adapter.calls) {
+      expect(call.maxTokens).toBe(output.maxTokens)
+      const price = call.messages.reduce((sum, message) => sum + estimateContent(message.content) + ROLE_OVERHEAD, 0)
+      expect(price + call.maxTokens!).toBeLessThanOrEqual(adapter.contextWindow)
+    }
+  })
 
   it.each([undefined, '', 'SYSTEM HEAD\n精确前缀\n'])('preserves the routed prefix through region summarization with system %j', async (system) => {
     const { adapter, compact, ctx } = await summarizerHarness([{ type: 'text', text: 'summary' }])
@@ -2811,11 +2992,11 @@ describe('default one-shot summarizer', () => {
       toolHistory: session.toolHistory(),
       purpose: 'compaction',
     })
-    const instruction = adapter.lastOptions?.messages.at(-1)?.content[0]
+    const instruction = adapter.lastOptions?.messages.at(-1)?.content.at(-1)
     expect(instruction?.type === 'text' ? instruction.text : '').toContain('CONTEXT CHECKPOINT COMPACTION')
   })
 
-  it('replays the conversation prefix and appends the instruction as the final message', async () => {
+  it('extends a trailing user message with the instruction and preserves its content blocks', async () => {
     const { adapter, compact, ctx } = await summarizerHarness([{ type: 'text', text: 'summary' }])
     const tools = [{ name: 'do_thing', description: 'd', parameters: { type: 'object' } }]
     const prefix: Message = createUserMessage({
@@ -2844,22 +3025,35 @@ describe('default one-shot summarizer', () => {
     expect(adapter.lastOptions).not.toHaveProperty('system')
     expect(adapter.lastOptions?.tools).toEqual(tools)
     const messages = adapter.lastOptions?.messages ?? []
-    expect(messages.slice(0, -1)).toEqual([system, prefix])
-    const last = messages.at(-1)?.content[0]
+    expect(messages.slice(0, -1)).toEqual([system])
+    expect(messages.at(-1)?.content.slice(0, -1)).toEqual(prefix.content)
+    const last = messages.at(-1)?.content.at(-1)
     const lastText = last?.type === 'text' ? last.text : ''
     expect(lastText).toMatchInlineSnapshot(`
       "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
 
-      Include:
-      - Current progress and key decisions made
-      - Important context, constraints, or user preferences
+      Output only the checkpoint text. Do not call any tool. Start with the first heading below and use these sections in order. Use terse bullets and write "(none)" for an empty section.
+
+      ## Primary Request and Intent
+      - Preserve the user’s goals, explicit instructions and corrections.
+      ## Key Technical Concepts
+      - Note relevant technologies and conventions.
+      ## Files and Code
+      - Give exact paths, important changes and useful snippets.
+      ## Errors and Fixes
+      - Record errors, resolutions and remaining blockers.
+      ## Pending Jobs
       - What remains to be done (clear next steps)
-      - Any critical data, examples, or references needed to continue
+      ## Current Work
+      - Summarize current progress and key decisions.
+      ## Next Step
+      - Give the next action that follows from the latest request.
+      ## Critical Context
+      - Keep constraints, user preferences, critical data, examples and references needed to continue.
+      ## Evidence Appendix
+      - Use at most 10 short lines of evidence directly observed in tool results. Keep exact paths, shown hashes or counts, commands with observed exit codes, verbatim restored rows, critical config or code lines and dump locations. Drop superseded entries. Never infer or recall values.
 
-      Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
-
-      - Output only the checkpoint text: do not call any tool.
-      - If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
+      If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
       "
     `)
   })
@@ -2905,7 +3099,8 @@ describe('default one-shot summarizer', () => {
       maxTokens: 222,
     })
     expect(policyAdapter.lastOptions).not.toHaveProperty('system')
-    expect(policyAdapter.lastOptions?.messages.slice(0, -1)).toEqual([system, prefix])
+    expect(policyAdapter.lastOptions?.messages.slice(0, -1)).toEqual([system])
+    expect(policyAdapter.lastOptions?.messages.at(-1)?.content.slice(0, -1)).toEqual(prefix.content)
   })
 
   it('resolves the latest routed provider/model before the AgentOptions pair', async () => {
@@ -3105,10 +3300,15 @@ describe('default one-shot summarizer', () => {
     },
   )
 
-  it('rejects empty or reasoning-only successful output', async () => {
-    const { compact, ctx } = await summarizerHarness([{ type: 'reasoning', text: 'private' }])
+  it.each([
+    [{ type: 'reasoning', text: 'private' }],
+    [{ type: 'text', text: '<analysis>private</analysis> </summary>' }],
+    [{ type: 'text', text: '   ' }],
+  ] satisfies Array<[ContentBlock]>)('rejects empty or unstructured reasoning output without retry %#', async (block) => {
+    const { compact, ctx, adapter } = await summarizerHarness([block])
     await expect(compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL)))
       .rejects.toThrow(/no text summary content/)
+    expect(adapter.calls).toHaveLength(1)
   })
 
   it('rejects image summary output instead of silently dropping it', async () => {
@@ -3165,6 +3365,7 @@ describe('default one-shot summarizer', () => {
 
     // The reported budget is the largest input still sent: there a quarter of the 4,000-token room stays free.
     const budget = (refused as SummaryTooLargeError).inputBudgetTokens
+    expect(budget).toBe(16_000 - summaryReservationTokens())
     await expect(compact.runSummarize(promptInput('history', budget + 1), owner)).rejects.toBeInstanceOf(SummaryTooLargeError)
     await expect(compact.runSummarize(promptInput('history', budget), owner)).resolves.toMatchObject({ maxTokens: 3_000 })
     expect(adapter.lastOptions).toMatchObject({ maxTokens: 3_000 })
@@ -3242,6 +3443,7 @@ describe('default one-shot summarizer', () => {
 })
 
 describe('summary request reasoning effort', () => {
+  const OFF = brandString<ReasoningEffortId>('off')
   const HIGH = brandString<ReasoningEffortId>('high')
   const MAX = brandString<ReasoningEffortId>('max')
 
@@ -3251,7 +3453,10 @@ describe('summary request reasoning effort', () => {
         provider,
         id: model,
         name: model,
-        reasoning: { efforts: [{ id: HIGH, name: 'High' }, { id: MAX, name: 'Max' }], defaultEffort: HIGH },
+        reasoning: {
+          efforts: [{ id: OFF, name: 'Off' }, { id: HIGH, name: 'High' }, { id: MAX, name: 'Max' }],
+          defaultEffort: HIGH,
+        },
       })
     }
   }
@@ -3307,6 +3512,30 @@ describe('summary request reasoning effort', () => {
     expect(output).toMatchObject({ provider: 'other', model: 'other' })
     expect(other.lastOptions).not.toHaveProperty('reasoningEffort')
     expect(adapter.lastOptions).toBeUndefined()
+  })
+
+  it.each([
+    [MODEL, 'another-model'],
+    ['another-provider', MODEL],
+  ])('requests advertised off on a different summary route %s/%s', async (provider, model) => {
+    const { adapter, compact, ctx } = await harness({
+      auto: false, summarizationProvider: provider, summarizationModel: model,
+    })
+    if (provider !== MODEL) ctx.llm.registerAdapter([provider], adapter)
+    const session = await conversation(ctx, 2)
+    await compact.runSummarize(promptInput('history'), agent(session, MODEL))
+    expect(adapter.lastOptions).toMatchObject({ provider, model, reasoningEffort: OFF })
+  })
+
+  it('leaves an unsupported same-route effort at the default even when off is available', async () => {
+    const { adapter, compact, ctx } = await harness()
+    const session = await conversation(ctx, 2)
+    session.append('request/header', {
+      header: { config: { provider: MODEL, model: MODEL, reasoningEffort: brandString<ReasoningEffortId>('retired') } },
+      reason: 'change',
+    })
+    await compact.runSummarize(promptInput('history'), agent(session, MODEL))
+    expect(adapter.lastOptions?.reasoningEffort).toBe(HIGH)
   })
 
   it('keeps the adapter default when the latest routed header carries no effort', async () => {
