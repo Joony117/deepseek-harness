@@ -9,6 +9,7 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { AssistantOutputFold } from './assistant-output.ts'
 import { epochStopReason } from './lifecycle.ts'
 import { SubagentError } from './error.ts'
+import type { MessageBudget } from './message-budget.ts'
 import type { SubagentResult, SubagentRun, SubagentRunId } from './types.ts'
 
 /** Process-local capacity shared by every member of a subagent tree. */
@@ -98,6 +99,10 @@ export type ActivationResource =
      * no input was claimed since.
      */
     omitClosingText: boolean
+    /** Absent on maintenance restorations and unbounded executions. */
+    budget: MessageBudget | undefined
+    /** Set only when this child's own limit initiated teardown. */
+    limitStop: string | undefined
   }
   | {
     readonly kind: 'external'
@@ -196,11 +201,22 @@ function endingDiagnostic(ending: TurnEndReason | undefined): string | undefined
   return undefined
 }
 
+// The local limit text contains only fixed phrases and numbers. Keep the
+// result byte bound even if a future diagnostic includes multibyte text.
+function limitSubagentDiagnostic(diagnostic: string): string {
+  const bytes = new TextEncoder().encode(diagnostic)
+  const maxBytes = 4_096
+  if (bytes.length <= maxBytes) return diagnostic
+  const suffix = '\n[diagnostic truncated]'
+  // A streaming decode withholds an incomplete final code point.
+  return new TextDecoder().decode(bytes.subarray(0, maxBytes - suffix.length), { stream: true }) + suffix
+}
+
 /**
  * Capture local output and retain failures without a later committed turn ending.
  * @param activation - the settled local execution.
  * @returns final output, stop reason, and a diagnostic if the accounting
- *   turn failed or the user stopped it.
+ *   turn failed, the user stopped it, or a local limit fired.
  * @throws the first error a fold of this epoch's events threw; the stop-reason
  *   fold is not consulted after a retained live failure.
  */
@@ -208,6 +224,9 @@ export function captureLocalResult(activation: LocalActivation): SubagentResult 
   if (activation.outputFailure !== undefined) throw activation.outputFailure.error
   if (activation.failureAt === undefined && activation.workFailure !== undefined) throw activation.workFailure.error
   const output = activation.output.collect() ?? []
+  if (activation.limitStop !== undefined) {
+    return { output, stopReason: 'error', diagnostic: limitSubagentDiagnostic(activation.limitStop) }
+  }
   const stopReason = activation.failureAt === undefined ? epochStopReason(activation.work ?? { droppedUnrun: false }) : 'error'
   const diagnostic = activation.failureAt === undefined ? endingDiagnostic(activation.work?.end?.data.reason) : undefined
   return diagnostic === undefined ? { output, stopReason } : { output, stopReason, diagnostic }

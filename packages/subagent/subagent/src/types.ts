@@ -211,7 +211,7 @@ export interface SubagentStopReasonMap {
   completed: 'completed'
   /** Cancelled through the request signal or disposal. */
   aborted: 'aborted'
-  /** Model or transport failure. */
+  /** Model or transport failure, or a local execution limit. */
   error: 'error'
   /** The child hit its token ceiling before finishing. */
   'max-tokens': 'max-tokens'
@@ -271,6 +271,19 @@ export interface SubagentRun {
 }
 
 /**
+ * Limits for a local child. Each claimed host or direct-parent assignment
+ * renews all limits. Omitted fields are unbounded.
+ */
+export interface SubagentMessageLimits {
+  /** Maximum step entries, including enter decisions with empty input. */
+  readonly maxSteps?: number
+  /** Cumulative running milliseconds since the last qualifying claim. */
+  readonly deadlineMs?: number
+  /** Running milliseconds allowed without a new step proposal. */
+  readonly stallMs?: number
+}
+
+/**
  * One registered transport for running child agents. Providers are trusted
  * same-process implementations; callers treat descriptors and returned values
  * as borrowed immutable data. The service may call one provider concurrently
@@ -306,6 +319,12 @@ export interface SubagentProvider {
    * not accept subsequent messages.
    */
   readonly continuable?: true
+  /**
+   * Limits for local execution, read by provider name on creation and cold
+   * resume. A missing registration leaves that activation unbounded. A limit
+   * stops the child's subtree and reports an error with any partial output.
+   */
+  readonly messageLimits?: SubagentMessageLimits | undefined
   /**
    * Establish one external execution and return its owned handle.
    * The service has already validated that every requested start-time

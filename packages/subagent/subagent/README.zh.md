@@ -58,6 +58,17 @@ kind: "package-reference"
 
 容量耗尽时，新建或冷恢复以 `ACTIVATION_LIMIT_REACHED` 拒绝（浏览器消息返回 `subagent/delivery-unavailable`）：等待子代理完成，或继续使用现有代理。接纳不会排队，避免等待后代的父代理又等待自己占用的名额。名额仅存在于当前进程，不限制累计 Session 历史或 token 用量。
 
+<a id="message-limits"></a>
+### 每条消息的执行限制
+
+在本地提供方上配置 `maxSteps`、`deadlineMs` 和 `stallMs`，省略的项没有上限。每次新建或冷恢复执行时，管理器按记录的提供方名称读取当前的 `messageLimits`，重新开始计数。提供方已注销时，恢复的子级不受这三项限制。驻留的执行沿用原配置，仅用于选择模型的维护恢复不启动计时器。
+
+子级认领管理器接纳的宿主输入或直接父级消息时，三项限制一起重置。消息入队或被拒绝时不会重置。多条消息在同一批次中被认领时，额度不叠加。同级、其他祖先、后代发来的消息和结算通知均不能续期。因此，直接父级发来的新任务可以在认领时续满 `deadlineMs`，子级的总运行时间可以超过一次任务的时限。
+
+`maxSteps` 统计准许进入的步骤，包括随后因输入为空而跳过的步骤。同一步骤内重试不重复计数。`deadlineMs` 累加运行时间，空闲时暂停。`stallMs` 从开始运行或最近一次提出步骤时计时，等待模型、工具或重试的时间也计入。流式输出不会重置计时器。请用 `ctx.subagents.interrupt()` 停止运行中的子级。该方法立即暂停所有限制，直到取消收尾完成。如果插件在管理器收到本轮取消信号对象之前直接调用 `agent.cancel()`，计时器仍可能先触发。
+
+达到限制时，管理器停止该子级及其驻留后代，并取消正在启动的后代。仍在读取历史的恢复操作在核实创建关系后取消。同级分支继续运行。触发限制的子级以 `stopReason: 'error'` 结算，保留部分输出。诊断说明触发的限制，并在丢弃未读任务时报告收件箱中此类任务的数量。父级可重新发送这些任务，后续消息仍可冷恢复子级。
+
 ### 本地与外部子级
 
 `startActivation({ provider, label, name?, prompt, parent, signal, delivery })` 返回 `{ childId, name, messageId?, result, dispose }`。提供 `childId` 会选择本地后端，并保证返回 `messageId`。本地子级接受后续消息并支持冷恢复；外部子级只暴露一次执行，拒绝继续输入。`agentOptions` 覆盖后端支持的子级模型设置。`delivery: 'parent'` 提供面向模型的完成通知；`delivery: 'caller'` 让调用方等待结果，不发送父级通知，也不附加初始返回指导。本地父级投递需要持久化，调用方投递可以使用临时本地会话；冷恢复需要持久化与 Session 查询服务。
@@ -118,6 +129,7 @@ kind: "package-reference"
 | [`src/index.ts`](src/index.ts) | 服务入口：提供方注册表、启动与继续 API、生命周期事件 |
 | [`src/manager.ts`](src/manager.ts) | 统一管理启动、消息准入、冷恢复、运行归属、结算与释放 |
 | [`src/activation.ts`](src/activation.ts) | 执行期记录、容量槽、子级锁与本地输出捕获 |
+| [`src/message-budget.ts`](src/message-budget.ts) | 每条消息的步骤计数、运行计时和未读任务统计 |
 | [`src/continuation-messages.ts`](src/continuation-messages.ts) | agent 消息、返回指引与结算通知 |
 | [`src/types.ts`](src/types.ts) | 公开的请求、结果与提供方约定 |
 | [`src/descriptor.ts`](src/descriptor.ts) | 版本化的 `subagent/descriptor` 事件类型，以及对已存储描述记录的严格 Zod 校验 |
@@ -131,7 +143,7 @@ kind: "package-reference"
 
 ### 提供方声明
 
-服务在创建前校验请求能力，并把执行绑定到该确切提供方实例。管理器接收绑定后的操作，而不再按名称查找提供方。本地提供方只声明 `continuable` 以及子级是否继承父级上下文。本地提供方声明继承上下文时，管理器通过父级 Session 的[只读数据视图](../../core/session-data/README.zh.md)按[切点](../subagent-fork-in-process/README.zh.md#seed-boundary)继承对话。插件可以在父级步骤内或步骤外调用 `startActivation()`。待处理输入仍归父级。管理器在创建子级前捕获父级模型设置、委派权限和组合。外部提供方保留 `start()` 作为传输适配器，并保留各自的权限系统；统一管理器拥有已发布的执行。依赖后代结果的工作必须显式等待。
+服务在创建前校验请求能力，并把执行绑定到该确切提供方实例。本地提供方声明 `continuable`、是否继承父级上下文及可选的 `messageLimits`。本地提供方声明继承上下文时，管理器通过父级 Session 的[只读数据视图](../../core/session-data/README.zh.md)按[切点](../subagent-fork-in-process/README.zh.md#seed-boundary)继承对话。插件可以在父级步骤内或步骤外调用 `startActivation()`。待处理输入仍归父级。管理器在创建子级前捕获父级模型设置、委派权限和组合。外部提供方保留 `start()` 作为传输适配器，并保留各自的权限系统；统一管理器拥有已发布的执行。依赖后代结果的工作必须显式等待。
 
 外部提供方为每次执行生成新的 `SubagentRun.id`，在运行时共享的 Session id 命名空间中跨所有父级和提供方保持唯一。与驻留 Agent、Session 或 activation 冲突时，启动以 `DUPLICATE_CHILD` 拒绝，并释放新的外部句柄，不替换已有执行。
 

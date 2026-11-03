@@ -75,6 +75,7 @@ export type {
   ResolvedSubagentStartRequest,
   SubagentStopReason,
   SubagentStopReasonMap,
+  SubagentMessageLimits,
 } from './types.ts'
 export {
   foldSubagentDescriptor,
@@ -199,6 +200,7 @@ export class SubagentRuntime extends TypertRemoteService {
         identityOf: session => identityProjection.stateOf(session).identity,
         catalogOf: session => subagentCatalogProjectionDefinition.wire.view(catalogProjection.stateOf(session)),
         emitLifecycle: this.emitLifecycle,
+        messageLimits: name => this.providers.get(name)?.messageLimits,
       }, () => this.maxActiveSubagents)
       this.manager = manager
       childCtx.effect(() => () => {

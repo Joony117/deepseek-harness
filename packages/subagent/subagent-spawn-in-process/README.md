@@ -46,6 +46,11 @@ Load the subagent service and this backend, then configure one delegation tool p
 | Field | Default | Meaning |
 |---|---|---|
 | `providerName` | `spawn` | Provider name registered on `ctx.subagents` |
+| `maxSteps` | Unbounded | Maximum step entries per message. The next step cannot reach the model. |
+| `deadlineMs` | Unbounded | Cumulative running milliseconds per message. Idle time pauses the clock. |
+| `stallMs` | Unbounded | Running milliseconds allowed without a new step proposal, including time inside a tool call. |
+
+Claiming a message from the host or direct parent renews all three limits, including `deadlineMs`. Queueing it has no effect yet. Messages from siblings, other ancestors, or descendants cannot renew a resident child's limits. With `deadlineMs: 240000`, each claimed assignment gets four minutes of running time, so the next assignment gets a full four minutes again. See [per-message execution limits](../subagent/README.md#message-limits).
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-subagent-spawn-in-process) is the exhaustive source for every accepted field and its JSDoc.
 
@@ -77,7 +82,7 @@ This backend registers a continuable provider whose children start with a fresh 
 
 ### Run flow
 
-`startActivation()` resolves the provider, then creates and publishes a fresh child. Callers can await `result` and use `dispose()` to wait for the entire child subtree to reach quiescence.
+`startActivation()` resolves the provider, then creates and publishes a fresh child. Callers can await `result` or use `dispose()` to stop and release this activation.
 
 ### Ownership and scope
 
@@ -120,7 +125,7 @@ The child's request cache is independent of the parent's. Child history grows ap
 
 #### What the model sees
 
-Through `dsh-tool-subagent`, the parent first receives the child's name, then a completion notice with its final answer. Child-authored messages arrive through `send_message`. Internal child tool calls remain in the child session.
+Through `dsh-tool-subagent`, the parent first receives the child's name, then a completion notice with its final answer. Child-authored messages arrive through `send_message`. Internal child tool calls remain in the child session. When a limit stops the child and its subtree, the completion notice reports the failure, the limit reached, and any unread assignments discarded from the queue so the parent can resend them.
 
 #### Token effect
 
@@ -138,6 +143,7 @@ Append-only; newly visible content follows the reusable request prefix and does 
 These limits define when the backend is the wrong choice; they are current package constraints.
 
 - **Fresh means no parent transcript** — the child inherits cwd, lineage, provider, model, reasoning effort, and output-token limit, but none of the parent's conversation; use the fork backend when conversation context is required.
+- **Cold resume reads limits again** — the manager looks up the recorded provider name. If that registration is gone, the resumed child runs without these limits.
 
 <a id="dev-note"></a>
 ### Dev Note

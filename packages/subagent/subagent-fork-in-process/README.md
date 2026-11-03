@@ -53,6 +53,11 @@ Load the subagent service and this backend, then configure a delegation tool. Th
 | Field | Default | Meaning |
 |---|---|---|
 | `providerName` | `fork` | Provider name registered on `ctx.subagents` |
+| `maxSteps` | Unbounded | Maximum step entries per message. The next step cannot reach the model. |
+| `deadlineMs` | Unbounded | Cumulative running milliseconds per message. Idle time pauses the clock. |
+| `stallMs` | Unbounded | Running milliseconds allowed without a new step proposal, including time inside a tool call. |
+
+Claiming a message from the host or direct parent renews all three limits, including `deadlineMs`. Queueing it has no effect yet. Messages from siblings, other ancestors, or descendants cannot renew a resident child's limits. With `deadlineMs: 240000`, each claimed assignment gets four minutes of running time, so the next assignment gets a full four minutes again. See [per-message execution limits](../subagent/README.md#message-limits).
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-subagent-fork-in-process) is the exhaustive source for every accepted field and its JSDoc.
 
@@ -129,7 +134,7 @@ The child may reuse the inherited byte-identical prefix under the same provider 
 
 #### What the model sees
 
-Through `dsh-tool-subagent`, the parent first receives the child's name, then a completion notice with its final answer. Child-authored messages arrive through `send_message`; the inherited prefix and internal work remain in the child session.
+Through `dsh-tool-subagent`, the parent first receives the child's name, then a completion notice with its final answer. Child-authored messages arrive through `send_message`; the inherited prefix and internal work remain in the child session. When a limit stops the child and its subtree, the completion notice reports the failure, the limit reached, and any unread assignments discarded from the queue so the parent can resend them.
 
 #### Token effect
 
@@ -149,6 +154,7 @@ These limits define when the backend is the wrong choice; they are current packa
 - **One-time snapshot** — later parent events do not reach the child through the fork.
 - **Prefix reuse depends on matching request inputs** — parent and child messaging definitions match byte for byte; generated SDK differences, route changes, or restored historical overrides can still break equality.
 - **Shipped fork tools do not expose child LLM route selection** — they inherit the parent's provider and model so the copied history remains eligible for KV Cache reuse. Route selection stays disabled until a change can preserve reuse or expose a bounded recomputation cost.
+- **Cold resume reads limits again** — the manager looks up the recorded provider name. If that registration is gone, the resumed child runs without these limits.
 
 <a id="dev-note"></a>
 ### Dev Note

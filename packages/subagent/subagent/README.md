@@ -58,6 +58,17 @@ Consumers read the current limit through `ctx.subagents.maxActiveSubagents`; adm
 
 At capacity, creation or cold resume rejects with `ACTIVATION_LIMIT_REACHED` (browser prompts receive `subagent/delivery-unavailable`): wait for a child to finish or continue using the existing agents. Admission does not queue, because a parent waiting for descendants must not wait for its own occupied slot. Slots are process-local and do not constrain cumulative Session history or token usage.
 
+<a id="message-limits"></a>
+### Per-message execution limits
+
+Configure `maxSteps`, `deadlineMs`, and `stallMs` on a local provider. Omitted limits are unbounded. Each new or cold-resumed execution starts fresh with the `messageLimits` currently registered under its recorded provider name. A missing provider leaves the resumed child unbounded. A resident execution keeps its original settings. Maintenance restorations for model selection run without a budget.
+
+All three limits restart when the child claims manager-admitted host input or a message from its direct parent. Queueing or rejecting a delivery does not renew them. Multiple assignments claimed together share one allowance. Relays from siblings, other ancestors, or descendants and settlement notices cannot renew it. A direct parent's next assignment therefore renews `deadlineMs` on claim, and the child's total running time can exceed one deadline.
+
+`maxSteps` counts step entries, including an enter decision the loop later skips for empty input. Retries within a step consume no further entries. `deadlineMs` adds running intervals across idle gaps. `stallMs` measures running time since the child started running or last proposed a step, including waits for the model, a tool, or a retry. Streamed output does not refresh it. Use `ctx.subagents.interrupt()` to stop a running child. It pauses all limits immediately while cancellation unwinds. A plugin that calls `agent.cancel()` directly before the manager sees the turn signal can still race a timer.
+
+Reaching a limit stops the child and its resident descendants and cancels pending descendant startups. Restores still reading history cancel once their creation ancestry is verified. Siblings continue running. The limited child reports `stopReason: 'error'` with any partial output. Its diagnostic names the limit and counts any unread assignments discarded from its inbox. The parent can resend them, and a later message can cold-resume the child.
+
 ### Local and external children
 
 `startActivation({ provider, label, name?, prompt, parent, signal, delivery })` returns `{ childId, name, messageId?, result, dispose }`. Supplying `childId` selects a local backend and guarantees `messageId`. Local children accept later messages and can cold-resume; external children expose one execution and reject continuation. `agentOptions` overrides supported child model settings. `delivery: 'parent'` supplies the model-facing completion notice; `delivery: 'caller'` lets the caller await the result without a parent notice or initial return guidance. Local parent delivery requires persistence; caller delivery can use an ephemeral local session. Cold resume requires persistence and Session query.
@@ -118,6 +129,7 @@ This section explains how the service is built and where the observable behavior
 | [`src/index.ts`](src/index.ts) | Service entry: provider registry, start and continuation API, lifecycle events |
 | [`src/manager.ts`](src/manager.ts) | Unified startup, message admission, cold resume, runtime ownership, settlement, and disposal |
 | [`src/activation.ts`](src/activation.ts) | Execution records, capacity slots, child locks, and local output capture |
+| [`src/message-budget.ts`](src/message-budget.ts) | Step counts, running timers, and unread assignments per message |
 | [`src/continuation-messages.ts`](src/continuation-messages.ts) | Agent messages, return guidance, and settlement notices |
 | [`src/types.ts`](src/types.ts) | Public request, result, and provider contracts |
 | [`src/descriptor.ts`](src/descriptor.ts) | Versioned `subagent/descriptor` event types and strict Zod validation for stored descriptors |
@@ -131,7 +143,7 @@ This section explains how the service is built and where the observable behavior
 
 ### Provider declarations
 
-The service validates requested capabilities and binds execution to that exact provider instance before creation. The manager receives the bound operation rather than a provider lookup. Local providers only declare `continuable` and whether children inherit parent context. When a local provider inherits context, the manager uses the parent Session's [read-only data view](../../core/session-data/README.md) to [fork the conversation](../subagent-fork-in-process/README.md#seed-boundary). Plugins can call `startActivation()` both during and outside a parent step. The parent keeps ownership of queued input. The manager captures the parent model settings, delegated permissions, and composition before creating the child. External providers retain `start()` as a transport adapter and retain their own permission systems. The common manager owns their published execution. Work that depends on descendants must explicitly wait for their results.
+The service validates requested capabilities and binds execution to that exact provider instance before creation. Local providers declare `continuable`, whether children inherit parent context, and optional `messageLimits`. When a local provider inherits context, the manager uses the parent Session's [read-only data view](../../core/session-data/README.md) to [fork the conversation](../subagent-fork-in-process/README.md#seed-boundary). Plugins can call `startActivation()` both during and outside a parent step. The parent keeps ownership of queued input. The manager captures the parent model settings, delegated permissions, and composition before creating the child. External providers retain `start()` as a transport adapter and retain their own permission systems. The common manager owns their published execution. Work that depends on descendants must explicitly wait for their results.
 
 External providers mint a fresh `SubagentRun.id` for each execution in the runtime's shared Session id namespace, across all parents and providers. A collision with a resident Agent, Session, or activation rejects startup with `DUPLICATE_CHILD` and disposes the new external handle without replacing the existing execution.
 

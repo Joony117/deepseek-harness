@@ -16,11 +16,16 @@ export function subagentManager(ctx: Context): SubagentManager {
   return manager
 }
 
-/** Read private lifecycle state for deterministic race placement. */
+/**
+ * Read private lifecycle state for deterministic race placement.
+ * @param ctx - runtime owning the manager.
+ * @returns live activation, startup, lock, and context references.
+ */
 export function managerState(ctx: Context) {
   const manager = subagentManager(ctx)
   return {
     resident: manager['resident'],
+    materializations: manager['materializations'],
     locks: manager['locks'],
     ownerCtx: manager['ownerCtx'],
   }
@@ -31,7 +36,13 @@ export function dropActivation(ctx: Context, childId: SessionId): void {
   managerState(ctx).resident.delete(childId)
 }
 
-/** Register an idle fixture Activation without starting a model turn. */
+/**
+ * Register an idle fixture Activation without starting a model turn.
+ * @param ctx - runtime owning the manager.
+ * @param child - already registered child Agent.
+ * @param root - exact live tree root.
+ * @param ancestors - creation chain from root to direct creator.
+ */
 export function bindSubagentActivation(
   ctx: Context, child: Agent, root: Agent, ancestors: readonly SessionId[] = [root.id],
 ): void {
@@ -55,6 +66,8 @@ export function bindSubagentActivation(
     failureAt: undefined,
     poke: Promise.withResolvers(),
     omitClosingText: false,
+    budget: undefined,
+    limitStop: undefined,
     delivery: 'caller',
     result,
     closing: undefined,

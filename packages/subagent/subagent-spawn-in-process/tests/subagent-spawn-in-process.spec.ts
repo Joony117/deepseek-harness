@@ -405,3 +405,46 @@ describe('dsh-subagent-spawn-in-process', () => {
     expect(published).toEqual([])
   })
 })
+
+describe('per-message limits', () => {
+  it('registers and removes the configured provider without changing the default', async () => {
+    const { ctx } = await setup([])
+    const limits = { maxSteps: 40, deadlineMs: 240_000, stallMs: 120_000 }
+    const provider = await ctx.plugin(spawn, { providerName: 'bounded', ...limits })
+    expect(ctx.subagents.getProvider('bounded')?.messageLimits).toEqual(limits)
+    const { maxSteps, deadlineMs, stallMs } = ctx.subagents.getProvider('spawn')?.messageLimits ?? {}
+    expect([maxSteps, deadlineMs, stallMs]).toEqual([undefined, undefined, undefined])
+    await provider.dispose()
+    expect(ctx.subagents.getProvider('bounded')).toBeUndefined()
+    expect(ctx.subagents.getProvider('spawn')).toBeDefined()
+  })
+
+  it('enforces the configured deadline on a running child', async () => {
+    const { ctx, parent } = await setup(['hang'])
+    await ctx.plugin(spawn, { providerName: 'timed', deadlineMs: 100 })
+    const run = await start(ctx, 'timed', { parent, prompt: [{ type: 'text', text: 'task' }] })
+    await expect(run.result).resolves.toMatchObject({
+      stopReason: 'error', diagnostic: 'child stopped at its 100ms deadline',
+    })
+    expect(ctx.subagents.capacityOf(parent).running).toBe(0)
+  })
+
+  it('accepts positive integer limits through their respective upper bounds', () => {
+    const limits = { maxSteps: Number.MAX_SAFE_INTEGER, deadlineMs: 2 ** 31 - 1, stallMs: 2 ** 31 - 1 }
+    expect(spawn.Config({ providerName: 'bounded', ...limits })).toMatchObject(limits)
+  })
+
+  it.each([
+    ['maxSteps', 0],
+    ['maxSteps', 1.5],
+    ['maxSteps', Number.MAX_SAFE_INTEGER + 1],
+    ['deadlineMs', 0],
+    ['deadlineMs', 1.5],
+    ['deadlineMs', 2 ** 31],
+    ['stallMs', -1],
+    ['stallMs', 1.5],
+    ['stallMs', 2 ** 31],
+  ] as const)('rejects %s = %s', (key, value) => {
+    expect(() => spawn.Config({ providerName: 'invalid', [key]: value })).toThrow()
+  })
+})

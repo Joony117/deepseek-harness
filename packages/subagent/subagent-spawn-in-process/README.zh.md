@@ -46,6 +46,11 @@ kind: "package-reference"
 | 字段 | 默认值 | 含义 |
 |---|---|---|
 | `providerName` | `spawn` | 注册到 `ctx.subagents` 的提供方名称 |
+| `maxSteps` | 无上限 | 每条消息允许进入的最大步骤数，超限的步骤不会请求模型 |
+| `deadlineMs` | 无上限 | 每条消息可累计使用的运行毫秒数，空闲时暂停计时 |
+| `stallMs` | 无上限 | 运行期间两次提出模型步骤之间允许的最大毫秒数，包括等待工具的时间 |
+
+子级认领宿主或直接父级发来的消息时，三项限制一起重置，包括 `deadlineMs`。消息入队时尚未重置。同级、其他祖先或后代发来的消息不能为驻留子级续期。例如，`deadlineMs: 240000` 允许每条认领的任务运行四分钟，收到并认领下一条任务后又有完整的四分钟。详见[每条消息的执行限制](../subagent/README.zh.md#message-limits)。
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-subagent-spawn-in-process)是每个受支持字段及其 JSDoc 的穷尽式真源。
 
@@ -77,7 +82,7 @@ kind: "package-reference"
 
 ### 运行流程
 
-`startActivation()` 解析提供方，随后创建并发布全新的子 agent。调用方可以等待 `result`，并通过 `dispose()` 等待整个子树完全停稳。
+`startActivation()` 解析提供方，随后创建并发布全新的子 agent。调用方可以等待 `result`，也可以调用 `dispose()` 停止并释放这次 activation。
 
 ### 所有权与作用域
 
@@ -120,7 +125,7 @@ kind: "package-reference"
 
 #### 模型看到什么
 
-通过 `dsh-tool-subagent`，父级先收到子级名称，随后收到包含最终答案的完成通知。子级自行编写的消息通过 `send_message` 到达。子级内部工具调用保留在子会话中。
+通过 `dsh-tool-subagent`，父级先收到子级名称，随后收到包含最终答案的完成通知。子级自行编写的消息通过 `send_message` 到达。子级内部工具调用保留在子会话中。达到限制时，管理器停止该子级及其子树。完成通知报告失败、触发的限制及仍在队列中被丢弃的未读任务数，父级可以重新发送这些任务。
 
 #### Token 影响
 
@@ -138,6 +143,7 @@ kind: "package-reference"
 这些限制说明何时选择该后端是错误的；它们是当前包约束。
 
 - **全新表示不含父级 transcript（文本记录）**——子 agent 继承 cwd、谱系、提供方、模型、推理强度及输出 token 上限，但不继承父级的任何对话；需要对话上下文时，请使用 fork 后端。
+- **冷恢复重新读取限制** — 管理器按记录的提供方名称查找当前配置。若提供方已注销，恢复的子级不受这三项限制。
 
 <a id="dev-note"></a>
 ### 开发备注
