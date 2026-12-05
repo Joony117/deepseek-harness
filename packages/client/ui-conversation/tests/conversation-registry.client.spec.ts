@@ -318,17 +318,10 @@ describe('Conversation registries', () => {
     expect(listener).toHaveBeenCalledOnce()
   })
 
-  it('publishes frame-paced updates after three animation frames and lets immediate updates preempt them', async () => {
-    let nextFrame = 0
-    const frames = new Map<number, FrameRequestCallback>()
-    const requestFrame = vi.fn((callback: FrameRequestCallback) => {
-      nextFrame++
-      frames.set(nextFrame, callback)
-      return nextFrame
-    })
-    const cancelFrame = vi.fn((frame: number) => { frames.delete(frame) })
+  it('publishes stream-paced updates on one trailing timer and lets immediate updates preempt it', async () => {
+    // The pacing needs a frame clock to exist (a screen), but must not ask it for frames.
+    const requestFrame = vi.fn(() => 1)
     vi.stubGlobal('requestAnimationFrame', requestFrame)
-    vi.stubGlobal('cancelAnimationFrame', cancelFrame)
     const { uiConversation, binding, events, views } = await bootRegistries()
     const definition: ConversationNodeDefinition<number> = {
       kind: 'frame-probe',
@@ -363,6 +356,9 @@ describe('Conversation registries', () => {
         : { type: 'event', event })
     }
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => { vi.useRealTimers() })
+
     append({ seq: SessionSeq(1), time: 1, type: 'turn/start', data: { turn: 1 } })
     listener.mockClear()
     append({
@@ -374,6 +370,8 @@ describe('Conversation registries', () => {
         turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' },
       },
     })
+    // The window opens at the first waiting chunk: a later chunk must not push the flush back.
+    vi.advanceTimersByTime(40)
     append({
       seq: SessionSeq(3),
       time: 3,
@@ -383,28 +381,14 @@ describe('Conversation registries', () => {
         turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'b' },
       },
     })
-    expect(requestFrame).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(1)
     expect(listener).not.toHaveBeenCalled()
 
-    const first = frames.get(1)
-    if (first === undefined) throw new Error('first animation frame was not scheduled')
-    frames.delete(1)
-    first(0)
-    expect(requestFrame).toHaveBeenCalledTimes(2)
+    vi.advanceTimersByTime(25)
     expect(listener).not.toHaveBeenCalled()
-
-    const second = frames.get(2)
-    if (second === undefined) throw new Error('second animation frame was not scheduled')
-    frames.delete(2)
-    second(16)
-    expect(requestFrame).toHaveBeenCalledTimes(3)
-    expect(listener).not.toHaveBeenCalled()
-
-    const third = frames.get(3)
-    if (third === undefined) throw new Error('third animation frame was not scheduled')
-    frames.delete(3)
-    third(32)
+    vi.advanceTimersByTime(1)
     expect(listener).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
 
     append({
       seq: SessionSeq(4),
@@ -415,6 +399,7 @@ describe('Conversation registries', () => {
         turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'c' },
       },
     })
+    expect(vi.getTimerCount()).toBe(1)
     source.settleAssistant(LlmAttemptId('frame-probe'), {
       type: 'event',
       event: {
@@ -433,12 +418,28 @@ describe('Conversation registries', () => {
         surfaceOp: 'append',
       },
     })
-    expect(cancelFrame).toHaveBeenCalledWith(4)
-    expect(frames).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(listener).toHaveBeenCalledTimes(2)
+    vi.advanceTimersByTime(1000)
     expect(listener).toHaveBeenCalledTimes(2)
 
-    unsubscribe()
+    // A flush still pending when the binding goes away must not publish later.
+    append({
+      seq: SessionSeq(6),
+      time: 6,
+      type: 'assistant/live-chunk',
+      data: {
+        attemptId: LlmAttemptId('frame-probe-2'),
+        turn: 1, step: 2, chunk: { type: 'text-delta', index: 0, text: 'd' },
+      },
+    })
+    expect(vi.getTimerCount()).toBe(1)
     await binding.ctx.fiber.dispose()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(1000)
+    expect(listener).toHaveBeenCalledTimes(2)
+    expect(requestFrame).not.toHaveBeenCalled()
+    unsubscribe()
   })
 
   it('rejects duplicate Event Definitions and disposes an ordinary registration once', async () => {

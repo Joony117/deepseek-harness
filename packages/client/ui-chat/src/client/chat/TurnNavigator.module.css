@@ -119,8 +119,9 @@
   background: var(--dsw-alias-label-tertiary);
 }
 
+/* Still on purpose: an endless pulse redraws every screen frame for as long as a turn runs. */
 .markBusy::before {
-  animation: dsh-turn-mark-busy 1s ease-in-out infinite;
+  opacity: 0.6;
 }
 
 .markActive::before {
@@ -198,12 +199,6 @@
   to { opacity: 1; transform: translateX(0); }
 }
 
-@keyframes dsh-turn-mark-busy {
-  0%,
-  100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
-
 @container (max-width: 900px) {
   .frame {
     display: none;
@@ -214,7 +209,6 @@
   .frame,
   .scroller,
   .mark::before,
-  .markBusy::before,
   .preview {
     transition: none;
     animation: none;

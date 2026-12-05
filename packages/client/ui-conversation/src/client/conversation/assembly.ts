@@ -27,6 +27,12 @@ import { ConversationGroupRegistry } from './group-registry.ts'
 import { ConversationInteractionRegistry } from './interaction-registry.ts'
 import { UserTextRegistry } from './user-text-registry.ts'
 
+/**
+ * Streamed updates reach the page at most once per this many milliseconds. A redraw on the card that
+ * runs a local model slows the model, and a frame-counted gate redraws more often on a faster screen.
+ */
+const STREAM_FLUSH_MS = 66
+
 /** Observable faces published for one Session's Conversation assembly. */
 export interface ConversationBinding {
   readonly snapshot: ObservableSnapshot<ConversationSnapshot>
@@ -58,7 +64,7 @@ class BoundConversation implements ConversationBinding {
   private readonly viewStore: ConversationViewSnapshotStore
   private readonly targetSources = new Map<string, ObservableSnapshot<unknown>>()
   private revision = -1
-  private frame: number | undefined
+  private timer: ReturnType<typeof setTimeout> | undefined
   private disposeFeed: () => void = () => {}
 
   constructor(
@@ -100,7 +106,7 @@ class BoundConversation implements ConversationBinding {
   rebuild(): void { this.publish(this.assembler.rebuildRegistry()) }
 
   dispose(): void {
-    this.cancelFrame()
+    this.cancelTimer()
     this.disposeFeed()
   }
 
@@ -140,28 +146,23 @@ class BoundConversation implements ConversationBinding {
 
   private publish(publication: ConversationPublication): void {
     if (publication === 'none') return
+    // No frame clock (tests, server): publish at once, as before.
     if (publication === 'animation-frame' && typeof requestAnimationFrame === 'function') {
-      if (this.frame !== undefined) return
-      // Cross three paint opportunities before publishing high-frequency stream updates.
-      this.frame = requestAnimationFrame(() => {
-        this.frame = requestAnimationFrame(() => {
-          this.frame = requestAnimationFrame(() => {
-            this.frame = undefined
-            this.flush()
-          })
-        })
-      })
+      // One trailing timer per binding: later stream updates ride the pending flush.
+      if (this.timer !== undefined) return
+      this.timer = setTimeout(() => {
+        this.timer = undefined
+        this.flush()
+      }, STREAM_FLUSH_MS)
       return
     }
-    this.cancelFrame()
+    this.cancelTimer()
     this.flush()
   }
 
-  private cancelFrame(): void {
-    if (this.frame !== undefined && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.frame)
-    }
-    this.frame = undefined
+  private cancelTimer(): void {
+    clearTimeout(this.timer)
+    this.timer = undefined
   }
 
   private flush(): void {
