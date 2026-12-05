@@ -197,7 +197,7 @@ export interface ConversationContextReader {
   previous<State>(kind: string): ConversationPreviousContext<State> | undefined
 }
 
-/** Requested cadence; `animation-frame` materializes after three browser animation frames. */
+/** `animation-frame` batches stream updates on a trailing timer, or publishes immediately without a frame clock. */
 export type ConversationPublication = 'none' | 'animation-frame' | 'immediate'
 
 /** Engine-owned Location data publication phase. */

@@ -64,7 +64,10 @@ export class ChatNodeModel implements ObservableSnapshot<readonly InspectorRow[]
     } }
   }
 
-  /** @returns Stable flattened group/node order. */
+  /**
+   * Read the current Chat table without subscribing.
+   * @returns Stable flattened Group and Node rows.
+   */
   getSnapshot = (): readonly InspectorRow[] => this.rows.getSnapshot()
 
   /**
@@ -77,23 +80,35 @@ export class ChatNodeModel implements ObservableSnapshot<readonly InspectorRow[]
     return matchChatNodeRow(target, this.targets)
   }
 
-  /** @param listener - Structural invalidation callback. @returns Its disposer. */
+  /**
+   * Share one Chat target subscription until the last row observer disconnects.
+   * @param listener - Callback for changes to the row structure.
+   * @returns An idempotent disposer for this observer.
+   */
   subscribe = (listener: () => void): (() => void) => {
     const stop = this.rows.subscribe(listener)
-    if (this.subscribers++ === 0) {
-      this.disconnect = this.binding.snapshot.subscribe(() => { this.refresh() })
-      this.binding.activate('chat')
-      this.refresh(true)
-    }
-    return () => {
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
       stop()
-      if (--this.subscribers === 0) {
-        this.disconnect?.()
-        this.disconnect = undefined
-        for (const stop of this.groups.values()) stop()
-        this.groups.clear()
+      if (--this.subscribers !== 0) return
+      const disconnect = this.disconnect
+      this.disconnect = undefined
+      for (const stopGroup of this.groups.values()) stopGroup()
+      this.groups.clear()
+      disconnect?.()
+    }
+    if (this.subscribers++ === 0) {
+      try {
+        this.disconnect = this.binding.target('chat').subscribe(() => { this.refresh() })
+        this.refresh(true)
+      } catch (error: unknown) {
+        release()
+        throw error
       }
     }
+    return release
   }
 
   /**

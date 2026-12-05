@@ -133,7 +133,7 @@
 }
 
 .markBusy::before {
-  animation: dsh-turn-mark-busy 1s ease-in-out infinite;
+  opacity: 0.6;
 }
 
 .markActive::before {
@@ -211,12 +211,6 @@
   to { opacity: 1; transform: translateX(0); }
 }
 
-@keyframes dsh-turn-mark-busy {
-  0%,
-  100% { opacity: 1; }
-  50% { opacity: 0.35; }
-}
-
 /* 12px edge inset, 28px hit area, and 8px clear of the transcript. */
 @container (width < 48px) {
   .frame {
@@ -236,7 +230,6 @@
   .frame,
   .scroller,
   .mark::before,
-  .markBusy::before,
   .preview {
     transition: none;
     animation: none;

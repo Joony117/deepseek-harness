@@ -48,7 +48,9 @@ kind: "package-reference"
 
 Location 查询按 Turn 和 Step 编号索引 Step，因此非边界 append 不扫描 Turn 的 Step 数组。每个输入的数值坐标与解析出的 Location 共用一条私有索引记录；已发布的 Location 值保持不可变。边界更新、完整替换和向前补页使这些索引与当前时间线保持一致。
 
-shell 选择解析出 target 或 target source 收到首个 subscriber 时，该 target 进入 active 状态。assembler 从当前 Context 对它执行一次 replace，并使它参与后续增量 flush；创建 source 不会激活 target，取消订阅也不会停用 target。
+选择 View 或订阅其 target 会激活该 target。仅读取 source 不会激活它。切换 View 时，若原 target 仍有订阅者，它会继续更新，否则暂停更新。最后一个订阅者取消订阅时，该 target 暂停更新。只要 Session 仍保留 `conversation` facet，assembler 就会继续处理事件，并在 target 重新激活时根据当前 Context 重建它。
+
+首个待发布的 `animation-frame` 更新会为当前 binding 启动一个定时器。binding 此时读取 `streamFlushMs`，默认值为 66 毫秒。后续更新共用同一截止时间。收到需要立即发布的更新或缺少帧时钟时，binding 会同步执行 flush。释放最后一个保留该 facet 的引用、重新折叠事件窗口或销毁 binding 时，都会取消定时器。
 
 `UiConversation.groups` 为每个已注册目标注册一个可选的业务 Group Definition。它在节点物化后消费投影后的节点变化、变化轮次及已索引的目标位置，覆盖首次激活，并拥有全部分段规则与组数据。按索引读取 Turn 时保留相邻 Node 造成的分隔，使业务更新可以限制在受影响轮次和组内。assembler 先校验并安装根引用和按键索引的组快照，再发布 Node、Group 和 Location 数据来源。未分组目标保持原有路径。[分组](../../../docs/subsystems/conversation.zh.md#group-definitions)定义输入有效期、类型化注册、原子更新及渲染器职责。
 

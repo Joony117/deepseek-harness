@@ -73,21 +73,47 @@ function recordSources(
   ]
 }
 
-/** Session-view-local index that reparses Markdown only when one record's source changes. */
+/**
+ * Each view builds entries on demand and reuses Markdown previews for unchanged records.
+ */
 export class TrajectorySearchIndex {
   private readonly entries = new Map<string, SearchEntry>()
-  private layouts: readonly (readonly TrajectoryTurnModel[])[] | undefined
+  private layouts: readonly (readonly TrajectoryTurnModel[])[] = []
+  private stale = true
 
   /**
-   * Incrementally synchronize one or more current trajectory layout slices.
+   * Record one or more current trajectory layout slices without materializing entries.
    * @param layouts - Finalized and optional streaming layouts from the same view.
-   * @returns Whether the indexed layout version changed.
+   * @returns Whether the latest layout version changed.
    */
   update(layouts: readonly (readonly TrajectoryTurnModel[])[]): boolean {
     if (this.layouts === layouts) return false
     this.layouts = layouts
+    this.stale = true
+    return true
+  }
+
+  /**
+   * Match a query against the latest committed layout version, materializing
+   * entries on the first non-empty query after each layout change.
+   * @param query - Space-separated case-insensitive search terms.
+   * @returns Matching stable record identities, or `null` without a query.
+   */
+  search(query: string): ReadonlySet<string> | null {
+    const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
+    if (terms.length === 0) return null
+    if (this.stale) this.materialize()
+    const matches = new Set<string>()
+    for (const [id, entry] of this.entries) {
+      if (terms.every(term => entry.text.includes(term))) matches.add(id)
+    }
+    return matches
+  }
+
+  /** Build entries from the latest layouts, reusing unchanged records and dropping removed ones. */
+  private materialize(): void {
     const seen = new Set<string>()
-    for (const turns of layouts) {
+    for (const turns of this.layouts) {
       for (const turn of turns) {
         for (const group of turn.groups) {
           for (const cell of group.cells) {
@@ -114,21 +140,6 @@ export class TrajectorySearchIndex {
     for (const id of this.entries.keys()) {
       if (!seen.has(id)) this.entries.delete(id)
     }
-    return true
-  }
-
-  /**
-   * Match a query against the latest committed index version.
-   * @param query - Space-separated case-insensitive search terms.
-   * @returns Matching stable record identities, or `null` without a query.
-   */
-  search(query: string): ReadonlySet<string> | null {
-    const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
-    if (terms.length === 0) return null
-    const matches = new Set<string>()
-    for (const [id, entry] of this.entries) {
-      if (terms.every(term => entry.text.includes(term))) matches.add(id)
-    }
-    return matches
+    this.stale = false
   }
 }

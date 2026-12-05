@@ -14,6 +14,31 @@ function node(key: string, text = key, anchorSeq = 1): ChatConversationViewNode 
     location: { kind: 'session' }, visibility: 'visible', data: { text } }
 }
 
+function mockBinding(
+  snapshot: ReturnType<typeof createSnapshotStore<ConversationSnapshot>>,
+  activate: (target: string) => void = vi.fn(),
+  deactivate: (target: string) => void = vi.fn(),
+): ConversationBinding {
+  return {
+    snapshot,
+    openTurn: createSnapshotStore<number | undefined>(undefined),
+    setInheritedHistoryFolded: vi.fn(),
+    activate,
+    deactivate,
+    target: target => ({
+      getSnapshot: () => snapshot.getSnapshot().views.get(target),
+      subscribe: (listener) => {
+        const stop = snapshot.subscribe(listener)
+        activate(target)
+        return () => {
+          stop()
+          deactivate(target)
+        }
+      },
+    }),
+  }
+}
+
 it('nests group members, includes hidden Nodes, and leaves row order unchanged on content updates', async () => {
   const builder = new ChatSnapshotBuilder()
   const first = node('first')
@@ -28,10 +53,7 @@ it('nests group members, includes hidden Nodes, and leaves row order unchanged o
     groups: { kind: 'replace', snapshots: [group([first.key])] } }, key => chat.nodes.get(key))
   const viewStore = { get: () => chat, grouped: () => groups } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views: viewStore, activeTargets: new Set(['chat']) })
-  const binding: ConversationBinding = {
-    snapshot, openTurn: createSnapshotStore<number | undefined>(undefined),
-    activate: vi.fn(), target: () => { throw new Error('unused') }, setInheritedHistoryFolded: vi.fn(),
-  }
+  const binding = mockBinding(snapshot)
   const model = new ChatNodeModel(binding)
   const changed = vi.fn()
   onTestFinished(model.subscribe(changed))
@@ -85,8 +107,7 @@ it('places unlisted assistant steps by event anchor without inventing group memb
   ], groups: { kind: 'replace', snapshots: [{ key: groupKey, members, data: {} }] } }, key => chat.nodes.get(key))
   const views = { get: () => chat, grouped: () => groups } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views, activeTargets: new Set(['chat']) })
-  const model = new ChatNodeModel({ snapshot, openTurn: createSnapshotStore<number | undefined>(undefined),
-    activate: vi.fn(), target: () => { throw new Error('unused') }, setInheritedHistoryFolded: vi.fn() })
+  const model = new ChatNodeModel(mockBinding(snapshot))
   onTestFinished(model.subscribe(vi.fn()))
   expect(model.getSnapshot().map(row => row.key)).toEqual([
     'node:turn-start:1:', 'group:process', 'node:first-member:', 'node:second-member:',
@@ -112,13 +133,14 @@ it('shares activation while observed and retires groups and queued updates when 
   const views = { get: () => chat, grouped: () => groups } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views, activeTargets: new Set() })
   const activate = vi.fn(() => { chat = builder.replace({ nodes: [first, second], timeline }) })
-  const model = new ChatNodeModel({ snapshot, activate, openTurn: createSnapshotStore<number | undefined>(undefined),
-    target: () => { throw new Error('unused') }, setInheritedHistoryFolded: vi.fn() })
+  const deactivate = vi.fn()
+  const model = new ChatNodeModel(mockBinding(snapshot, activate, deactivate))
   expect(model.getSnapshot()).toEqual([])
   expect(model.pick({ nodeKey: 'missing' })).toBeUndefined()
-  const releases: Array<() => void> = []
-  onTestFinished(() => { for (const release of releases.splice(0)) release() })
-  releases.push(model.subscribe(vi.fn()), model.subscribe(vi.fn()))
+  const releaseFirst = model.subscribe(vi.fn())
+  const releaseSecond = model.subscribe(vi.fn())
+  onTestFinished(releaseFirst)
+  onTestFinished(releaseSecond)
   expect(activate).toHaveBeenCalledOnce()
   expect(model.getSnapshot()).toHaveLength(2)
   const original = model.row('node:first:')
@@ -156,13 +178,40 @@ it('shares activation while observed and retires groups and queued updates when 
   update(['first'])
   snapshot.set({ views, activeTargets: new Set(['chat']) })
   update(['second'])
-  for (const release of releases.splice(0)) release()
+  expect(deactivate).not.toHaveBeenCalled()
+  releaseFirst()
+  releaseFirst()
+  expect(deactivate).not.toHaveBeenCalled()
+  releaseSecond()
+  releaseSecond()
+  expect(deactivate).toHaveBeenCalledOnce()
+  expect(deactivate).toHaveBeenCalledWith('chat')
   const hidden = model.getSnapshot()
   await Promise.resolve()
   expect(model.getSnapshot()).toBe(hidden)
   chat = new ChatSnapshotBuilder().replace({ nodes: [], timeline })
   snapshot.set({ views, activeTargets: new Set(['chat']) })
   expect(model.getSnapshot()).toBe(hidden)
+  const releaseAgain = model.subscribe(vi.fn())
+  expect(activate).toHaveBeenCalledTimes(2)
+  expect(model.getSnapshot().find(row => row.key === 'node:second:')?.parent).toBe('group:live-group')
+  releaseAgain()
+  expect(deactivate).toHaveBeenCalledTimes(2)
+})
+
+it('can reconnect after the first Chat target subscription fails', () => {
+  const snapshot = createSnapshotStore<ConversationSnapshot>({
+    views: { get: () => undefined, grouped: () => undefined }, activeTargets: new Set(),
+  })
+  const disconnect = vi.fn()
+  const binding = mockBinding(snapshot, vi.fn(), disconnect)
+  const model = new ChatNodeModel(binding)
+  const target = vi.spyOn(binding, 'target').mockImplementationOnce(() => { throw new Error('Chat unavailable') })
+  expect(() => model.subscribe(vi.fn())).toThrow('Chat unavailable')
+  const release = model.subscribe(vi.fn())
+  expect(target).toHaveBeenCalledTimes(2)
+  release()
+  expect(disconnect).toHaveBeenCalledOnce()
 })
 
 it('keeps an unavailable group source empty and orders unlisted nodes with equal anchors deterministically', () => {
@@ -174,8 +223,7 @@ it('keeps an unavailable group source empty and orders unlisted nodes with equal
   const grouped = { entries: [{ kind: 'group' as const, key }], groupSource: () => group }
   const views = { get: () => chat, grouped: () => grouped } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views, activeTargets: new Set(['chat']) })
-  const model = new ChatNodeModel({ snapshot, activate: vi.fn(), openTurn: createSnapshotStore<number | undefined>(undefined),
-    target: () => { throw new Error('unused') }, setInheritedHistoryFolded: vi.fn() })
+  const model = new ChatNodeModel(mockBinding(snapshot))
   onTestFinished(model.subscribe(vi.fn()))
   expect(model.getSnapshot().map(row => row.key)).toEqual(['group:loading-group', 'node:a:', 'node:b:'])
   expect(model.row('group:loading-group')?.getSnapshot()).toBeUndefined()

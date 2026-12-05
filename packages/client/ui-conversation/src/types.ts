@@ -8,4 +8,6 @@ export interface ConversationConfig {
   busyEnter: Volatile<BusyEnterBehavior>
   /** Maximum generic-file uploads allowed to run concurrently in browser Workers. */
   maxConcurrentFileUploads: Volatile<number>
+  /** Delay in milliseconds from the first pending stream update to publication. Defaults to 66. */
+  streamFlushMs?: Volatile<number>
 }

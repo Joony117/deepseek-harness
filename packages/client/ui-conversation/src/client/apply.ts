@@ -17,7 +17,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { ShortcutCommandId, ShortcutFixedCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
-import { UiConversation } from './conversation/assembly.ts'
+import { type ConversationBinding, UiConversation } from './conversation/assembly.ts'
 import { UserText, PlainUserText, SessionReference } from './user-text/UserText.tsx'
 import { sessionReferenceRule } from './user-text/session-reference-rule.ts'
 import { collapseWhitespaceRule, trimWhitespaceRule } from './user-text/whitespace-rules.ts'
@@ -149,7 +149,7 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
   const slots = ctx.slots
   const fileUploadLimit = config.maxConcurrentFileUploads
   const workspaceNavigation = ctx.get('uiWorkspace') as WorkspaceNavigation
-  const uiConversation = new UiConversation(ctx, sessions)
+  const uiConversation = new UiConversation(ctx, sessions, config.streamFlushMs)
   uiConversation.userText.register(sessionReferenceRule)
   uiConversation.userText.register(collapseWhitespaceRule)
   uiConversation.userText.register(trimWhitespaceRule)
@@ -209,9 +209,15 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     }
     return tabs
   }
+  const selectedViews = new WeakMap<ConversationBinding, string>()
   const activateView = (sessionId: SessionId, preferred: string | null): void => {
     const active = resolveActiveView(viewTabs(), preferred)
-    if (active !== undefined) uiConversation.binding(sessionId).activate(active.id)
+    if (active === undefined) return
+    const binding = uiConversation.binding(sessionId)
+    const previous = selectedViews.get(binding)
+    if (previous !== undefined && previous !== active.id) binding.deactivate(previous)
+    binding.activate(active.id)
+    selectedViews.set(binding, active.id)
   }
   const restoreView = (sessionId: SessionId): void => {
     activateView(sessionId, readConversationViewPreference(sessionId))

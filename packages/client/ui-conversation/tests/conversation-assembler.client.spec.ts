@@ -12,7 +12,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { ConversationUpdateError } from '../src/client/conversation/assembler.ts'
 import type {
-  ConversationMatch, ConversationNodeContext,
+  ConversationGroupDefinition, ConversationMatch, ConversationNodeContext, ConversationTimelineSnapshot, GroupKey,
   ConversationNodeDefinition, ConversationViewDefinition, ConversationViewNode,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
@@ -77,6 +77,7 @@ class ConversationNodeAssembler extends RuntimeConversationNodeAssembler {
 
 function testView(
   apply = vi.fn(),
+  replace = vi.fn(),
 ): ConversationViewDefinition<ConversationViewNode, TestSnapshot> {
   return {
     target: 'test',
@@ -85,6 +86,7 @@ function testView(
       return {
         empty: current,
         replace: ({ nodes }) => {
+          replace(nodes)
           current = { order: nodes.map(node => node.key), nodes: new Map(nodes.map(node => [node.key, node])) }
           return current
         },
@@ -394,7 +396,7 @@ describe('ConversationNodeAssembler', () => {
     expect(assembler.flush()).toBe(false)
   })
 
-  it('updates only active targets and never deactivates one after first use', () => {
+  it('updates both active targets without rebuilding on repeated activation', () => {
     type State = { readonly updates: number }
     const definition = (
       target: string,
@@ -463,6 +465,129 @@ describe('ConversationNodeAssembler', () => {
     expect(assembler.activateTarget('trajectory')).toBe(false)
     expect(chat.replace).toHaveBeenCalledOnce()
     expect(trajectory.replace).toHaveBeenCalledOnce()
+  })
+
+  it('catches a hidden target up to a continuously active view including the pending chunk', () => {
+    const definition = (target: string): ConversationNodeDefinition<number> => ({
+      kind: `stream-${target}`,
+      target,
+      match: (event) => {
+        if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
+        if (event.type === 'assistant/live-chunk') return { id: String(event.data.turn), role: 'update' }
+        return null
+      },
+      start: () => 0,
+      update: context => context.state + 1,
+      buildViewNode: context => ({ ...node(context, context.state), target }),
+    })
+    const session = () => {
+      const chat = trackedView('chat')
+      const apply = vi.fn()
+      const replace = vi.fn()
+      const trajectory = { ...testView(apply, replace), target: 'trajectory' }
+      const assembler = new RuntimeConversationNodeAssembler(
+        new TestEventDefinitions([definition('chat'), definition('trajectory')]),
+        new TestViewDefinitions([chat.definition, trajectory]),
+      )
+      assembler.replaceWindow([
+        input(at(SessionSeq(1), 'turn/start', { turn: 1 })),
+        input(at(SessionSeq(2), 'turn/start', { turn: 2 })),
+      ], false)
+      assembler.activateTarget('chat')
+      assembler.activateTarget('trajectory')
+      const append = (seq: number) => assembler.append(transientChunk(seq, 2, 1, {
+        type: 'text-delta', index: 0, text: 'a',
+      }))
+      return { assembler, chat, apply, replace, append }
+    }
+
+    const hidden = session()
+    const steady = session()
+    for (const current of [hidden, steady]) {
+      current.append(3)
+      expect(current.assembler.flush()).toBe(true)
+      expect(current.apply).toHaveBeenCalledOnce()
+    }
+    expect(hidden.assembler.deactivateTarget('trajectory')).toBe(true)
+    expect(hidden.assembler.deactivateTarget('trajectory')).toBe(false)
+    expect(hidden.assembler.deactivateTarget('never-active')).toBe(false)
+    hidden.append(4)
+    expect(hidden.assembler.flush()).toBe(true)
+    expect(hidden.chat.apply).toHaveBeenCalledTimes(2)
+    expect(hidden.apply).toHaveBeenCalledOnce()
+    expect(hidden.replace).toHaveBeenCalledOnce()
+
+    steady.append(4)
+    steady.append(5)
+    steady.assembler.flush()
+    hidden.append(5)
+    expect(hidden.assembler.activateTarget('trajectory')).toBe(true)
+    expect(hidden.replace).toHaveBeenCalledTimes(2)
+    expect(hidden.apply).toHaveBeenCalledOnce()
+    expect(hidden.assembler.snapshot('trajectory')).toEqual(steady.assembler.snapshot('trajectory'))
+    hidden.append(6)
+    expect(hidden.assembler.flush()).toBe(true)
+    expect(hidden.apply).toHaveBeenCalledTimes(2)
+  })
+
+  it('replaces Chat groups on reactivation and publishes through the same group source', () => {
+    const key = brandString<GroupKey>('turns')
+    const group: ConversationGroupDefinition<ConversationViewNode, number, number> = {
+      kind: 'turns',
+      target: 'chat',
+      create: () => 0,
+      update: (_context, input) => input.timeline.turnOrder.length,
+      buildGroups: ({ state }) => ({
+        entries: [{ kind: 'group', key }],
+        groups: { kind: 'replace', snapshots: [{ key, members: [], data: state }] },
+      }),
+    }
+    const view: ConversationViewDefinition = {
+      target: 'chat',
+      create: () => {
+        let current: ConversationTimelineSnapshot = { turnOrder: [], turns: new Map() }
+        return {
+          empty: current,
+          replace: ({ timeline }) => (current = timeline),
+          apply: () => { throw new Error('hidden Chat received an incremental update') },
+          groupInput: () => ({
+            kind: 'replace', order: [], timeline: current,
+            readNode: () => undefined, readTurn: () => [], readPosition: () => undefined,
+          }),
+        }
+      },
+    }
+    const assembler = new RuntimeConversationNodeAssembler(
+      new TestEventDefinitions([]), new TestViewDefinitions([view]),
+      { entries: () => [group], forTarget: target => target === 'chat' ? group : undefined },
+    )
+    assembler.replaceWindow([input(at(SessionSeq(1), 'turn/start', { turn: 1 }))], false)
+    assembler.activateTarget('chat')
+    const source = assembler.grouped('chat')!.groupSource(key)
+    const changed = vi.fn()
+    const release = source.subscribe(changed)
+    expect(source.getSnapshot()?.data).toBe(1)
+    assembler.deactivateTarget('chat')
+    assembler.append(input(at(SessionSeq(2), 'turn/start', { turn: 2 })))
+    assembler.flush()
+    expect(changed).not.toHaveBeenCalled()
+    assembler.activateTarget('chat')
+    expect(assembler.grouped('chat')?.groupSource(key)).toBe(source)
+    expect(source.getSnapshot()?.data).toBe(2)
+    expect(changed).toHaveBeenCalledOnce()
+    release()
+  })
+
+  it('leaves a target inactive until a complete replacement succeeds', () => {
+    const chat = trackedView('chat')
+    chat.replace.mockImplementationOnce(() => { throw new Error('replacement failed') })
+    const assembler = new RuntimeConversationNodeAssembler(
+      new TestEventDefinitions([]), new TestViewDefinitions([chat.definition]),
+    )
+    expect(() => assembler.activateTarget('chat')).toThrow('replacement failed')
+    expect(assembler.deactivateTarget('chat')).toBe(false)
+    expect(assembler.activateTarget('chat')).toBe(true)
+    expect(chat.replace).toHaveBeenCalledTimes(2)
   })
 
   it('appends through an exact business-id Context without replaying unrelated Contexts', () => {

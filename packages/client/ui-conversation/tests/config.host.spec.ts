@@ -12,7 +12,7 @@ import {
 
 
 describe('ui-conversation host', () => {
-  it('registers, validates, and disposes the durable busy-Enter preference', async () => {
+  it('resolves and validates busy Enter and the stream publication delay', async () => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     await ctx.plugin(SessionStore)
@@ -21,10 +21,15 @@ describe('ui-conversation host', () => {
     const configuration = await liveConfig(ctx, HostPlugin)
     const { fiber } = configuration
     expect(plainConfig(configuration.fiber.effectiveConfig)).toEqual({
-      busyEnter: DEFAULT_BUSY_ENTER_BEHAVIOR, maxConcurrentFileUploads: 2,
+      busyEnter: DEFAULT_BUSY_ENTER_BEHAVIOR, maxConcurrentFileUploads: 2, streamFlushMs: 66,
     })
-    await configuration.update({ busyEnter: 'steer' })
-    expect(plainConfig(configuration.fiber.effectiveConfig)).toEqual({ busyEnter: 'steer', maxConcurrentFileUploads: 2 })
+    await configuration.update({ busyEnter: 'steer', streamFlushMs: 24 })
+    expect(plainConfig(configuration.fiber.effectiveConfig)).toEqual({
+      busyEnter: 'steer', maxConcurrentFileUploads: 2, streamFlushMs: 24,
+    })
+    for (const streamFlushMs of [0, 1.5, 2_147_483_648]) {
+      await expect(configuration.update({ streamFlushMs })).rejects.toThrow()
+    }
     await expect(configuration.update({ busyEnter: 'invalid' })).rejects.toThrow()
     await fiber.dispose()
   })

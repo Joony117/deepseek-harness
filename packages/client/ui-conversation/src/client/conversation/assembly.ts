@@ -27,6 +27,9 @@ import { ConversationGroupRegistry } from './group-registry.ts'
 import { ConversationInteractionRegistry } from './interaction-registry.ts'
 import { UserTextRegistry } from './user-text-registry.ts'
 
+/** Stream window used until the Host supplies a delay. */
+const STREAM_FLUSH_MS = 66
+
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionRetainFacetMap {
     /**
@@ -50,15 +53,19 @@ export interface ConversationBinding {
    */
   readonly openTurn: ObservableSnapshot<number | undefined>
   /**
-   * Add one selected target to the Session's monotonic active set; while the facet is not retained,
+   * Materialize a selected target from current state. While the facet is not retained,
    * the target's view stays empty until retention folds the window.
    * @param target - registered or subsequently registered Conversation target.
    */
   activate(target: string): void
   /**
-   * Resolve one target-owned snapshot source.
-   * The first subscriber activates the target unless shell selection already
-   * activated it; activation lasts for the remaining Session lifetime.
+   * Pause a hidden target unless a mounted consumer still subscribes to it.
+   * @param target - previously selected Conversation target.
+   */
+  deactivate(target: string): void
+  /**
+   * Reading a target does not activate it. Each subscriber keeps it active until
+   * the last release. The next activation replaces its snapshot from current state.
    * @param target - registered Conversation target.
    * @returns identity-stable source following the target.
    */
@@ -79,8 +86,9 @@ class BoundConversation implements ConversationBinding {
   readonly openTurn: SnapshotStore<number | undefined>
   private readonly viewStore: ConversationViewSnapshotStore
   private readonly targetSources = new Map<string, ObservableSnapshot<unknown>>()
+  private readonly targetSubscribers = new Map<string, { count: number }>()
   private revision = -1
-  private frame: number | undefined
+  private timer: ReturnType<typeof setTimeout> | undefined
   private following = false
   /** Whether the assembler holds the window at `revision`; a failed fold leaves nothing to extend incrementally. */
   private folded = false
@@ -94,11 +102,13 @@ class BoundConversation implements ConversationBinding {
    * @param feed - the Session's contiguous event window.
    * @param assembler - this binding's Node assembler.
    * @param retained - whether any reference retains the `conversation` facet; assembly follows the feed only while true.
+   * @param streamFlushMs - live delay sampled at the start of each stream window.
    */
   constructor(
     private readonly feed: SessionEventSource,
     private readonly assembler: ConversationNodeAssembler,
     private readonly retained: ObservableSnapshot<boolean>,
+    private readonly streamFlushMs: ObservableSnapshot<number | undefined> | undefined,
   ) {
     this.viewStore = assembler
     this.snapshot = createSnapshotStore(this.currentSnapshot())
@@ -124,8 +134,25 @@ class BoundConversation implements ConversationBinding {
         getSnapshot: () => views.get(target),
         subscribe: (listener) => {
           const unsubscribe = this.snapshot.subscribe(listener)
-          this.activate(target)
-          return unsubscribe
+          const owned = this.targetSubscribers.get(target) ?? { count: 0 }
+          this.targetSubscribers.set(target, owned)
+          owned.count++
+          let released = false
+          const release = (): void => {
+            if (released) return
+            released = true
+            unsubscribe()
+            if (--owned.count !== 0) return
+            this.targetSubscribers.delete(target)
+            this.deactivate(target)
+          }
+          try {
+            this.activate(target)
+          } catch (error: unknown) {
+            release()
+            throw error
+          }
+          return release
         },
       }
       this.targetSources.set(target, source)
@@ -135,6 +162,11 @@ class BoundConversation implements ConversationBinding {
 
   activate(target: string): void {
     this.publishing(() => this.assembler.activateTarget(target))
+  }
+
+  deactivate(target: string): void {
+    if (this.targetSubscribers.has(target)) return
+    this.publishing(() => this.assembler.deactivateTarget(target))
   }
 
   setInheritedHistoryFolded(folded: boolean): void {
@@ -153,7 +185,7 @@ class BoundConversation implements ConversationBinding {
   dispose(): void {
     this.following = false
     this.disposeRetained()
-    this.cancelFrame()
+    this.cancelTimer()
     this.disposeFeed()
   }
 
@@ -164,7 +196,7 @@ class BoundConversation implements ConversationBinding {
   private follow(retained: boolean): void {
     if (retained === this.following) return
     this.following = retained
-    this.cancelFrame()
+    this.cancelTimer()
     if (!retained) {
       this.disposeFeed()
       this.disposeFeed = () => {}
@@ -187,7 +219,7 @@ class BoundConversation implements ConversationBinding {
   private foldWindow(): void {
     const window = this.cut(this.feed.getSnapshot())
     this.folded = false
-    this.cancelFrame()
+    this.cancelTimer()
     this.publishing(() => {
       this.assembler.rebuildRegistry(window.entries, window.hasMore)
       this.revision = window.revision
@@ -248,27 +280,20 @@ class BoundConversation implements ConversationBinding {
   private publish(publication: ConversationPublication): void {
     if (publication === 'none') return
     if (publication === 'animation-frame' && typeof requestAnimationFrame === 'function') {
-      if (this.frame !== undefined) return
-      // Cross three paint opportunities before publishing high-frequency stream updates.
-      this.frame = requestAnimationFrame(() => {
-        this.frame = requestAnimationFrame(() => {
-          this.frame = requestAnimationFrame(() => {
-            this.frame = undefined
-            this.flush()
-          })
-        })
-      })
+      if (this.timer !== undefined) return
+      this.timer = setTimeout(() => {
+        this.timer = undefined
+        this.flush()
+      }, this.streamFlushMs?.getSnapshot() ?? STREAM_FLUSH_MS)
       return
     }
-    this.cancelFrame()
+    this.cancelTimer()
     this.flush()
   }
 
-  private cancelFrame(): void {
-    if (this.frame !== undefined && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.frame)
-    }
-    this.frame = undefined
+  private cancelTimer(): void {
+    clearTimeout(this.timer)
+    this.timer = undefined
   }
 
   private flush(): void {
@@ -325,8 +350,13 @@ export class UiConversation extends Service {
   /**
    * @param ctx - owning Client context.
    * @param sessions - Session Controller object layer.
+   * @param streamFlushMs - synced stream delay in milliseconds, defaulting to 66 when absent.
    */
-  constructor(ctx: Context, private readonly sessions: ISessions) {
+  constructor(
+    ctx: Context,
+    private readonly sessions: ISessions,
+    private readonly streamFlushMs?: ObservableSnapshot<number | undefined>,
+  ) {
     super(ctx, 'uiConversation')
     this.events = new ConversationEventRegistry(ctx)
     this.views = new ConversationViewRegistry(ctx)
@@ -378,6 +408,7 @@ export class UiConversation extends Service {
       owner.eventSource,
       new ConversationNodeAssembler(this.events, this.views, this.groups),
       this.retainedConversation(owner),
+      this.streamFlushMs,
     )
     const record: BindingRecord = { source: owner, binding, disposeScope: () => {} }
     this.bindings.set(owner, record)

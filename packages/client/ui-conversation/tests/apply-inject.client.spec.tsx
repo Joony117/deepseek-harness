@@ -9,7 +9,9 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { CommandContribution, CommandUi } from '@deepseek-ai/dsh-client-commands/client'
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types'
-import type { ISession, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { LlmAttemptId } from '@deepseek-ai/dsh-llm/types'
+import type { ISession, MutableSessionEventSource, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import * as messageQuotes from '@deepseek-ai/dsh-message-quotes/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
@@ -53,7 +55,7 @@ function sessionFakeFor() {
   } satisfies SessionBehaviorOverrides
 }
 
-async function bench(renderQuote = false) {
+async function bench(renderQuote = false, streamFlushMs?: number) {
   const runtime = await SlotTestRuntime.create()
   const rootUpload = vi.fn(() => Promise.resolve({
     ok: true as const,
@@ -122,7 +124,10 @@ async function bench(renderQuote = false) {
     </SessionProvider>
   ) : null)
 
-  const feature = await runtime.mount({ inject: [...inject], apply }, syncedConfig({ busyEnter: 'queue', maxConcurrentFileUploads: 2 }))
+  const feature = await runtime.mount({ inject: [...inject], apply }, syncedConfig({
+    busyEnter: 'queue', maxConcurrentFileUploads: 2,
+    ...(streamFlushMs === undefined ? {} : { streamFlushMs }),
+  }))
   if (renderQuote) await runtime.mount(messageQuotes)
   runtime.renderRoot()
   const entryOf = (key: 'main.conversation' | 'conversation.session' | 'conversation.session.header' | 'conversation.composer.bar') =>
@@ -173,6 +178,50 @@ async function bench(renderQuote = false) {
 }
 
 describe('Conversation inject API', () => {
+  it.each([
+    { streamFlushMs: undefined, delay: 66 },
+    { streamFlushMs: 24, delay: 24 },
+  ])('publishes streaming updates after $delay ms with synced delay $streamFlushMs', async ({ streamFlushMs, delay }) => {
+    const b = await bench(false, streamFlushMs)
+    onTestFinished(() => b.runtime.dispose())
+    const ui = b.runtime.ctx.uiConversation
+    ui.events.register({
+      kind: 'stream-delay',
+      target: 'chat',
+      match: event => event.type === 'assistant/live-chunk' ? { id: 'chunk', role: 'start' } : null,
+      start: () => null,
+      update: () => null,
+      publication: () => 'animation-frame',
+      buildViewNode: context => ({ key: context.key, kind: context.kind, id: context.id, target: 'chat', data: null }),
+    })
+    const applyChunk = vi.fn(() => null)
+    ui.views.register({
+      target: 'chat',
+      create: () => ({ empty: null, replace: () => null, apply: applyChunk }),
+    })
+    await b.runtime.flush()
+    const binding = await b.rootReference.ready
+    ui.binding(binding).activate('chat')
+    const source = binding.eventSource as MutableSessionEventSource
+    vi.stubGlobal('requestAnimationFrame', vi.fn())
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    })
+    source.append({ type: 'transient', event: {
+      seq: SessionSeq(1), time: 1, type: 'assistant/live-chunk',
+      data: {
+        attemptId: brandString<LlmAttemptId>('delay-probe'), turn: 1, step: 1,
+        chunk: { type: 'text-delta', index: 0, text: 'a' },
+      },
+    } })
+    vi.advanceTimersByTime(delay - 1)
+    expect(applyChunk).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1)
+    expect(applyChunk).toHaveBeenCalledOnce()
+  })
+
   it('forwards composer resumeQueue to the scoped session and omits it without a session', async () => {
     const b = await bench()
     onTestFinished(() => b.runtime.dispose())

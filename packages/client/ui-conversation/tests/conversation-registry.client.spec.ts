@@ -13,7 +13,7 @@ import type {
   ISessions, SessionBinding, SessionEventLike, SessionFace, SessionListState, SessionSnapshot,
 } from '@deepseek-ai/dsh-api-session-controller/client'
 import {
-  ConversationEventRegistry, ConversationNodeAssembler, ConversationViewRegistry, UiConversation,
+  conversationPhase, ConversationEventRegistry, ConversationNodeAssembler, ConversationViewRegistry, UiConversation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
   ConversationNodeDefinition, ConversationViewDefinition, ConversationViewNode,
@@ -166,6 +166,38 @@ async function bootRegistries(): Promise<{
     events: uiConversation.events,
     views: uiConversation.views,
   }
+}
+
+function useStreamClock() {
+  const requestFrame = vi.fn(() => 1)
+  vi.stubGlobal('requestAnimationFrame', requestFrame)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  return requestFrame
+}
+
+async function bootChunkProbe() {
+  const { uiConversation, binding, retained, events, views } = await bootRegistries()
+  events.register({
+    kind: 'chunk-probe',
+    target: 'chat',
+    match: event => event.type === 'assistant/live-chunk' ? { id: 'chunk', role: 'start' } : null,
+    start: () => 1,
+    update: context => context.state + 1,
+    publication: () => 'animation-frame',
+    buildViewNode: context => ({ key: context.key, kind: 'chunk-probe', id: context.id, target: 'chat', data: context.state }),
+  } satisfies ConversationNodeDefinition<number>)
+  const apply = vi.fn(() => null)
+  views.register({ target: 'chat', create: () => ({ empty: null, replace: () => null, apply }) })
+  await Promise.resolve()
+  const conversation = uiConversation.binding(binding)
+  conversation.activate('chat')
+  const source = binding.eventSource as MutableSessionEventSource
+  const append = (seq: number): void => source.append({ type: 'transient', event: {
+    seq: SessionSeq(seq), time: seq, type: 'assistant/live-chunk',
+    data: { attemptId: brandString<LlmAttemptId>('chunk'), turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' } },
+  } })
+  return { retained, conversation, append, apply, views }
 }
 
 describe('Conversation registries', () => {
@@ -334,26 +366,18 @@ describe('Conversation registries', () => {
     expect(listener).toHaveBeenCalledOnce()
   })
 
-  it('publishes frame-paced updates after three animation frames and lets immediate updates preempt them', async () => {
-    let nextFrame = 0
-    const frames = new Map<number, FrameRequestCallback>()
-    const requestFrame = vi.fn((callback: FrameRequestCallback) => {
-      nextFrame++
-      frames.set(nextFrame, callback)
-      return nextFrame
-    })
-    const cancelFrame = vi.fn((frame: number) => { frames.delete(frame) })
-    vi.stubGlobal('requestAnimationFrame', requestFrame)
-    vi.stubGlobal('cancelAnimationFrame', cancelFrame)
+  it('publishes stream-paced updates on one trailing timer and lets immediate updates preempt it', async () => {
     const { uiConversation, binding, events, views } = await bootRegistries()
     const definition: ConversationNodeDefinition<number> = {
       kind: 'frame-probe',
       target: 'chat',
-      match: event => event.type === 'turn/start'
-        ? { id: String(event.data.turn), role: 'start' }
-        : event.type === 'assistant/live-chunk' || event.type === 'assistant/message'
-          ? { id: String(event.data.turn), role: 'update' }
-          : null,
+      match: (event) => {
+        if (event.type === 'turn/start') return { id: String(event.data.turn), role: 'start' }
+        if (event.type === 'assistant/live-chunk' || event.type === 'assistant/message') {
+          return { id: String(event.data.turn), role: 'update' }
+        }
+        return null
+      },
       start: () => 0,
       update: context => context.state + 1,
       publication: match => match.event.type === 'assistant/live-chunk' ? 'animation-frame' : 'immediate',
@@ -379,6 +403,8 @@ describe('Conversation registries', () => {
         : { type: 'event', event })
     }
 
+    const requestFrame = useStreamClock()
+
     append({ seq: SessionSeq(1), time: 1, type: 'turn/start', data: { turn: 1 } })
     listener.mockClear()
     append({
@@ -390,6 +416,9 @@ describe('Conversation registries', () => {
         turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' },
       },
     })
+    expect(vi.getTimerCount()).toBe(1)
+    vi.advanceTimersByTime(40)
+    source.settleAssistant(brandString<LlmAttemptId>('unrelated'))
     append({
       seq: SessionSeq(3),
       time: 3,
@@ -399,28 +428,14 @@ describe('Conversation registries', () => {
         turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'b' },
       },
     })
-    expect(requestFrame).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(1)
     expect(listener).not.toHaveBeenCalled()
 
-    const first = frames.get(1)
-    if (first === undefined) throw new Error('first animation frame was not scheduled')
-    frames.delete(1)
-    first(0)
-    expect(requestFrame).toHaveBeenCalledTimes(2)
+    vi.advanceTimersByTime(25)
     expect(listener).not.toHaveBeenCalled()
-
-    const second = frames.get(2)
-    if (second === undefined) throw new Error('second animation frame was not scheduled')
-    frames.delete(2)
-    second(16)
-    expect(requestFrame).toHaveBeenCalledTimes(3)
-    expect(listener).not.toHaveBeenCalled()
-
-    const third = frames.get(3)
-    if (third === undefined) throw new Error('third animation frame was not scheduled')
-    frames.delete(3)
-    third(32)
+    vi.advanceTimersByTime(1)
     expect(listener).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
 
     append({
       seq: SessionSeq(4),
@@ -431,6 +446,7 @@ describe('Conversation registries', () => {
         turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'c' },
       },
     })
+    expect(vi.getTimerCount()).toBe(1)
     source.settleAssistant(brandString<LlmAttemptId>('frame-probe'), {
       type: 'event',
       event: {
@@ -449,12 +465,27 @@ describe('Conversation registries', () => {
         surfaceOp: 'append',
       },
     })
-    expect(cancelFrame).toHaveBeenCalledWith(4)
-    expect(frames).toHaveLength(0)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(listener).toHaveBeenCalledTimes(2)
+    vi.advanceTimersByTime(1000)
     expect(listener).toHaveBeenCalledTimes(2)
 
-    unsubscribe()
+    append({
+      seq: SessionSeq(6),
+      time: 6,
+      type: 'assistant/live-chunk',
+      data: {
+        attemptId: brandString<LlmAttemptId>('frame-probe-2'),
+        turn: 1, step: 2, chunk: { type: 'text-delta', index: 0, text: 'd' },
+      },
+    })
+    expect(vi.getTimerCount()).toBe(1)
     await binding.ctx.fiber.dispose()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(1000)
+    expect(listener).toHaveBeenCalledTimes(2)
+    expect(requestFrame).not.toHaveBeenCalled()
+    unsubscribe()
   })
 
   it('drops the fold when the conversation facet is released and folds the received window once on resume', async () => {
@@ -534,43 +565,36 @@ describe('Conversation registries', () => {
     expect(conversation.snapshot.getSnapshot().views.get('chat')).toBeNull()
   })
 
-  it('cancels a frame-paced update on release and publishes synchronously when retention resumes', async () => {
-    const frames = new Map<number, FrameRequestCallback>()
-    let nextFrame = 0
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-      frames.set(++nextFrame, callback)
-      return nextFrame
-    })
-    vi.stubGlobal('cancelAnimationFrame', (frame: number) => { frames.delete(frame) })
-    const { uiConversation, binding, retained, events, views } = await bootRegistries()
-    const chunkProbe: ConversationNodeDefinition<number> = {
-      kind: 'chunk-probe',
-      target: 'chat',
-      match: event => event.type === 'assistant/live-chunk' ? { id: 'chunk', role: 'start' } : null,
-      start: () => 1,
-      update: context => context.state + 1,
-      publication: () => 'animation-frame',
-      buildViewNode: context => ({ key: context.key, kind: 'chunk-probe', id: context.id, target: 'chat', data: context.state }),
-    }
-    events.register(chunkProbe)
-    views.register(viewDefinition('chat'))
-    await Promise.resolve()
-    const conversation = uiConversation.binding(binding)
-    conversation.activate('chat')
+  it('cancels a pending timer when the facet is released and publishes once on resume', async () => {
+    const { conversation, retained, append } = await bootChunkProbe()
+    const requestFrame = useStreamClock()
     const listener = vi.fn()
-    const unsubscribe = conversation.snapshot.subscribe(listener)
-    ;(binding.eventSource as MutableSessionEventSource).append({ type: 'transient', event: {
-      seq: SessionSeq(1), time: 1, type: 'assistant/live-chunk',
-      data: { attemptId: brandString<LlmAttemptId>('chunk'), turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' } },
-    } })
-    expect(frames.size).toBe(1)
+    onTestFinished(conversation.snapshot.subscribe(listener))
+    append(1)
+    expect(vi.getTimerCount()).toBe(1)
     retained.set(false)
-    expect(frames.size).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
     listener.mockClear()
     retained.set(true)
     expect(listener).toHaveBeenCalledOnce()
-    expect(frames.size).toBe(0)
-    unsubscribe()
+    vi.advanceTimersByTime(1_000)
+    expect(listener).toHaveBeenCalledOnce()
+    expect(requestFrame).not.toHaveBeenCalled()
+  })
+
+  it('flushes the pending stream synchronously if the frame clock disappears', async () => {
+    const { conversation, append } = await bootChunkProbe()
+    useStreamClock()
+    const listener = vi.fn()
+    onTestFinished(conversation.snapshot.subscribe(listener))
+    append(1)
+    expect(vi.getTimerCount()).toBe(1)
+    vi.stubGlobal('requestAnimationFrame', undefined)
+    append(2)
+    expect(listener).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    append(3)
+    expect(listener).toHaveBeenCalledTimes(2)
   })
 
   it('leaves no subscription behind when the initial fold fails and folds afresh on the next resolution', async () => {
@@ -617,39 +641,21 @@ describe('Conversation registries', () => {
     stopReleaser()
   })
 
-  it('publishes one live chunk received while not following synchronously on resume', async () => {
-    const frames = new Map<number, FrameRequestCallback>()
-    let nextFrame = 0
-    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-      frames.set(++nextFrame, callback)
-      return nextFrame
-    })
-    vi.stubGlobal('cancelAnimationFrame', (frame: number) => { frames.delete(frame) })
-    const { uiConversation, binding, retained, events, views } = await bootRegistries()
-    const chunkProbe: ConversationNodeDefinition<number> = {
-      kind: 'chunk-probe',
-      target: 'chat',
-      match: event => event.type === 'assistant/live-chunk' ? { id: 'chunk', role: 'start' } : null,
-      start: () => 1,
-      update: context => context.state + 1,
-      publication: () => 'animation-frame',
-      buildViewNode: context => ({ key: context.key, kind: 'chunk-probe', id: context.id, target: 'chat', data: context.state }),
-    }
-    events.register(chunkProbe)
-    views.register(viewDefinition('chat'))
-    await Promise.resolve()
-    const conversation = uiConversation.binding(binding)
-    conversation.activate('chat')
+  it('schedules no timer while unretained and publishes a received chunk once on resume', async () => {
+    const { conversation, retained, append } = await bootChunkProbe()
+    const requestFrame = useStreamClock()
     retained.set(false)
     const listener = vi.fn()
-    conversation.snapshot.subscribe(listener)
-    ;(binding.eventSource as MutableSessionEventSource).append({ type: 'transient', event: {
-      seq: SessionSeq(1), time: 1, type: 'assistant/live-chunk',
-      data: { attemptId: brandString<LlmAttemptId>('chunk'), turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' } },
-    } })
+    onTestFinished(conversation.snapshot.subscribe(listener))
+    append(1)
+    expect(vi.getTimerCount()).toBe(0)
+    expect(listener).not.toHaveBeenCalled()
     retained.set(true)
     expect(listener).toHaveBeenCalledOnce()
-    expect(frames.size).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(1_000)
+    expect(listener).toHaveBeenCalledOnce()
+    expect(requestFrame).not.toHaveBeenCalled()
   })
 
   it('folds the window once when a registry rebuild and a window gap wait for resumption', async () => {
@@ -864,6 +870,27 @@ describe('Conversation registries', () => {
       expect(ids()).toEqual(['2', '3', '4'])
     })
 
+    it('keeps a mounted target across facet release, history changes and resumption', async () => {
+      const { conversation, source, retained } = await bootFold()
+      const target = conversation.target('recovery-probe')
+      const release = target.subscribe(vi.fn())
+      conversation.deactivate('recovery-probe')
+      source.replace([row(1), row(2, true), row(3)], false)
+      expect(target.getSnapshot()).toEqual(['1', '2', '3'])
+      retained.set(false)
+      expect(target.getSnapshot()).toEqual([])
+      conversation.setInheritedHistoryFolded(true)
+      source.append(row(4))
+      retained.set(true)
+      expect(conversation.target('recovery-probe')).toBe(target)
+      expect(target.getSnapshot()).toEqual(['2', '3', '4'])
+      conversation.setInheritedHistoryFolded(false)
+      expect(target.getSnapshot()).toEqual(['1', '2', '3', '4'])
+      release()
+      source.append(row(5))
+      expect(target.getSnapshot()).toEqual(['1', '2', '3', '4'])
+    })
+
     it('cuts only the window loaded when the fold is set', async () => {
       const { conversation, source, ids, folded } = await bootFold()
       conversation.setInheritedHistoryFolded(true)
@@ -994,7 +1021,89 @@ describe('Conversation registries', () => {
     rebuild.mockRestore()
   })
 
-  it('activates each target on explicit selection or first use and never deactivates it', async () => {
+  it('skips hidden builder updates and replaces the target with every current node on reactivation', async () => {
+    const { uiConversation, binding, events, views } = await bootRegistries()
+    const replace = vi.fn(({ nodes }: { nodes: readonly ConversationViewNode[] }) => nodes.map(node => node.id))
+    const apply = vi.fn(() => [])
+    views.register({ target: 'recovery-probe', create: () => ({ empty: [], replace, apply }) })
+    events.register({
+      kind: 'hidden-probe',
+      target: 'recovery-probe',
+      match: event => event.type === 'turn/start' ? { id: String(event.data.turn), role: 'start' } : null,
+      start: () => null,
+      update: context => context.state,
+      buildViewNode: context => ({
+        key: context.key, kind: context.kind, id: context.id, target: 'recovery-probe', data: context.state,
+      }),
+    })
+    await Promise.resolve()
+    const conversation = uiConversation.binding(binding)
+    const source = binding.eventSource as MutableSessionEventSource
+    const append = (turn: number) => source.append({
+      type: 'event', event: { type: 'turn/start', seq: SessionSeq(turn), time: turn, data: { turn } },
+    })
+    conversation.activate('recovery-probe')
+    append(1)
+    expect(apply).toHaveBeenCalledOnce()
+    conversation.deactivate('recovery-probe')
+    append(2)
+    append(3)
+    expect(conversation.openTurn.getSnapshot()).toBe(3)
+    expect(apply).toHaveBeenCalledOnce()
+    expect(replace).toHaveBeenCalledOnce()
+    conversation.activate('recovery-probe')
+    expect(replace).toHaveBeenCalledTimes(2)
+    expect(conversation.target('recovery-probe').getSnapshot()).toEqual(['1', '2', '3'])
+  })
+
+  it('rolls back a subscription when a pending incremental flush fails and republishes the recovery', async () => {
+    const { conversation, append, apply, views } = await bootChunkProbe()
+    views.register({ ...viewDefinition('trajectory'), isActive: () => true })
+    await Promise.resolve()
+    useStreamClock()
+    const rebuilt = vi.fn()
+    onTestFinished(conversation.snapshot.subscribe(rebuilt))
+    apply.mockImplementationOnce(() => { throw new Error('incremental update failed') })
+    append(1)
+    const source = conversation.target('trajectory')
+    const abandoned = vi.fn()
+    expect(() => source.subscribe(abandoned)).toThrow(ConversationUpdateError)
+    expect(rebuilt).toHaveBeenCalledOnce()
+    abandoned.mockClear()
+    const release = source.subscribe(vi.fn())
+    const session = sessionSnapshot()
+    expect(conversationPhase(session, conversation.snapshot.getSnapshot())).toBe('active')
+    expect(conversation.snapshot.getSnapshot().activeTargets.has('trajectory')).toBe(true)
+    release()
+    const hidden = conversation.snapshot.getSnapshot()
+    expect(hidden.activeTargets.has('trajectory')).toBe(false)
+    expect(conversationPhase(session, hidden)).toBe('blank')
+    expect(conversationPhase({ ...session, promptAttempted: true }, hidden)).toBe('engaging')
+    expect(abandoned).not.toHaveBeenCalled()
+  })
+
+  it('retries an initial replacement without retaining the failed subscriber', async () => {
+    const { uiConversation, binding, views } = await bootRegistries()
+    const replace = vi.fn(() => null).mockImplementationOnce(() => { throw new Error('replacement failed') })
+    views.register({
+      target: 'chat',
+      isActive: () => true,
+      create: () => ({ empty: null, replace, apply: () => null }),
+    })
+    await Promise.resolve()
+    const conversation = uiConversation.binding(binding)
+    const source = conversation.target('chat')
+    const abandoned = vi.fn()
+    expect(() => source.subscribe(abandoned)).toThrow('replacement failed')
+    const release = source.subscribe(vi.fn())
+    expect(replace).toHaveBeenCalledTimes(2)
+    expect(conversation.snapshot.getSnapshot().activeTargets.has('chat')).toBe(true)
+    release()
+    expect(conversation.snapshot.getSnapshot().activeTargets.has('chat')).toBe(false)
+    expect(abandoned).not.toHaveBeenCalled()
+  })
+
+  it('activates each target on selection or subscription and pauses it at last release', async () => {
     const { uiConversation, binding, views } = await bootRegistries()
     const chat = viewDefinition('chat')
     const trajectory = viewDefinition('trajectory')
@@ -1016,12 +1125,14 @@ describe('Conversation registries', () => {
     const unsubscribeChat = chatSource.subscribe(vi.fn())
     const trajectoryListener = vi.fn()
     const unsubscribeTrajectory = trajectorySource.subscribe(trajectoryListener)
+    expect(trajectoryListener).toHaveBeenCalledOnce()
     unsubscribeChat()
+    expect(trajectoryListener).toHaveBeenCalledTimes(2)
     const unsubscribeTrajectoryAgain = trajectorySource.subscribe(vi.fn())
     unsubscribeTrajectoryAgain()
     expect(createChat).toHaveBeenCalledOnce()
     expect(createTrajectory).toHaveBeenCalledOnce()
-    expect(trajectoryListener).toHaveBeenCalledOnce()
+    expect(trajectoryListener).toHaveBeenCalledTimes(2)
 
     disposeTrajectory()
     await Promise.resolve()

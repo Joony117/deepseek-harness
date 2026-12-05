@@ -289,6 +289,7 @@ async function bench(snapshot = historySnapshot(NODES)) {
     snapshot: conversationStore,
     openTurn: createSnapshotStore<number | undefined>(undefined),
     activate: () => {},
+    deactivate: () => {},
     setInheritedHistoryFolded: () => {},
     target: (target) => {
       const source = targetSources[target]
@@ -1382,6 +1383,34 @@ describe('TrajectoryView state', () => {
       content: [], isError: false, subCalls: [],
     },
   ]
+
+  it('refreshes an open search with the latest streaming text when the layout timer fires', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const nodes: TrajectorySnapshot['eventNodes'] = [{ kind: 'user', seq: 1, time: 1_000, content: [], source: null }]
+      const streaming = (text: string) => historySnapshot(nodes, {
+        partial: { turn: 1, step: 1, blocks: [{ kind: 'text', text }] },
+      })
+      const history = createSnapshotStore(streaming('draft'))
+      const view = render(<TrajectoryView
+        {...standaloneProps(nodes)}
+        {...standaloneHistory(history.getSnapshot())}
+        {...standaloneDuration()}
+        useTrajectory={bindSnapshotSelector(history)}
+      />)
+      fireEvent.change(screen.getByRole('searchbox', { name: '搜索轨迹' }), { target: { value: 'revised' } })
+      act(() => { history.set(streaming('updated')) })
+      act(() => { vi.advanceTimersByTime(1_000) })
+      act(() => { history.set(streaming('revised')) })
+      act(() => { vi.advanceTimersByTime(1_999) })
+      expect(screen.queryByRole('row', { name: /revised/ })).toBeNull()
+      act(() => { vi.advanceTimersByTime(1) })
+      expect(screen.getByRole('row', { name: /revised/ })).toBeTruthy()
+      view.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 
   it('folds only descendants, searches them, and reveals a requested grandchild through every fold', () => {
     const nodes = nestedCallNodes

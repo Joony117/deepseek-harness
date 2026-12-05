@@ -1,15 +1,18 @@
 // @vitest-environment jsdom
 import { syncedConfig } from '@deepseek-ai/dsh-client-test-runtime'
 import { apply as applyMenus, inject as injectMenus } from '@deepseek-ai/dsh-client-ui-context-menu/client'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   SlotTestRuntime, stubConfigForm, usePinnedBrowserLanguages,
 } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
+import { createConversationStore } from '../src/client/stores.ts'
 import {
-  apply, inject, type ConversationInjected, type ConversationShellInjected, type ViewTab,
+  apply, inject, type ConversationInjected, type ConversationNodeDefinition,
+  type ConversationSessionHeaderInjected, type ConversationSessionInjected, type ConversationShellInjected,
+  type ConversationViewDefinition, type ConversationViewNode, type ViewTab,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 usePinnedBrowserLanguages('zh-CN')
@@ -47,6 +50,82 @@ function entry(
   key: 'main.conversation' | 'conversation.session' | 'conversation.session.header',
 ) {
   return runtime.slots.entries(key)[0] as { store?: unknown } | undefined
+}
+
+type ProbeSnapshot = readonly ConversationViewNode[]
+
+declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
+  interface ConversationViewSnapshotMap {
+    /** Nodes observed by the mounted sidebar fixture. */
+    'probe-sidebar': ProbeSnapshot
+    /** Nodes in a separately selected View. */
+    'probe-trajectory': ProbeSnapshot
+  }
+}
+
+function probeView(target: string): ConversationViewDefinition<ConversationViewNode, ProbeSnapshot> {
+  return {
+    target,
+    isActive: snapshot => snapshot.length > 0,
+    create: () => ({
+      empty: [],
+      replace: ({ nodes }) => nodes,
+      apply: ({ upserts }) => upserts,
+    }),
+  }
+}
+
+const sidebarEvents: ConversationNodeDefinition<number> = {
+  kind: 'sidebar-count',
+  target: 'probe-sidebar',
+  match: (event) => {
+    if (event.type === 'turn/start') return { id: 'progress', role: 'start' }
+    if (event.type === 'step/start') return { id: 'progress', role: 'update' }
+    return null
+  },
+  start: () => 1,
+  update: context => context.state + 1,
+  buildViewNode: context => ({
+    key: context.key, kind: context.kind, id: context.id, target: 'probe-sidebar', data: context.state,
+  }),
+}
+
+async function viewProbe() {
+  const { runtime } = await bench()
+  onTestFinished(() => runtime.dispose())
+  const ui = runtime.ctx.uiConversation
+  ui.views.register(probeView('probe-sidebar'))
+  ui.events.register(sidebarEvents)
+  const removeSidebar = runtime.slots.register({ name: 'conversation.view', id: 'probe-sidebar' }, () => null)
+  const removeTrajectory = runtime.slots.register({ name: 'conversation.view', id: 'probe-trajectory' }, () => null)
+  await runtime.sessions.add({ id: SID })
+  const reference = runtime.sessions.retain(SID, { source: 'mainView', facets: { conversation: true } })
+  onTestFinished(() => { reference.release() })
+  const binding = ui.binding(await reference.ready)
+  await runtime.flush()
+  const store = createConversationStore().create(SID)
+  onTestFinished(() => { store.clearPersisted() })
+  const header = runtime.slots.entries('conversation.session.header')[0]!
+  const body = runtime.slots.entries('conversation.session')[0]!
+  const injectHeader = header.inject as (
+    id: SessionId, actions: typeof store.actions,
+  ) => Pick<ConversationSessionHeaderInjected, 'selectView'>
+  const injectBody = body.inject as (
+    id: SessionId, actions: typeof store.actions,
+  ) => Pick<ConversationSessionInjected, 'openView'>
+  const { selectView } = injectHeader(SID, store.actions)
+  const { openView } = injectBody(SID, store.actions)
+  const source = binding.target('probe-sidebar')
+  const start = () => runtime.sessions.appendEvent(SID, {
+    type: 'event', event: { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } },
+  })
+  const advance = (step: number) => runtime.sessions.appendEvent(SID, {
+    type: 'event', event: { type: 'step/start', seq: SessionSeq(step + 1), time: step + 1, data: { turn: 1, step } },
+  })
+  return {
+    runtime, ui, binding, reference, source, start, advance, store, selectView, openView,
+    removeSidebar, removeTrajectory,
+  }
 }
 
 describe('target-neutral Conversation apply wiring', () => {
@@ -124,6 +203,134 @@ describe('target-neutral Conversation apply wiring', () => {
     expect(b.runtime.ctx.get('uiConversation')).toBeDefined()
     expect(b.runtime.slots.entries('conversation.view')).toHaveLength(0)
     await b.runtime.dispose()
+  })
+
+  it('pauses the previous selection on rapid switches and reactivates a reselected target', async () => {
+    const { binding, selectView, source, start, advance } = await viewProbe()
+    const activate = vi.spyOn(binding, 'activate')
+    const deactivate = vi.spyOn(binding, 'deactivate')
+    selectView('probe-sidebar')
+    expect(deactivate).not.toHaveBeenCalled()
+    selectView('probe-trajectory')
+    selectView('probe-sidebar')
+    expect(deactivate.mock.calls).toEqual([['probe-sidebar'], ['probe-trajectory']])
+    await start()
+    const release = source.subscribe(vi.fn())
+    release()
+    await advance(1)
+    expect(source.getSnapshot()?.[0]?.data).toBe(1)
+    activate.mockClear()
+    deactivate.mockClear()
+    selectView('probe-sidebar')
+    expect(activate.mock.calls).toEqual([['probe-sidebar']])
+    expect(deactivate).not.toHaveBeenCalled()
+    expect(source.getSnapshot()?.[0]?.data).toBe(2)
+  })
+
+  it('keeps the mounted sidebar current after a tool-call focus switches the selected View', async () => {
+    const { ui, runtime, binding, source, start, advance, store, selectView, openView } = await viewProbe()
+    ui.views.register({ ...probeView('probe-trajectory'), accepts: ['tool-call'] })
+    await runtime.flush()
+    selectView('probe-sidebar')
+    const deactivate = vi.spyOn(binding, 'deactivate')
+    const seen: unknown[] = []
+    onTestFinished(source.subscribe(() => {
+      const value = source.getSnapshot()?.[0]?.data
+      if (value !== seen.at(-1)) seen.push(value)
+    }))
+    await start()
+    openView('probe-trajectory', { kind: 'tool-call', callId: 'call-1' })
+    expect(store.getSnapshot()).toMatchObject({
+      view: 'probe-trajectory',
+      viewRequest: { view: 'probe-trajectory', focus: { kind: 'tool-call', callId: 'call-1' } },
+    })
+    expect(deactivate).toHaveBeenCalledWith('probe-sidebar')
+    await advance(1)
+    expect(source.getSnapshot()?.[0]?.data).toBe(2)
+    await advance(2)
+    expect(seen).toEqual([1, 2, 3])
+  })
+
+  it('rebuilds a mounted target and a late View definition from the retained window', async () => {
+    const { ui, runtime, binding, source, start, advance, selectView } = await viewProbe()
+    const destination = binding.target('probe-trajectory')
+    selectView('probe-sidebar')
+    onTestFinished(source.subscribe(vi.fn()))
+    await start()
+    selectView('probe-trajectory')
+    expect(destination.getSnapshot()).toBeUndefined()
+    ui.views.register(probeView('probe-trajectory'))
+    await runtime.flush()
+    expect(destination.getSnapshot()).toEqual([])
+    expect(source.getSnapshot()?.[0]?.data).toBe(1)
+    await advance(1)
+    expect(source.getSnapshot()?.[0]?.data).toBe(2)
+  })
+
+  it('pauses hidden work and restores the latest snapshot and activity on reselection', async () => {
+    const { binding, source, start, advance, selectView } = await viewProbe()
+    selectView('probe-sidebar')
+    await start()
+    expect(binding.snapshot.getSnapshot().activeTargets).toEqual(new Set(['probe-sidebar']))
+    const before = source.getSnapshot()
+    selectView('probe-trajectory')
+    expect(binding.snapshot.getSnapshot().activeTargets.size).toBe(0)
+    await advance(1)
+    await advance(2)
+    expect(source.getSnapshot()).toBe(before)
+    selectView('probe-sidebar')
+    expect(source.getSnapshot()?.[0]?.data).toBe(3)
+    expect(binding.snapshot.getSnapshot().activeTargets).toEqual(new Set(['probe-sidebar']))
+  })
+
+  it('counts independent subscriptions and ignores repeated releases', async () => {
+    const { binding, source, start, advance } = await viewProbe()
+    const first = source.subscribe(vi.fn())
+    const second = source.subscribe(vi.fn())
+    first()
+    first()
+    binding.deactivate('probe-sidebar')
+    await start()
+    expect(source.getSnapshot()?.[0]?.data).toBe(1)
+    second()
+    second()
+    await advance(1)
+    expect(source.getSnapshot()?.[0]?.data).toBe(1)
+    const third = source.subscribe(vi.fn())
+    expect(source.getSnapshot()?.[0]?.data).toBe(2)
+    third()
+  })
+
+  it('keeps selection ownership separate for a replacement binding with the same Session id', async () => {
+    const { runtime, ui, binding, reference, selectView } = await viewProbe()
+    selectView('probe-sidebar')
+    reference.release()
+    using next = runtime.sessions.retain(SID, { source: 'mainView', facets: { conversation: true } })
+    const replacement = ui.binding(await next.ready)
+    expect(replacement).not.toBe(binding)
+    const deactivate = vi.spyOn(replacement, 'deactivate')
+    selectView('probe-trajectory')
+    expect(deactivate).not.toHaveBeenCalled()
+    selectView('probe-sidebar')
+    expect(deactivate).toHaveBeenCalledWith('probe-trajectory')
+  })
+
+  it('leaves the last selection alone without a resolved View and switches to the Chat fallback when available', async () => {
+    const { runtime, binding, selectView, removeSidebar, removeTrajectory } = await viewProbe()
+    selectView('probe-sidebar')
+    const activate = vi.spyOn(binding, 'activate')
+    const deactivate = vi.spyOn(binding, 'deactivate')
+    removeSidebar()
+    removeTrajectory()
+    await runtime.flush()
+    selectView('missing')
+    expect(activate).not.toHaveBeenCalled()
+    expect(deactivate).not.toHaveBeenCalled()
+    runtime.slots.register({ name: 'conversation.view', id: 'chat' }, () => null)
+    await runtime.flush()
+    selectView('missing')
+    expect(deactivate).toHaveBeenCalledWith('probe-sidebar')
+    expect(activate).toHaveBeenLastCalledWith('chat')
   })
 
   it('owns shell slots and shares only the Conversation store', async () => {
