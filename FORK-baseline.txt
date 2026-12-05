@@ -251,3 +251,23 @@
 [c2] scripts/migrate-sessions-to-v4.spec.ts > one-time V4 migration command publishes zstd successors, preserves sources and current bytes on rerun
 [c2] scripts/migrate-sessions-to-v4.spec.ts > one-time V4 migration command preserves none parent/child history and catalog with serial or parallel jobs
 [c2] packages/experimental/client-ui-forge/tests/local-diff-safety.host.spec.ts > diff helper restrictions refuses an incomplete filter listing before running a diff
+# Fork load flakes, 2026-12-04 (lq-2j5v, chat stream pace; the local model was serving on the same box): [s1], [s2] = full fork runs 1 and 2 with the change, [s3] = full run 3 on the unchanged fork tip e430a348e5 (8 unlisted there against 6 and 7 with the change). One-run rows passed in the other runs; every package is unchanged by the fork, and the two scripts rows passed 3/3 alone (FORK.md load-flake rule). [s1,s2] failed in both runs with the change, so the load-flake rule does not cover it: it is listed under the general rule (explained and bounded) because it passed on the unchanged tip and 3/3 alone, timed out at 5 s both times, and its package is unchanged and imports nothing the change touches.
+[s1] packages/experimental/client-ui-forge/tests/controller.host.spec.ts > forgePanel actions refreshes the checkout, sign-in state, and change requests of a followed Session only
+[s1] packages/experimental/client-ui-forge/tests/controller.host.spec.ts > forgePanel removed worktrees refuses to restore without a created worktree or while the Agent has other work
+[s1] packages/experimental/worktree/tests/archive.spec.ts > archive-triggered worktree cleanup keeps the archive and reports a failed removal
+[s1] packages/experimental/worktree/tests/archive.spec.ts > archive-triggered worktree cleanup treats a subagent child whose parent is unknown to the corpus as unarchived
+[s1] scripts/compile-referenced-projects.spec.ts > package project compilation preserves every client package artifact byte
+[s1,s2] packages/experimental/worktree/tests/archive.spec.ts > archive-triggered worktree cleanup skips a creation record whose payload fails validation
+[s2] packages/experimental/client-ui-forge/tests/controller.host.spec.ts > forgePanel worktree blockers blocks a worktree for a Session rooted in a linked worktree whose shared Git directory lies outside it until the Session gets full access
+[s2] packages/experimental/client-ui-forge/tests/local-diff.host.spec.ts > localText reads the working tree, or the index for the staged scope
+[s2] packages/experimental/client-ui-forge/tests/worktree.host.spec.ts > worktree creation at the first step proposal enters the worktree and keeps the proposal when the directory notice cannot be queued
+[s2] packages/experimental/worktree/tests/worktree.spec.ts > restoration validation rejects invalid traversal before mutating the repository
+[s2] packages/ptc-runtime/ptc-runtime-node/tests/persistent.spec.ts > retained Node 'script' uses the current error descriptor through a saved binding and retains matching constructor identity
+[s2,s3] packages/experimental/worktree/tests/worktree.spec.ts > restoration validation rejects invalid branch before mutating the repository
+[s3] packages/experimental/client-ui-forge/tests/controller.host.spec.ts > forgePanel worktree creation while a message waits keeps the message waiting when the request changes, and lets it go on in the current checkout once the request is withdrawn
+[s3] packages/experimental/client-ui-forge/tests/local-diff-safety.host.spec.ts > diff helper restrictions disables the required clean filter named for patches and statistics without changing Git config or index
+[s3] packages/experimental/client-ui-forge/tests/local-diff-safety.host.spec.ts > diff helper restrictions disables the required clean filter x=y for patches and statistics without changing Git config or index
+[s3] packages/experimental/client-ui-forge/tests/local-diff-safety.host.spec.ts > diff helper restrictions keeps built-in newline normalization when clean filters are disabled
+[s3] packages/experimental/client-ui-forge/tests/local-diff-safety.host.spec.ts > diff helper restrictions passes filter overrides to the subprocess after workspace-write confinement
+[s3] packages/experimental/worktree/tests/worktree.spec.ts > creating and entering retained worktrees refuses branch or destination reuse and invalid local revisions before changing cwd
+[s3] scripts/migrate-sessions-to-v4.spec.ts > one-time V4 migration command reports a source-change deferral and retries after the other input completes
