@@ -70,8 +70,10 @@ export const SEARCH_META_MAX_BYTES = 65_536
  * `FsErrorCode`) because these tools are spawn-backed discovery, not `ctx.fs`
  * provider operations: `SEARCH_INVALID_PATTERN` — ripgrep rejected the regex or
  * glob; `SEARCH_FAILED` — the search could not run or its output could not be
- * parsed (a failed `rg` launch, inaccessible target, signal kill, malformed
- * `--json`); `SEARCH_RAW_OUTPUT_OVERFLOW` — raw `rg` output exceeded
+ * parsed (a failed `rg` launch, signal kill, malformed `--json`, or an exit
+ * code that did not yield a clean partial result — exit 2 from per-path read
+ * errors with a readable explicit target is partial, any other exit 2 fails);
+ * `SEARCH_RAW_OUTPUT_OVERFLOW` — raw `rg` output exceeded
  * `rawOutputMaxBytes` or stayed truncated after that requested stdout budget;
  * `SEARCH_ABORTED` — the cooperative tool timeout or caller cancellation cut
  * the search short.
@@ -97,7 +99,7 @@ export class SearchError extends HarnessError {
   }
 }
 
-/** The completed acquisition of one `rg` run: complete stdout plus the resolved workdir. */
+/** The completed acquisition of one `rg` run: complete stdout, the resolved workdir, and the partial-result note. */
 export interface RipgrepRun {
   /** Complete raw stdout retained by the subprocess seam within the requested cap. */
   stdout: string
@@ -105,6 +107,13 @@ export interface RipgrepRun {
   noMatches: boolean
   /** The resolved working directory the command ran in (the display-relativization base). */
   workdir: string
+  /**
+   * The plain-language note for an exit-2 run: ripgrep hit per-path read
+   * errors (unreadable, broken, or missing paths) while continuing, so the run
+   * returned everything it found and the note says some paths could not be
+   * read. Absent on a clean run.
+   */
+  unreadablePathsNote?: string
 }
 
 /**
@@ -118,13 +127,84 @@ function stderrExcerpt(stderrText: string, truncated: boolean): string {
 }
 
 /**
+ * The classic pattern-rejection wording: ripgrep's stderr says `regex parse
+ * error` (grep) or `error parsing glob` (glob) when it refuses the model's
+ * pattern. Used only to pick the failure code in {@link classifyRunFailure};
+ * it never gates the partial result (see {@link hasUnreadablePathEvidence}).
+ */
+function isPatternRejection(stderrText: string): boolean {
+  return /regex parse error|error parsing glob/i.test(stderrText)
+}
+
+/**
+ * One ripgrep per-path IO-error report: `rg: <path>: <io error> (os error
+ * N)`, printed when ripgrep cannot read a path (broken link, missing file,
+ * denied access) and keeps searching. Pattern rejections, glob-parse errors,
+ * and usage diagnostics never match this anchored shape.
+ */
+function isUnreadablePathLine(line: string): boolean {
+  return /^rg: .+: .+\(os error \d+\)$/.test(line)
+}
+
+/**
+ * The exit-2 partial-result gate: true only when the retained stderr holds at
+ * least one complete per-path IO-error report and every line is either such a
+ * report or ends in `(os error N)` — the signature of an IO report, so a lossy
+ * cut fragment of one still qualifies. A single path line must not outvote
+ * another diagnostic: a fatal message plus one path line is a failure, not a
+ * partial result.
+ */
+function hasUnreadablePathEvidence(stderrText: string): boolean {
+  const lines = stderrText.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+  if (!lines.some(isUnreadablePathLine)) return false
+  return lines.every(line => isUnreadablePathLine(line) || /\(os error \d+\)$/.test(line))
+}
+
+/**
+ * Whether rg reported an IO error for the EXPLICIT search target itself (the
+ * model's `path` argument). rg echoes the target verbatim, so a line prefixed
+ * `rg: <target>: ` proves the target could not be read. An unreadable explicit
+ * target is a failure, not a partial result: "no matches" would claim the tree
+ * was searched and empty when rg never opened it. Child errors under a
+ * readable root carry the child path and never match.
+ */
+function isExplicitTargetUnreadable(stderrText: string, targetPath: string | undefined): boolean {
+  if (targetPath === undefined) return false
+  const prefix = `rg: ${targetPath}: `
+  return stderrText.split('\n').some(line => line.startsWith(prefix))
+}
+
+/**
+ * The fixed plain-language note an exit-2 partial result carries: ripgrep hit
+ * per-path read errors but kept searching, so the results are complete for
+ * every path it could read. A fixed sentence (no count or excerpt) because the
+ * retained stderr tail is lossy — a count would be a floor and an excerpt
+ * could be a cut fragment.
+ */
+const UNREADABLE_PATHS_NOTE = 'Note: ripgrep could not read some paths, so results may be incomplete.'
+
+/**
+ * Append the partial-result note to a rendered tool result, separated by a
+ * blank line. Returns the text unchanged when the run was clean (no note).
+ *
+ * @param text - the rendered result text.
+ * @param note - the run's unreadable-paths note, when present.
+ * @returns the result text with the note appended, or the text unchanged.
+ */
+export function appendUnreadableNote(text: string, note: string | undefined): string {
+  return note === undefined ? text : `${text}\n\n${note}`
+}
+
+/**
  * Classify a nonzero-exit `rg` run into the search error vocabulary. There is
  * no shell layer, so an exit 127 or shell "command not found" text cannot
- * occur — a launch failure rejects at spawn (see {@link runRipgrep}).
+ * occur — a launch failure rejects at spawn (see {@link runRipgrep}). An
+ * exit-2 run that is a clean partial result (only per-path IO-error reports,
+ * explicit target readable) never reaches here (see {@link runRipgrep}).
  */
 function classifyRunFailure(toolName: string, exitCode: number, stderrText: string, stderrTruncated: boolean): SearchError {
   const stderr = stderrExcerpt(stderrText, stderrTruncated)
-  if (/regex parse error|error parsing glob/i.test(stderr)) {
+  if (isPatternRejection(stderrText)) {
     return new SearchError(`${toolName} pattern rejected by ripgrep: ${stderr}`, 'SEARCH_INVALID_PATTERN')
   }
   return new SearchError(`${toolName} search failed (exit ${exitCode})${stderr.length > 0 ? `: ${stderr}` : ''}`, 'SEARCH_FAILED')
@@ -171,8 +251,13 @@ function completeStdout(toolName: string, stdout: SubprocessOutputRead, rawOutpu
  * spill path, and truncated stdout fails as `SEARCH_RAW_OUTPUT_OVERFLOW`.
  *
  * Exit semantics are tool-owned: exit 0 is success with results, exit 1 is
- * success with zero results (`noMatches`), anything else throws a
- * {@link SearchError} (abort/timeout → `SEARCH_ABORTED`, invalid pattern →
+ * success with zero results (`noMatches`). Exit 2 is a partial success only
+ * when the retained stderr holds per-path IO-error reports and nothing else,
+ * and the explicit `targetPath` (when given) is not itself unreadable — then
+ * the run returns everything it found plus an `unreadablePathsNote`. Every
+ * other exit 2 (an unreadable explicit target, a fatal or mixed diagnostic,
+ * unrecognized stderr) and every other nonzero exit throw a {@link SearchError}
+ * (abort/timeout → `SEARCH_ABORTED`, classic invalid-pattern wording →
  * `SEARCH_INVALID_PATTERN`, the rest → `SEARCH_FAILED` /
  * `SEARCH_RAW_OUTPUT_OVERFLOW`). Both launch-time failure domains are
  * classified: a synchronous throw at spawn CREATION (a NUL in argv, an abort
@@ -189,7 +274,10 @@ function completeStdout(toolName: string, stdout: SubprocessOutputRead, rawOutpu
  * @param rawOutputMaxBytes - cap on the complete raw stdout the tool will parse.
  * @param graceMs - the seam's terminate-escalation grace period.
  * @param stderrMaxBytes - cap on the retained stderr diagnostic tail.
- * @returns the complete stdout, the zero-result flag, and the resolved workdir.
+ * @param targetPath - the model's explicit `path` argument when given; an IO
+ *   error for this exact target is a failure, not a partial result.
+ * @returns the complete stdout, the zero-result flag, the resolved workdir,
+ *   and the partial-result note when ripgrep exited 2 on unreadable paths.
  */
 export async function runRipgrep(
   ctx: Context,
@@ -199,6 +287,7 @@ export async function runRipgrep(
   rawOutputMaxBytes: number,
   graceMs: number,
   stderrMaxBytes: number,
+  targetPath?: string,
 ): Promise<RipgrepRun> {
   if (exec.signal.aborted) {
     throw new SearchError(`${toolName} was aborted before completion (tool timeout or caller cancellation)`, 'SEARCH_ABORTED')
@@ -250,6 +339,14 @@ export async function runRipgrep(
   }
   if (outcome.signal !== null || outcome.exitCode === null) {
     throw new SearchError(`${toolName} search command was killed by signal ${outcome.signal ?? '(unknown)'}`, 'SEARCH_FAILED')
+  }
+  if (outcome.exitCode === 2 && hasUnreadablePathEvidence(stderr.text) && !isExplicitTargetUnreadable(stderr.text, targetPath)) {
+    // Exit 2 with only per-path IO-error reports and a readable explicit
+    // target: ripgrep kept searching, so return everything it found plus the
+    // fixed note. Any other exit 2 is a failure. Lossy stdout still fails
+    // below — a silently-partial stream is not a result.
+    const text = completeStdout(toolName, stdout, rawOutputMaxBytes)
+    return { stdout: text, noMatches: false, workdir, unreadablePathsNote: UNREADABLE_PATHS_NOTE }
   }
   if (outcome.exitCode !== 0 && outcome.exitCode !== 1) {
     throw classifyRunFailure(toolName, outcome.exitCode, stderr.text, stderr.lossy)

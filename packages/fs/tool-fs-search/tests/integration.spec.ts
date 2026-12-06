@@ -14,7 +14,7 @@ import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, rmdir, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -257,6 +257,31 @@ describe('search tools over the real subprocess service + the packaged rg', () =
       const result = await call('grep', { pattern: 'x', path: 'no-such-dir' })
       expect(result.isError).toBe(true)
       expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
+      expect(text(result)).toContain('no-such-dir')
+    })
+
+    it.runIf(process.platform === 'win32')('returns the matches found and notes the unreadable paths when a junction in the tree is broken', async () => {
+      // The real case: a pnpm-style node_modules junction whose target was
+      // deleted. rg reports the unreadable link on stderr, keeps searching,
+      // and exits 2 — the matches it found must survive, with a plain note.
+      const target = join(dir, 'real-target')
+      const link = join(dir, 'broken-link')
+      await mkdir(target)
+      await symlink(target, link, 'junction')
+      await rm(target, { recursive: true })
+      try {
+        const result = await call('grep', { pattern: 'alpha' }, agent())
+        expect(result.isError).toBe(false)
+        const output = text(result)
+        expect(output).toContain('Found 3 matches')
+        expect(output).toContain(join('src', 'alpha.ts'))
+        expect(output).toContain('Note: ripgrep could not read some paths')
+      } finally {
+        // rm() with force skips a broken junction: lstat reports ENOENT while
+        // readdir still lists it, so the temp dir stays non-empty. rmdir()
+        // removes the reparse point itself.
+        await rmdir(link)
+      }
     })
   })
 

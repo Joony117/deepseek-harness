@@ -590,12 +590,69 @@ describe('exit semantics and failure classification', () => {
     expect(result.error).toMatchObject({ info: { code: 'SEARCH_INVALID_PATTERN' } })
   })
 
-  it('other nonzero exits are SEARCH_FAILED carrying the stderr excerpt', async () => {
+  it('a pattern rejection worded outside the classic parse-error wording still fails', async () => {
+    // Measured on the packaged rg 1.18.0: pattern a\nb exits 2 with this
+    // stderr — no 'regex parse error' in it. A bad pattern must fail, never
+    // masquerade as an unreadable-path partial result.
     const { ctx, subprocess } = await setup()
-    subprocess.handler = () => runResult('', { exitCode: 2, stderr: { text: 'rg: missing.dir: IO error: no such file or directory' } })
-    const result = await call(ctx, 'grep', { pattern: 'x', path: 'missing.dir' })
+    subprocess.handler = () => runResult('', {
+      exitCode: 2,
+      stderr: { text: 'rg: the literal "\\n" is not allowed in a regex\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched.\n' },
+    })
+    const result = await call(ctx, 'grep', { pattern: 'a\\nb' })
+    expect(result.isError).toBe(true)
     expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
-    expect(text(result)).toContain('IO error')
+  })
+
+  it('an exit-2 path error returns the results found and notes the unreadable paths', async () => {
+    const { ctx, subprocess } = await setup()
+    subprocess.handler = () => runResult(`${matchLine('a.ts', 1, 'hit')}\n`, {
+      exitCode: 2,
+      stderr: { text: 'rg: tree\\missing.dir: The system cannot find the path specified. (os error 3)\nrg: tree\\other.dir: Access is denied. (os error 5)' },
+    })
+    const result = await call(ctx, 'grep', { pattern: 'x', path: 'tree' })
+    expect(result.isError).toBe(false)
+    const output = text(result)
+    expect(output).toContain('Found 1 match')
+    expect(output).toContain('could not read some paths')
+  })
+
+  it('an exit-2 run without per-path IO-error stderr fails', async () => {
+    // Exit 2 with no path-error evidence — empty or unrecognized stderr — is a
+    // failure, never a partial result: the note claims unreadable paths, and
+    // nothing here proves any.
+    const { ctx, subprocess } = await setup()
+    subprocess.handler = () => runResult('', { exitCode: 2 })
+    const result = await call(ctx, 'grep', { pattern: 'x' })
+    expect(result.isError).toBe(true)
+    expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
+    expect(text(result)).toContain('exit 2')
+  })
+
+  it('a path-shaped stderr line does not outvote another diagnostic', async () => {
+    // One per-path IO line plus a fatal diagnostic must not read as a partial
+    // success: the path line cannot prove the search completed past the fatal.
+    const { ctx, subprocess } = await setup()
+    subprocess.handler = () => runResult('', {
+      exitCode: 2,
+      stderr: { text: 'rg: a.dir: Access is denied. (os error 5)\nrg: regex parse error:\n    (\nerror: unclosed group' },
+    })
+    const result = await call(ctx, 'grep', { pattern: '(' })
+    expect(result.isError).toBe(true)
+    expect(result.error).toMatchObject({ info: { code: 'SEARCH_INVALID_PATTERN' } })
+  })
+
+  it('an exit-2 glob lists the paths found and notes the unreadable paths', async () => {
+    const { ctx, subprocess } = await setup()
+    subprocess.handler = () => runResult('a.ts\n', {
+      exitCode: 2,
+      stderr: { text: 'rg: broken-link: The system cannot find the path specified. (os error 3)' },
+    })
+    const result = await call(ctx, 'glob', { pattern: '*' })
+    expect(result.isError).toBe(false)
+    const output = text(result)
+    expect(output).toContain('a.ts')
+    expect(output).toContain('could not read some paths')
   })
 
   it('a nonzero exit with EMPTY stderr still reports the exit code', async () => {
@@ -606,14 +663,18 @@ describe('exit semantics and failure classification', () => {
     expect(text(result)).toContain('exit 3')
   })
 
-  it('truncated stderr gains a truncation note and stderr.spillPath is never read', async () => {
+  it('a lossy stderr tail starting mid-line still returns the partial result and the warning', async () => {
+    // The retained tail can begin mid-line; a cut fragment still ends in
+    // "(os error N)", so the partial result survives. stderr.spillPath is
+    // never read.
     const { ctx, subprocess } = await setup()
     subprocess.handler = () => runResult('', {
       exitCode: 2,
-      stderr: { text: 'tail of diagnostics', lossy: true, spillPath: '/does/not/exist-and-never-read' },
+      stderr: { text: 'b.dir: The system cannot find the path specified. (os error 3)\nrg: c.dir: Access is denied. (os error 5)', lossy: true, spillPath: '/does/not/exist-and-never-read' },
     })
     const result = await call(ctx, 'grep', { pattern: 'x' })
-    expect(text(result)).toContain('tail of diagnostics [stderr truncated]')
+    expect(result.isError).toBe(false)
+    expect(text(result)).toContain('could not read some paths')
   })
 
   it('a signal kill (not timeout, not abort) is SEARCH_FAILED', async () => {
