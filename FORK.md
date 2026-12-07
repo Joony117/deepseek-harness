@@ -10,7 +10,7 @@ earlier moves (rc.1 cutover, rc.3 rebase, review rounds) lives in the tracker
 | Working branch | `codex/harness` — all local work lives here |
 | Fork base | tag `dsh-v0.2.2-rc.5` (`9c2670d3bce5275e0d1610272958121af87787bb`) |
 | Previous base | tag `dsh-v0.2.0-rc.2` (`639ed015397290b3745d163aafe02ffee4aa3f84`), branch `codex/harness-0.2.0-rc.2` (`ec401d9ab0`: `0cf41bd1cf` plus this rule change) |
-| Rollback | branch `codex/harness-0.2.0-rc.2` + the pre-swap `~/.dsh` robocopy backup `E:\staging-lq-ki7n\backups\swap-20261121-020839\dsh` (rc.5 swap, 2026-11-21); `pwsh -File E:\Qwen3.8_27b\tools\fork-upgrade\p6-swap.ps1 -Rollback -Stamp 20261121-020839` |
+| Rollback | branch `codex/harness-0.2.0-rc.2` (note: the 2026-11-21 `~/.dsh` robocopy backup `E:\staging-lq-ki7n` was removed on 2026-12-07; see `lq-438r`) |
 | Upstream default branch | `master` (**not** `main`) |
 | `origin` | `https://github.com/deepseek-ai/deepseek-harness.git` — upstream; push URL locally set to `DISABLED-push-to-upstream-forbidden` |
 | `fork` | `https://github.com/Joony117/deepseek-harness.git` — the owner's personal fork; the only push target |
@@ -148,7 +148,7 @@ vitest's `Errors  N error` summary line, `Worker exited unexpectedly`, `EAGAIN`,
 - Every `file://` or packaged W plugin's `@deepseek-ai/dsh*` peer range admits the new version.
 - Every W plugin test passes on the staged tree. Tests that import live F by absolute path
   (`plugins/repo-tools`, `plugins/evidence-control`) run from a staged copy with that prefix
-  rewritten (W `.agent-results/lq-ki7n/staged-plugin-tests.ps1`); a strict boot alone does not
+  rewritten (W `tools/fork-upgrade/staged-plugin-tests.ps1`); a strict boot alone does not
   exercise a tool call.
 
 Closed at 0.2.2-rc.5 (2026-11-21): W's section4 plugins (`repo-tools`, `evidence-control`) used
@@ -159,7 +159,7 @@ calls through it (prepare, dispatch, complete) and checks at startup that `ctx.t
 `tool-format-recovery` had an exact `dsh-llm` peer pin, which the 0.2.2 compatibility check refuses;
 its range now names both releases (Bead lq-k6wb). A plugin W owns pins exact releases, never a
 caret on 0.x. No swap gate loads the bench overlays, so at the next rebase run W
-`.agent-results/lq-k6wb/bench-preflight.mjs` (the new tree's own startup preflight over the bench
+`tools/fork-upgrade/bench-preflight.mjs` (the new tree's own startup preflight over the bench
 patch files) on the staged tree; every refused pin is listed there.
 
 **5. Dry run on a copy of `~/.dsh`** (owner go; never open credentials). Snapshot order as
