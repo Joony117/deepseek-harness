@@ -11,18 +11,25 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SessionDeleteFailure, WorkspaceBrowserProps } from '../contract/slots.ts'
 import css from './WorkspaceBrowser.module.css'
 
-/** The confirmed bulk delete's targets: ids in selection order and their row titles. */
+/** One bulk delete target: the session id and the title its row displays. */
+export interface BulkDeleteTarget {
+  id: SessionId
+  title: string
+}
+
+/** The confirmed bulk delete's targets, in selection order. */
 export interface BulkDeleteRequest {
-  ids: readonly SessionId[]
-  titles: readonly string[]
+  targets: readonly BulkDeleteTarget[]
 }
 
 /** Titles the description previews before the "and N more" suffix. */
 const TITLE_PREVIEW = 3
 
 /**
- * The bulk delete dialog: one confirmation for the whole selection. Refusals
- * stay listed until a retry succeeds or the operator closes the dialog.
+ * The bulk delete dialog: one confirmation for the whole selection. After a
+ * partially failed pass only the refused targets remain for retry, and each
+ * error names its session so the list stays readable. Refusals stay listed
+ * until a retry succeeds or the operator closes the dialog.
  * @param props - The pending request, the delete hop, the close callback, and the locale seat.
  * @returns the open dialog.
  */
@@ -32,6 +39,7 @@ export function BulkDeleteSessionsDialog({ request, deleteSession, onClose, t }:
   onClose: () => void
   t: WorkspaceBrowserProps['t']
 }) {
+  const [targets, setTargets] = useState(request.targets)
   const [deleting, setDeleting] = useState(false)
   const [errors, setErrors] = useState<readonly string[]>([])
   const close = () => { if (!deleting) onClose() }
@@ -39,23 +47,30 @@ export function BulkDeleteSessionsDialog({ request, deleteSession, onClose, t }:
     setDeleting(true)
     setErrors([])
     void (async () => {
+      const failed: BulkDeleteTarget[] = []
       const failures: string[] = []
-      for (const sessionId of request.ids) {
+      for (const target of targets) {
         try {
-          const failure = await deleteSession(sessionId)
+          const failure = await deleteSession(target.id)
           // The Host sends one generic sentence for every refusal; its code is what tells them apart.
-          if (failure !== undefined) failures.push(failure.reason === undefined ? failure.message : t(`delete.reason.${failure.reason}`))
+          if (failure !== undefined) {
+            const reason = failure.reason === undefined ? failure.message : t(`delete.reason.${failure.reason}`)
+            failed.push(target)
+            failures.push(t('bulk.delete.error', { title: target.title, reason }))
+          }
         } catch (reason: unknown) {
-          failures.push(reason instanceof Error ? reason.message : String(reason))
+          failed.push(target)
+          failures.push(t('bulk.delete.error', { title: target.title, reason: reason instanceof Error ? reason.message : String(reason) }))
         }
       }
       setDeleting(false)
       setErrors(failures)
+      setTargets(failed)
       if (failures.length === 0) onClose()
     })()
   }
-  const previewTitles = request.titles.slice(0, TITLE_PREVIEW)
-  const moreCount = request.titles.length - previewTitles.length
+  const previewTitles = targets.slice(0, TITLE_PREVIEW).map(target => target.title)
+  const moreCount = targets.length - previewTitles.length
   const names = moreCount > 0
     ? `${previewTitles.join(', ')} ${t('bulk.delete.more', { n: moreCount })}`
     : previewTitles.join(', ')
@@ -64,7 +79,7 @@ export function BulkDeleteSessionsDialog({ request, deleteSession, onClose, t }:
       open
       onClose={close}
       closeLabel={t('close')}
-      title={t(request.ids.length === 1 ? 'bulk.delete.title.one' : 'bulk.delete.title.other', { n: request.ids.length })}
+      title={t(targets.length === 1 ? 'bulk.delete.title.one' : 'bulk.delete.title.other', { n: targets.length })}
       description={t('bulk.delete.desc', { names })}
       footer={(
         <>

@@ -598,6 +598,26 @@ describe('RowActionToast', () => {
       translate('toast.bulkArchiveSkipped.other', { n: 3 }))
   })
 
+  it.each([t, tEn])('reports bulk archive failures with the singular or plural line', async (translate) => {
+    const { notify } = await toastSurface(undefined, translate)
+    notify({ kind: 'bulkArchiveFailed', count: 1 })
+    expect(screen.getByRole('alert').textContent).toBe(
+      translate('toast.bulkArchiveFailed.one', { n: 1 }))
+    notify({ kind: 'bulkArchiveFailed', count: 3 })
+    expect(screen.getByRole('alert').textContent).toBe(
+      translate('toast.bulkArchiveFailed.other', { n: 3 }))
+  })
+
+  it.each([t, tEn])('reports bulk unarchive failures with the singular or plural line', async (translate) => {
+    const { notify } = await toastSurface(undefined, translate)
+    notify({ kind: 'bulkUnarchiveFailed', count: 1 })
+    expect(screen.getByRole('alert').textContent).toBe(
+      translate('toast.bulkUnarchiveFailed.one', { n: 1 }))
+    notify({ kind: 'bulkUnarchiveFailed', count: 3 })
+    expect(screen.getByRole('alert').textContent).toBe(
+      translate('toast.bulkUnarchiveFailed.other', { n: 3 }))
+  })
+
   it.each([t, tEn])('replaces other notices with plain shortcut fork failures and only keeps the latest', async (translate) => {
     const { dismissToast, notify } = await toastSurface(undefined, translate)
     vi.useFakeTimers()

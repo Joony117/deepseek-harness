@@ -348,6 +348,7 @@ describe('ui-workspace apply', () => {
     expect(b.slots.entries('workspace.toast').map(row => row.options.key)).toEqual([
       'sessionIdCopied', 'sessionIdCopyFailed', 'pinFailed', 'unpinFailed', 'archivedNotOpenable',
       'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'forkRequiresOpen', 'bulkArchiveSkipped',
+      'bulkArchiveFailed', 'bulkUnarchiveFailed',
       'archived', 'stoppedAndArchived',
     ])
     for (const registration of b.slots.entries('workspace.toast')) {
@@ -574,7 +575,7 @@ describe('ui-workspace apply', () => {
     expect(toast.hooks.toast.getSnapshot()).toBeNull()
   })
 
-  it('bulk archive skips running sessions, logs other failures, and reports the skip count once', async () => {
+  it('bulk archive skips running sessions, logs other failures, and reports each count once', async () => {
     const b = await bench()
     declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
     await b.ctx.plugin({ inject: [...inject], apply }).await()
@@ -598,8 +599,49 @@ describe('ui-workspace apply', () => {
     } finally {
       warn.mockRestore()
     }
-    // The running refusal reports through one toast carrying its count.
-    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkArchiveSkipped', count: 1, seq: 1 })
+    // The running refusal reports first (seq 1); the unexpected failure lands
+    // last and keeps the visible slot (seq 2).
+    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkArchiveFailed', count: 1, seq: 2 })
+  })
+
+  it('bulk archive reports unexpected failures alone when nothing refuses as running', async () => {
+    const b = await bench()
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const archiveSession = vi.spyOn(b.ctx.uiWorkspace, 'archiveSession')
+      .mockRejectedValueOnce(new Error('disk exploded'))
+      .mockRejectedValueOnce(new Error('disk exploded again'))
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await browser.archiveSessions([sid('one'), sid('two')])
+    } finally {
+      warn.mockRestore()
+    }
+    expect(archiveSession.mock.calls).toEqual([['one'], ['two']])
+    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkArchiveFailed', count: 2, seq: 1 })
+  })
+
+  it('bulk unarchive reports every refusal as one counted toast', async () => {
+    const b = await bench()
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const failure = new Error('gone')
+    const unarchiveSession = vi.spyOn(b.ctx.uiWorkspace, 'unarchiveSession')
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(undefined)
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await browser.unarchiveSessions([sid('one'), sid('two')])
+      expect(unarchiveSession.mock.calls).toEqual([['one'], ['two']])
+      expect(warn).toHaveBeenCalledWith('session unarchive rejected:', failure)
+    } finally {
+      warn.mockRestore()
+    }
+    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkUnarchiveFailed', count: 1, seq: 1 })
   })
 
   it('turns the Host\'s running-work refusal into the stop-and-archive confirmation, which archives with stopActivity', async () => {
@@ -1110,32 +1152,54 @@ describe('the /clear command contribution (fork)', () => {
     onTestFinished(() => b.ctx.fiber.dispose())
     const double = commandUiDouble()
     b.ctx.provide('commandUi', double.service)
+    b.setWorkspaces(workspaceState([workspace('alpha', ['one'])]))
     await b.ctx.plugin({ inject: [...inject], apply }).await()
     expect(double.contributions.map(contribution => contribution.name)).toEqual(['clear'])
     const clear = double.contributions[0]!
     expect(clear.label?.()).toBe('清空对话')
     expect(clear.description?.()).toBe('在当前工作区打开一个新的空白会话')
-    // Subagent history never offers the command; an ordinary session does.
-    expect(clear.available({ sessionId: sid('one') } as never)).toBe(true)
-    vi.spyOn(b.ctx.sessions, 'subagentAddress').mockReturnValue({ parentSessionId: sid('parent') } as never)
-    expect(clear.available({ sessionId: sid('one') } as never)).toBe(false)
+    // Subagent history never offers the command; a session inside a Workspace
+    // does; a session outside every Workspace never does.
+    expect(clear.available({ sessionId: sid('one') })).toBe(true)
+    expect(clear.available({ sessionId: sid('loose') })).toBe(false)
+    vi.spyOn(b.ctx.sessions, 'subagentAddress').mockReturnValue({ parentSessionId: sid('parent'), childSessionId: sid('child'), mode: 'unknown' })
+    expect(clear.available({ sessionId: sid('one') })).toBe(false)
     await b.ctx.fiber.dispose()
     expect(double.dispose).toHaveBeenCalledOnce()
   })
 
-  it('clears by opening a replaced blank session in the invoking session\'s workspace', async () => {
+  it('clears a blank invoker by replacing the workspace draft', async () => {
     const b = await bench('static')
     onTestFinished(() => b.ctx.fiber.dispose())
     const double = commandUiDouble()
     b.ctx.provide('commandUi', double.service)
-    b.setWorkspaces(workspaceState([workspace('alpha', ['one', 'two']), workspace('beta', ['three'])]))
+    b.setWorkspaces(workspaceState([workspace('alpha', ['blank', 'two']), workspace('beta', ['three'])]))
+    b.setSessions(sessionState([{ ...summary('blank', 1), blank: true }, summary('two', 2)]))
     await b.ctx.plugin({ inject: [...inject], apply }).await()
     const startSession = vi.spyOn(b.ctx.uiWorkspace, 'startSession').mockImplementation(() => {})
     const { ui } = double.contributions[0]!
     expect(ui.kind).toBe('action')
     const action = ui as ActionSpec
-    action.run({ sessionId: sid('two') } as never)
+    action.run({ sessionId: sid('blank') })
     expect(startSession).toHaveBeenCalledExactlyOnceWith('alpha' as WorkspaceId, { whenDraftExists: 'replace' })
+  })
+
+  it('clears a real invoker without erasing another session\'s unsent draft', async () => {
+    const b = await bench('static')
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const double = commandUiDouble()
+    b.ctx.provide('commandUi', double.service)
+    b.setWorkspaces(workspaceState([workspace('alpha', ['one', 'two']), workspace('beta', ['three'])]))
+    b.setSessions(sessionState([summary('one', 2), summary('two', 1)]))
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const startSession = vi.spyOn(b.ctx.uiWorkspace, 'startSession').mockImplementation(() => {})
+    const { ui } = double.contributions[0]!
+    expect(ui.kind).toBe('action')
+    const action = ui as ActionSpec
+    action.run({ sessionId: sid('two') })
+    // No whenDraftExists option: the default keeps any unsent draft in the
+    // Workspace's blank session instead of erasing it.
+    expect(startSession).toHaveBeenCalledExactlyOnceWith('alpha' as WorkspaceId)
   })
 
   it('stays unregistered when the peer cannot create sessions', async () => {

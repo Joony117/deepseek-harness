@@ -360,22 +360,30 @@ export function apply(ctx: Context): void {
   }), 'workspace: delete menu action')
   // Fork: `/clear` clears the active conversation by switching to a new
   // blank session in the invoking session's workspace. Only peers that can
-  // create sessions see it; subagent sessions never offer it.
+  // create sessions see it; subagent sessions and sessions outside every
+  // Workspace never offer it.
   ctx.inject(['commandUi'], (scope: Context) => {
-    scope.effect(() => scope.remoteAccess.whenAccess('session/create', () => scope.commandUi.register({
+    scope.remoteAccess.whenAccess('session/create', () => scope.commandUi.register({
       name: 'clear',
       label: () => ctx.locale.bind(NS)('command.clear'),
       description: () => ctx.locale.bind(NS)('command.clearDescription'),
-      available: session => sessions.subagentAddress(session.sessionId) === undefined,
+      available: session => sessions.subagentAddress(session.sessionId) === undefined
+        && workspaces.list.getSnapshot().items.some(item => item.sessionIds.includes(session.sessionId)),
       ui: {
         kind: 'action',
         run: (session) => {
           const workspaceId = workspaces.list.getSnapshot().items
             .find(item => item.sessionIds.includes(session.sessionId))?.workspaceId
-          uiWorkspace.startSession(workspaceId, { whenDraftExists: 'replace' })
+          // A blank invoker replaces its own draft; a real session keeps any
+          // unsent draft in the Workspace's blank instead of erasing it.
+          if (sessions.list.getSnapshot().byId[session.sessionId]?.blank === true) {
+            uiWorkspace.startSession(workspaceId, { whenDraftExists: 'replace' })
+          } else {
+            uiWorkspace.startSession(workspaceId)
+          }
         },
       },
-    })), 'ui-workspace: /clear access gate')
+    }))
   })
   const browserInjected = (): WorkspaceBrowserInjected => ({
     settleWorkspaceAction: () => { workspaceActionRequest.set(null) },
@@ -394,18 +402,37 @@ export function apply(ctx: Context): void {
     },
     unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
     // Bulk archive: running sessions refuse (WorkspaceArchiveError) and are
-    // skipped; the skipped count reports through one toast, other failures log.
+    // skipped; every other failure is counted. Each count reports as one toast,
+    // with the unexpected failures last so they keep the visible slot.
     archiveSessions: async (sessionIds) => {
       let skipped = 0
+      let failed = 0
       for (const sessionId of sessionIds) {
         try {
           await uiWorkspace.archiveSession(sessionId)
         } catch (reason: unknown) {
-          if (activeSessionRefusal(reason) === undefined) console.warn('session archive rejected:', reason)
-          else skipped += 1
+          if (activeSessionRefusal(reason) === undefined) {
+            console.warn('session archive rejected:', reason)
+            failed += 1
+          } else skipped += 1
         }
       }
       if (skipped > 0) notify({ kind: 'bulkArchiveSkipped', count: skipped })
+      if (failed > 0) notify({ kind: 'bulkArchiveFailed', count: failed })
+    },
+    // Bulk unarchive: archived sessions cannot be running, so every refusal
+    // is a real failure; the count reports as one toast.
+    unarchiveSessions: async (sessionIds) => {
+      let failed = 0
+      for (const sessionId of sessionIds) {
+        try {
+          await uiWorkspace.unarchiveSession(sessionId)
+        } catch (reason: unknown) {
+          console.warn('session unarchive rejected:', reason)
+          failed += 1
+        }
+      }
+      if (failed > 0) notify({ kind: 'bulkUnarchiveFailed', count: failed })
     },
     deleteSession,
     createWorkspace: input => workspaces.create(input),

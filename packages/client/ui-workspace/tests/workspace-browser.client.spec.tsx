@@ -149,6 +149,7 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     deleteWorkspace: vi.fn(async () => {}),
     unarchiveSession: vi.fn(async () => {}),
     archiveSessions: vi.fn(async () => {}),
+    unarchiveSessions: vi.fn(async () => {}),
     deleteSession: vi.fn(async () => undefined),
     insertWorkspaceBefore: vi.fn(async () => {}),
     createWorkspace: vi.fn(async () => workspace('created', [])),
@@ -2914,6 +2915,38 @@ describe('multiselect bulk actions (fork)', () => {
     expect(row('s3').getAttribute('aria-selected')).toBe('false')
   })
 
+  it('keeps the blank New Session row out of the multiselect', () => {
+    const open = vi.fn()
+    mountTree(['blank', 's1', 's2'], {
+      open,
+      useSessions: hook(sessionState([summary('blank', 1, { blank: true }), summary('s1', 2), summary('s2', 1)], { main: sid('blank') })),
+    })
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    // The blank row offers no selection handler: a modifier click falls back
+    // to opening it, which also ends the pending selection.
+    fireEvent.click(screen.getByText('新会话').closest('[role="treeitem"]') as HTMLElement, { ctrlKey: true })
+    expect(open).toHaveBeenCalledWith(sid('blank'))
+    expect(screen.queryByRole('toolbar')).toBeNull()
+  })
+
+  it('never ranges the blank main session into a Shift selection', () => {
+    mountTree(['blank', 's1', 's2'], {
+      useSessions: hook(sessionState([summary('blank', 1, { blank: true }), summary('s1', 2), summary('s2', 1)], { main: sid('blank') })),
+    })
+    // With no clicked row the anchor falls back to the main session; a blank
+    // anchor sits outside every range, so only the clicked row joins.
+    fireEvent.click(row('s2'), { shiftKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    expect(row('s1').getAttribute('aria-selected')).toBe('false')
+    expect(row('s2').getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('marks the session tree as multi-selectable for assistive technology', () => {
+    mountTree(['s1'])
+    expect(screen.getByRole('tree').getAttribute('aria-multiselectable')).toBe('true')
+  })
+
   it('opens the session and clears the selection on a plain click', () => {
     const open = vi.fn()
     mountTree(['s1', 's2'], { open })
@@ -2934,22 +2967,36 @@ describe('multiselect bulk actions (fork)', () => {
     expect(screen.queryByRole('toolbar')).toBeNull()
   })
 
-  it('hides the bulk bar while searching and restores it when the query empties', async () => {
-    vi.useFakeTimers()
+  it('leaves the selection alone when a closer handler consumed Escape', () => {
+    // A modal or input handler that preventDefaults Escape runs before the
+    // window listener; the selection must survive that consumed press.
+    const swallow = (event: KeyboardEvent): void => { event.preventDefault() }
+    window.addEventListener('keydown', swallow)
     try {
-      mountTree(['s1', 's2'])
+      mountTree(['s1'])
       fireEvent.click(row('s1'), { ctrlKey: true })
       expect(screen.queryByRole('toolbar')).toBeTruthy()
-      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
-      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
-      fireEvent.change(input, { target: { value: 's' } })
-      expect(screen.queryByRole('toolbar')).toBeNull()
-      await act(async () => { await vi.advanceTimersByTimeAsync(300) })
-      fireEvent.change(input, { target: { value: '' } })
+      fireEvent.keyDown(window, { key: 'Escape' })
       expect(screen.queryByRole('toolbar')).toBeTruthy()
     } finally {
-      vi.useRealTimers()
+      window.removeEventListener('keydown', swallow)
     }
+  })
+
+  it('swaps the section header for the bulk bar while rows are selected', () => {
+    mountTree(['s1', 's2'])
+    // Without a selection the header carries search and the section controls.
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    expect(screen.getByRole('button', { name: '搜索会话' })).toBeTruthy()
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    // The bulk bar takes the header's exact seat: one header marker, no list shift.
+    expect(bar().textContent).toContain('已选 1 个')
+    expect(document.querySelectorAll('[data-sidebar-workspace-header]')).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: '搜索会话' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '清除选择' }))
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    expect(screen.getByRole('button', { name: '搜索会话' })).toBeTruthy()
+    expect(document.querySelectorAll('[data-sidebar-workspace-header]')).toHaveLength(1)
   })
 
   it('archives the whole selection through the injected bulk hop', () => {
@@ -2959,6 +3006,19 @@ describe('multiselect bulk actions (fork)', () => {
     fireEvent.click(row('s2'), { ctrlKey: true })
     fireEvent.click(screen.getByRole('button', { name: '归档会话' }))
     expect(archiveSessions).toHaveBeenCalledWith([sid('s1'), sid('s2')])
+  })
+
+  it('disables the bulk actions while the archive pass runs and clears the selection after it', async () => {
+    let release: (() => void) | undefined
+    const archiveSessions = vi.fn(() => new Promise<void>((resolve) => { release = resolve }))
+    mountTree(['s1', 's2'], { archiveSessions })
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    fireEvent.click(row('s2'), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '归档会话' }))
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '归档会话' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '删除' }).disabled).toBe(true)
+    act(() => { release?.() })
+    await waitFor(() => { expect(screen.queryByRole('toolbar')).toBeNull() })
   })
 
   it('offers unarchive under the only-archived filter and for an all-archived selection', () => {
@@ -3037,6 +3097,27 @@ describe('multiselect bulk actions (fork)', () => {
     expect(screen.queryByRole('toolbar')).toBeNull()
   })
 
+  it('prunes selected rows when their group collapses', () => {
+    mountTree(['s1', 's2'])
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    // The group header toggles the subtree; its rows hide and leave the selection.
+    fireEvent.click(screen.getByText('alpha').closest('[role="treeitem"]') as HTMLElement)
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    expect(screen.queryByText('s1')).toBeNull()
+  })
+
+  it('prunes selected overflow rows when the group folds back to the baseline', () => {
+    mountTree(['s1', 's2', 's3', 's4', 's5', 's6', 's7'])
+    fireEvent.click(screen.getByRole('button', { name: '展开其余 2 个会话' }))
+    fireEvent.click(row('s6'), { ctrlKey: true })
+    fireEvent.click(row('s7'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 2 个')
+    fireEvent.click(screen.getByRole('button', { name: '收起' }))
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    expect(screen.queryByText('s6')).toBeNull()
+  })
+
   it('confirms a bulk delete, deletes every target in order, and keeps rows until the Host removes them', async () => {
     const deleteSession = vi.fn(async () => undefined)
     mountTree(['s1', 's2', 's3', 's4'], { deleteSession })
@@ -3065,6 +3146,17 @@ describe('multiselect bulk actions (fork)', () => {
     expect(deleteSession).toHaveBeenCalledExactlyOnceWith(sid('solo'))
   })
 
+  it('previews each row title from the summary, not a host fallback', () => {
+    mountTree(['s1'], {
+      useSessions: hook(sessionState([summary('s1', 1, { title: 'First', displayTitle: 'Host Fallback' })])),
+    })
+    fireEvent.click(screen.getByText('First').closest('[role="treeitem"]') as HTMLElement, { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.textContent).toContain('First')
+    expect(dialog.textContent).not.toContain('Host Fallback')
+  })
+
   it('keeps the dialog open and lists refusals until a retry succeeds', async () => {
     const deleteSession = vi.fn()
       .mockResolvedValueOnce({ reason: 'running', message: 'generic host sentence' })
@@ -3076,7 +3168,7 @@ describe('multiselect bulk actions (fork)', () => {
     fireEvent.click(screen.getByRole('button', { name: '删除' }))
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     await waitFor(() => {
-      expect(screen.getByRole('alert').textContent).toBe('该会话正在运行，请先停止后再删除。 disk exploded plain failure')
+      expect(screen.getByRole('alert').textContent).toBe('"s1"：该会话正在运行，请先停止后再删除。 "s2"：disk exploded "s3"：plain failure')
     })
     expect(screen.getByRole('dialog')).toBeTruthy()
     expect(row('s1')).toBeTruthy()
@@ -3087,13 +3179,13 @@ describe('multiselect bulk actions (fork)', () => {
 
   it('ignores close requests while the delete pass is in flight', async () => {
     let release: (() => void) | undefined
-    const deleteSession = vi.fn(() => new Promise<undefined>((resolve) => { release = () => resolve(undefined) }))
+    const deleteSession = vi.fn(() => new Promise<undefined>((resolve) => { release = () => { resolve(undefined) } }))
     mountTree(['s1'], { deleteSession })
     fireEvent.click(row('s1'), { ctrlKey: true })
     fireEvent.click(screen.getByRole('button', { name: '删除' }))
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     expect(screen.getByRole('status').textContent).toBe('正在删除会话…')
-    expect((screen.getByRole('button', { name: '删除会话' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '删除会话' }).disabled).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
     expect(screen.getByRole('dialog')).toBeTruthy()
     act(() => { release?.() })
@@ -3114,12 +3206,12 @@ describe('multiselect bulk actions (fork)', () => {
     expect(row('s4').getAttribute('aria-selected')).toBe('false')
   })
 
-  it('unarchives every selected session when unarchiveMode is active', async () => {
+  it('unarchives the whole selection through the injected bulk hop', async () => {
     withFilter('only')
-    const unarchiveSession = vi.fn(async () => {})
+    const unarchiveSessions = vi.fn(async () => {})
     const archiveSessions = vi.fn(async () => {})
     mountTree(['g1', 'g2'], {
-      unarchiveSession,
+      unarchiveSessions,
       archiveSessions,
       useSessions: hook(sessionState([summary('g1', 2), summary('g2', 1)])),
       useWorkspaces: hook(workspaceState([workspace('alpha', ['g1', 'g2'])], [sid('g1'), sid('g2')])),
@@ -3127,10 +3219,9 @@ describe('multiselect bulk actions (fork)', () => {
     fireEvent.click(row('g1'), { ctrlKey: true })
     fireEvent.click(row('g2'), { ctrlKey: true })
     fireEvent.click(screen.getByRole('button', { name: '取消归档' }))
-    await waitFor(() => {
-      expect(unarchiveSession.mock.calls).toEqual([[sid('g1')], [sid('g2')]])
-    })
+    expect(unarchiveSessions).toHaveBeenCalledWith([sid('g1'), sid('g2')])
     expect(archiveSessions).not.toHaveBeenCalled()
+    await waitFor(() => { expect(screen.queryByRole('toolbar')).toBeNull() })
   })
 
   it('closes the dialog on Escape and keeps the selection for retry', () => {

@@ -300,6 +300,8 @@ type SessionTreeProps = Pick<
   selectedIdSet: ReadonlySet<SessionId>
   /** Handle a modifier click; `visibleIds` is this view's row order for range math. */
   onSelectionClick: (id: SessionId, modifiers: RowClickModifiers, visibleIds: readonly SessionId[]) => void
+  /** Report the session ids a user action just hid (group collapse, watermark shrink) so the selection can drop them. */
+  onSelectionPrune: (hiddenIds: readonly SessionId[]) => void
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -329,7 +331,7 @@ function SessionTree({
   nestWorkspaces, groupExpansion, setGroupExpanded,
   setSessionOrder, home, t,
   revealSessionId, onSessionRevealed, shortcuts,
-  selectedIdSet, onSelectionClick,
+  selectedIdSet, onSelectionClick, onSelectionPrune,
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const statuses = useSessionStatus(s => s)
@@ -492,7 +494,11 @@ function SessionTree({
     rowKeys.push(`workspace:${group.key}`)
     const childRows = group.expanded ? children.map(child => renderGroup(child, depth + 1)) : []
     const sessions = visible.rows
-    for (const node of sessions) { rowKeys.push(`session:${node.id}`); visibleSessionIds.push(node.id) }
+    for (const node of sessions) {
+      rowKeys.push(`session:${node.id}`)
+      // Blank "New Session" rows never join a Shift range.
+      if (!node.blank) visibleSessionIds.push(node.id)
+    }
     if (collapsed.hiddenCount > 0) rowKeys.push(`overflow:${group.key}`)
     const workspaceMarker = workspaceId !== undefined && workspaceDrag?.over?.id === workspaceId
       ? workspaceDrag.over.half
@@ -572,7 +578,17 @@ function SessionTree({
           home={home}
           t={t}
           onToggle={() => {
-            if (group.expanded) dropWatermarks(key => withinGroup(key, group.key))
+            if (group.expanded) {
+              // Collapsing hides the whole subtree; its rows leave the selection.
+              const hiddenIds: SessionId[] = []
+              const collect = (node: GroupNode): void => {
+                for (const session of node.sessions) hiddenIds.push(session.id)
+                for (const child of childrenByParent.get(node.key) ?? []) collect(child)
+              }
+              collect(group)
+              onSelectionPrune(hiddenIds)
+              dropWatermarks(key => withinGroup(key, group.key))
+            }
             setGroupExpanded(group.key, !group.expanded)
           }}
           onCreate={(workspaceId) => {
@@ -635,7 +651,7 @@ function SessionTree({
               home={home}
               useSessionAccess={useSessionAccess}
               multiSelected={selectedIdSet.has(node.id)}
-              onSelectionClick={(id, modifiers) => { onSelectionClick(id, modifiers, visibleSessionIds) }}
+              onSelectionClick={node.blank ? undefined : (id, modifiers) => { onSelectionClick(id, modifiers, visibleSessionIds) }}
               t={t}
             />
           )
@@ -648,6 +664,12 @@ function SessionTree({
             aria-expanded={sessionsExpanded}
             onClick={() => {
               if (sessionsExpanded) {
+                // Shrinking to the baseline hides the extra rows; they leave
+                // the selection with them.
+                const baselineIds = new Set(collapsed.rows.map(node => node.id))
+                onSelectionPrune(visible.rows
+                  .filter(node => !baselineIds.has(node.id))
+                  .map(node => node.id))
                 dropWatermarks(key => key === group.key)
                 return
               }
@@ -675,6 +697,7 @@ function SessionTree({
         className={clsx(css.list, workspaceDropAtListStart && css.listTopDropActive)}
         role="tree"
         label={t('section.sessions')}
+        ariaMultiselectable
         rowKeys={rowKeys}
         ready={list.phase === 'ready' && workspaceReady && !nativeDragActive}
         resetKey={JSON.stringify([animationResetKey, watermarkMotionKey])}
@@ -739,13 +762,15 @@ function FlatList({
   }
   const now = Date.now()
   // The row order this render exposes; the Shift range reads it for bounds.
-  const visibleIds = rows.map(row => row.id)
+  // Blank "New Session" rows never join a range.
+  const visibleIds = rows.filter(row => !row.blank).map(row => row.id)
   return (
     <HoverCardGroup className={clsx(css.treeBody, css.wide)}>
       <AnimatedRows
         className={clsx(css.list, css.flatList)}
         role="tree"
         label={t('section.sessions')}
+        ariaMultiselectable
         rowKeys={rows.length === 0 ? ['empty'] : rows.map(row => `session:${row.id}`)}
         ready={list.phase === 'ready' && workspaceReady && drag === null}
         resetKey={animationResetKey}
@@ -795,7 +820,7 @@ function FlatList({
               }}
               home={home}
               multiSelected={selectedIdSet.has(node.id)}
-              onSelectionClick={(id, modifiers) => { onSelectionClick(id, modifiers, visibleIds) }}
+              onSelectionClick={node.blank ? undefined : (id, modifiers) => { onSelectionClick(id, modifiers, visibleIds) }}
               t={t}
             />
           )
@@ -932,6 +957,7 @@ export function WorkspaceBrowser({
   insertWorkspaceBefore,
   unarchiveSession,
   archiveSessions,
+  unarchiveSessions,
   deleteSession,
   createWorkspace,
   searchSessions,
@@ -996,13 +1022,16 @@ export function WorkspaceBrowser({
   const [selectedIds, setSelectedIds] = useState<readonly SessionId[]>([])
   const [anchorId, setAnchorId] = useState<SessionId | undefined>(undefined)
   const [bulkDelete, setBulkDelete] = useState<BulkDeleteRequest | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
   const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
-  // Sessions that left the current view (deleted, or hidden by the archived
-  // filter) leave the selection with them.
+  // Sessions that left the current view (deleted, blank, or hidden by the
+  // archived filter) leave the selection with them.
   if (list.phase === 'ready' && selectedIds.length > 0) {
     const alive = selectedIds.filter((id) => {
       const session = list.byId[id]
       if (session === undefined) return false
+      /* v8 ignore next -- blank ids cannot enter the selection (blank rows offer no onSelectionClick); guards a future selection path. */
+      if (session.blank) return false
       const archived = archivedSessionIds.includes(id)
       if (archivedFilter === 'default' && archived) return false
       if (archivedFilter === 'only' && !archived) return false
@@ -1042,16 +1071,25 @@ export function WorkspaceBrowser({
       setAnchorId(clickedId)
     }
   }
+  // A group collapse or a watermark shrink hides rows behind the user's back;
+  // the tree reports exactly those ids so the selection drops them here — no
+  // effect has to mirror render state back into the parent.
+  const handleSelectionPrune = (hiddenIds: readonly SessionId[]): void => {
+    const hidden = new Set(hiddenIds)
+    setSelectedIds(current => current.filter(id => !hidden.has(id)))
+  }
   const handleRowOpen = (sessionId: SessionId): void => {
     if (selectedIds.length > 0) setSelectedIds([])
     setAnchorId(sessionId)
     guardedOpen(sessionId)
   }
-  // Escape clears the multiselect (but not while the bulk delete dialog is open).
+  // Escape clears the multiselect — not while the bulk delete dialog is open,
+  // and not when a handler closer to the key already consumed it (modals
+  // preventDefault their own Escape).
   useEffect(() => {
     if (selectedIds.length === 0) return
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && bulkDelete === null) setSelectedIds([])
+      if (event.key === 'Escape' && bulkDelete === null && !event.defaultPrevented) setSelectedIds([])
     }
     window.addEventListener('keydown', onKeyDown)
     return () => { window.removeEventListener('keydown', onKeyDown) }
@@ -1204,6 +1242,9 @@ export function WorkspaceBrowser({
       notifyArchivedNotOpenable()
       return
     }
+    // Opening a search result ends any multiselect: the revealed row becomes
+    // the single open session.
+    setSelectedIds([])
     setRevealSessionId(sessionId)
     setQuery('')
     changeSearchExpanded(false)
@@ -1304,120 +1345,168 @@ export function WorkspaceBrowser({
   }
   return (
     <div className={clsx(css.root, !wide && css.rail)}>
-      <div className={clsx(css.sectionHeader, wide && searchSpacingMotionEnabled && css.searchSpacingMotion)} data-sidebar-workspace-header="">
-        {wide && (
-          <span className={clsx(css.sectionLabel, css.wide, searchExpanded && css.sectionLabelHidden)}>
-            {groupBy === 'flat' ? t('section.sessions') : t('section.workspaces')}
+      {/* Fork: the bulk bar takes the section header's place while a selection
+          exists; the shared toolbar height keeps the list from shifting. */}
+      {wide && selectedIds.length > 0 && normalizedQuery === '' ? (
+        <div className={css.bulkBar} role="toolbar" aria-label={t('selection.aria')} data-sidebar-workspace-header="">
+          <span className={css.bulkCount}>
+            {t(selectedIds.length === 1 ? 'selection.count.one' : 'selection.count.other', { n: selectedIds.length })}
           </span>
-        )}
-        {wide && (
-          <div className={clsx(css.searchSlot, searchExpanded && css.searchSlotExpanded)}>
-            <div
-              ref={searchRoot}
-              className={clsx(css.search, searchExpanded && css.searchExpanded)}
+          {canBulkArchive && (
+            <button
+              type="button"
+              className={css.bulkButton}
+              disabled={bulkBusy}
               onClick={() => {
-                closeAddWorkspace()
-                changeSearchExpanded(true)
-                focusSearch()
+                setBulkBusy(true)
+                const operation = unarchiveMode ? unarchiveSessions(selectedIds) : archiveSessions(selectedIds)
+                void operation.finally(() => {
+                  setBulkBusy(false)
+                  setSelectedIds([])
+                })
               }}
             >
-              <Tooltip label={t('search')} shortcutKeys={searchShortcut?.keys} side="bottom" delayMs={500} disabled={searchExpanded} portal>
-                <button
-                  type="button"
-                  className={css.searchButton}
-                  aria-label={t('search.sessions.aria')}
-                  aria-keyshortcuts={searchShortcut?.aria}
-                  aria-expanded={searchExpanded}
-                  onClick={() => {
-                    requestSearch()
-                  }}
-                >
-                  <IconSearchOutlineRegular size={searchExpanded ? 11 : 14} />
-                </button>
-              </Tooltip>
-              <input
-                ref={searchInput}
-                className={css.searchInput}
-                type="text"
-                placeholder={t('search.placeholder')}
-                maxLength={SEARCH_QUERY_MAX_CODE_UNITS}
-                value={query}
-                tabIndex={searchExpanded ? 0 : -1}
-                onChange={(e) => { setQuery(sanitizeSearchQuery(e.target.value)) }}
-                onKeyDown={(e) => {
-                  if (e.key !== 'Escape') return
-                  setQuery('')
-                  changeSearchExpanded(false)
+              {unarchiveMode ? t('actions.unarchive') : t('actions.archive')}
+            </button>
+          )}
+          {canBulkDelete && (
+            <button
+              type="button"
+              className={clsx(css.bulkButton, css.bulkDeleteButton)}
+              disabled={bulkBusy}
+              onClick={() => {
+                // The dialog previews the rows' own titles, the same rule the
+                // row renderer uses.
+                const targets = selectedIds.map((id) => {
+                  const session = list.byId[id]
+                  return { id, title: session?.title?.trim() || t('session.untitled') }
+                })
+                setBulkDelete({ targets })
+              }}
+            >
+              {t('selection.delete')}
+            </button>
+          )}
+          <button type="button" className={css.clearButton} aria-label={t('selection.clear')} onClick={() => { setSelectedIds([]) }}>
+            <IconCloseFillRegular />
+          </button>
+        </div>
+      ) : (
+        <div className={clsx(css.sectionHeader, wide && searchSpacingMotionEnabled && css.searchSpacingMotion)} data-sidebar-workspace-header="">
+          {wide && (
+            <span className={clsx(css.sectionLabel, css.wide, searchExpanded && css.sectionLabelHidden)}>
+              {groupBy === 'flat' ? t('section.sessions') : t('section.workspaces')}
+            </span>
+          )}
+          {wide && (
+            <div className={clsx(css.searchSlot, searchExpanded && css.searchSlotExpanded)}>
+              <div
+                ref={searchRoot}
+                className={clsx(css.search, searchExpanded && css.searchExpanded)}
+                onClick={() => {
+                  closeAddWorkspace()
+                  changeSearchExpanded(true)
+                  focusSearch()
                 }}
-              />
-              {searchExpanded && (
-                <button
-                  type="button"
-                  className={css.clearButton}
-                  aria-label={t('search.clear')}
-                  onClick={(e) => {
-                    e.stopPropagation()
+              >
+                <Tooltip label={t('search')} shortcutKeys={searchShortcut?.keys} side="bottom" delayMs={500} disabled={searchExpanded} portal>
+                  <button
+                    type="button"
+                    className={css.searchButton}
+                    aria-label={t('search.sessions.aria')}
+                    aria-keyshortcuts={searchShortcut?.aria}
+                    aria-expanded={searchExpanded}
+                    onClick={() => {
+                      requestSearch()
+                    }}
+                  >
+                    <IconSearchOutlineRegular size={searchExpanded ? 11 : 14} />
+                  </button>
+                </Tooltip>
+                <input
+                  ref={searchInput}
+                  className={css.searchInput}
+                  type="text"
+                  placeholder={t('search.placeholder')}
+                  maxLength={SEARCH_QUERY_MAX_CODE_UNITS}
+                  value={query}
+                  tabIndex={searchExpanded ? 0 : -1}
+                  onChange={(e) => { setQuery(sanitizeSearchQuery(e.target.value)) }}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Escape') return
                     setQuery('')
                     changeSearchExpanded(false)
                   }}
-                >
-                  <IconCloseFillRegular />
-                </button>
-              )}
+                />
+                {searchExpanded && (
+                  <button
+                    type="button"
+                    className={css.clearButton}
+                    aria-label={t('search.clear')}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setQuery('')
+                      changeSearchExpanded(false)
+                    }}
+                  >
+                    <IconCloseFillRegular />
+                  </button>
+                )}
+              </div>
             </div>
+          )}
+          <div className={clsx(css.headerActions, wide && searchExpanded && css.headerActionsHidden)}>
+            {wide && (
+              <ViewOptionsMenu
+                groupBy={groupBy}
+                orderBy={orderBy}
+                archivedFilter={archivedFilter}
+                onGroupPick={actions.setGroupBy}
+                onOrderPick={(mode) => { actions.setOrderBy(mode, activeSessionOrders) }}
+                onArchivedFilterPick={actions.setArchivedFilter}
+                t={t}
+              />
+            )}
+            {/* Adding is the button's one action, so a composition with no
+                picking affordance has nothing to offer here: the region hides the
+                button rather than leaving a dead one in the header. */}
+            {directoryFlowAvailable && (
+              <Tooltip label={t('workspace.add')} shortcutKeys={addShortcut?.keys} side="bottom" delayMs={500} portal>
+                <button
+                  ref={wsPlusRef}
+                  type="button"
+                  className={css.iconButton}
+                  aria-label={t('workspace.add')}
+                  aria-keyshortcuts={addShortcut?.aria}
+                  onClick={() => {
+                    requestAddWorkspace()
+                  }}
+                >
+                  <IconProjectAddOutlineRegular size={wide ? 16 : 18} />
+                </button>
+              </Tooltip>
+            )}
           </div>
-        )}
-        <div className={clsx(css.headerActions, wide && searchExpanded && css.headerActionsHidden)}>
-          {wide && (
-            <ViewOptionsMenu
-              groupBy={groupBy}
-              orderBy={orderBy}
-              archivedFilter={archivedFilter}
-              onGroupPick={actions.setGroupBy}
-              onOrderPick={(mode) => { actions.setOrderBy(mode, activeSessionOrders) }}
-              onArchivedFilterPick={actions.setArchivedFilter}
-              t={t}
-            />
-          )}
-          {/* Adding is the button's one action, so a composition with no
-              picking affordance has nothing to offer here: the region hides the
-              button rather than leaving a dead one in the header. */}
-          {directoryFlowAvailable && (
-            <Tooltip label={t('workspace.add')} shortcutKeys={addShortcut?.keys} side="bottom" delayMs={500} portal>
-              <button
-                ref={wsPlusRef}
-                type="button"
-                className={css.iconButton}
-                aria-label={t('workspace.add')}
-                aria-keyshortcuts={addShortcut?.aria}
-                onClick={() => {
-                  requestAddWorkspace()
-                }}
-              >
-                <IconProjectAddOutlineRegular size={wide ? 16 : 18} />
-              </button>
-            </Tooltip>
-          )}
+          {/* Add flow + its error dialog (same package — direct composition). */}
+          <WorkspacePickFlow
+            t={t}
+            open={wsPickerOpen}
+            anchorRef={wsPlusRef}
+            useWorkspaces={useWorkspaces}
+            createWorkspace={createWorkspace}
+            useDirectoryFlow={useDirectoryFlow}
+            renderDirectoryFlow={owner => renderSlot('sidebar.workspaces.directoryFlow', owner)}
+            addOnly
+            onBusyChange={setDirectoryBusy}
+            side="right"
+            onPick={(workspaceId) => {
+              closeAddWorkspace()
+              startSession(workspaceId, { clearPreviousDraft: false })
+            }}
+            onClose={() => { closeAddWorkspace() }}
+          />
         </div>
-        {/* Add flow + its error dialog (same package — direct composition). */}
-        <WorkspacePickFlow
-          t={t}
-          open={wsPickerOpen}
-          anchorRef={wsPlusRef}
-          useWorkspaces={useWorkspaces}
-          createWorkspace={createWorkspace}
-          useDirectoryFlow={useDirectoryFlow}
-          renderDirectoryFlow={owner => renderSlot('sidebar.workspaces.directoryFlow', owner)}
-          addOnly
-          onBusyChange={setDirectoryBusy}
-          side="right"
-          onPick={(workspaceId) => {
-            closeAddWorkspace()
-            startSession(workspaceId, { clearPreviousDraft: false })
-          }}
-          onClose={() => { closeAddWorkspace() }}
-        />
-      </div>
+      )}
 
       {/* The collapsed rail keeps search as its own 36px control. */}
       {!wide && <div className={css.search}>
@@ -1435,54 +1524,6 @@ export function WorkspaceBrowser({
           </button>
         </Tooltip>
       </div>}
-
-      {/* Fork: multiselect bulk bar; wide only, hidden while searching. */}
-      {wide && selectedIds.length > 0 && normalizedQuery === '' && (
-        <div className={css.bulkBar} role="toolbar" aria-label={t('selection.aria')}>
-          <span className={css.bulkCount}>
-            {t(selectedIds.length === 1 ? 'selection.count.one' : 'selection.count.other', { n: selectedIds.length })}
-          </span>
-          {canBulkArchive && (
-            <button
-              type="button"
-              className={css.bulkButton}
-              onClick={() => {
-                if (unarchiveMode) {
-                  const targets = [...selectedIds]
-                  void (async () => {
-                    for (const id of targets) {
-                      try {
-                        await unarchiveSession(id)
-                      } catch (reason: unknown) {
-                        console.warn('session unarchive rejected:', reason)
-                      }
-                    }
-                  })()
-                } else {
-                  void archiveSessions(selectedIds)
-                }
-              }}
-            >
-              {unarchiveMode ? t('actions.unarchive') : t('actions.archive')}
-            </button>
-          )}
-          {canBulkDelete && (
-            <button
-              type="button"
-              className={clsx(css.bulkButton, css.bulkDeleteButton)}
-              onClick={() => {
-                const titles = selectedIds.map(id => list.byId[id]?.displayTitle ?? t('session.untitled'))
-                setBulkDelete({ ids: [...selectedIds], titles })
-              }}
-            >
-              {t('selection.delete')}
-            </button>
-          )}
-          <button type="button" className={css.clearButton} aria-label={t('selection.clear')} onClick={() => { setSelectedIds([]) }}>
-            <IconCloseFillRegular />
-          </button>
-        </div>
-      )}
 
       {/* Always-mounted seat keeps the region's flex slot while the list
           itself is wide-only. */}
@@ -1561,6 +1602,7 @@ export function WorkspaceBrowser({
                 home={home}
                 selectedIdSet={selectedIdSet}
                 onSelectionClick={handleSelectionClick}
+                onSelectionPrune={handleSelectionPrune}
                 t={t}
               />
             ))}

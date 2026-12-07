@@ -669,6 +669,7 @@ export function SessionNodeItem({
       )}
       role="treeitem"
       aria-selected={selected || multiSelected === true}
+      aria-current={selected ? 'page' : undefined}
       aria-description={row.archived ? t('toast.archivedNotOpenable') : undefined}
       tabIndex={0}
 
@@ -687,6 +688,13 @@ export function SessionNodeItem({
       }}
       {...getTriggerProps(row.blank ? undefined : { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } }, { onKeyDown: (event) => {
         if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
+        if (event.key === ' ' && onSelectionClick !== undefined && (event.shiftKey || event.ctrlKey || event.metaKey)) {
+          // Keyboard multiselect mirrors the pointer: Space toggles with a
+          // Ctrl/Cmd modifier and ranges with Shift.
+          event.preventDefault()
+          onSelectionClick(node.id, { shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey })
+          return
+        }
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         event.preventDefault()
         onOpen(node.id)

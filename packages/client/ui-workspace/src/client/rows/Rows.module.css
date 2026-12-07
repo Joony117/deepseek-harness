@@ -25,8 +25,12 @@
   background-color: var(--dsw-alias-interactive-bg-hover);
 }
 
+/* Multiselect marks rows with an accent tint and a left accent bar: the
+   former alias background sat at ~1.05:1 against the row and the hover rule
+   below overrode it, leaving selection nearly invisible. */
 .sessionRow.multiSelected {
-  background-color: var(--dsw-alias-bg-multi-select);
+  background-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--dsw-alias-state-business-primary);
 }
 
 .dragPreview {
@@ -321,6 +325,12 @@
 @media (hover: hover) {
   .sessionRow:hover {
     background-color: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  /* Keep the accent bar and deepen the tint so a selected row never loses
+     its mark to the plain hover fill. */
+  .sessionRow.multiSelected:hover {
+    background-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
   }
 
   .sessionRow:hover .rowActions,

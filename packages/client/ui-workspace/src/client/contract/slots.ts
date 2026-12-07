@@ -332,10 +332,12 @@ export type WorkspaceBrowserInjected = {
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>
   /**
    * Archive a batch of sessions. Sessions that refuse (running work) are
-   * skipped; the count of skipped sessions is reported through a toast.
-   * Non-archive errors are logged.
+   * skipped and reported through a `bulkArchiveSkipped` toast; every other
+   * failure is counted and reported through a `bulkArchiveFailed` toast.
    */
   archiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
+  /** Unarchive a batch of sessions; every failure is reported through a `bulkUnarchiveFailed` toast. */
+  unarchiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
   /**
    * Permanently remove one Session log. Resolves `undefined` only once the Host
    * confirms durable absence, else the failure; the Host's removal event, not
@@ -379,6 +381,10 @@ export type RowToast =
   | { kind: 'createFailed'; message: string }
   /** Some sessions in a bulk archive were still running and were skipped. */
   | { kind: 'bulkArchiveSkipped'; count: number }
+  /** Some sessions in a bulk archive failed for a reason other than running work. */
+  | { kind: 'bulkArchiveFailed'; count: number }
+  /** Some sessions in a bulk unarchive failed. */
+  | { kind: 'bulkUnarchiveFailed'; count: number }
 
 /** The notice on display; `seq` keys remounts so a repeated notice restarts its hold. */
 export type RowToastState = RowToast & { seq: number }

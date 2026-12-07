@@ -367,13 +367,14 @@
 }
 
 /* Fork: multiselect bulk bar — selection count, bulk actions, and clear.
-   Sits between the section header and the list while a selection exists. */
+   Takes the section header's place while a selection exists; the shared
+   toolbar height keeps the list from shifting when the bar swaps in. */
 .bulkBar {
   flex: none;
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 32px;
+  height: var(--workspace-toolbar-height);
   margin-bottom: var(--workspace-toolbar-gap);
   padding-left: var(--dsh-sidebar-row-padding);
   box-sizing: border-box;

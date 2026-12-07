@@ -29,6 +29,12 @@
 /deepseek-ai-dsh-client-ui-workspace/use-this-package/managing-sessions:
   en: 29b6b357fc6be99a
   zh: 182996efed35029c
+/deepseek-ai-dsh-client-ui-workspace/use-this-package/session-multiselect:
+  en: 1213d6ae230ba44c
+  zh: 2f64eb29f04c09b1
+/deepseek-ai-dsh-client-ui-workspace/use-this-package/clear-command-clear:
+  en: 0b5c4274685e87df
+  zh: 2385a946c6e1c366
 /deepseek-ai-dsh-client-ui-workspace/use-this-package/pending-interactions:
   en: 9fb88260380bf093
   zh: 3bace2b96ecd4a82
@@ -69,8 +75,8 @@
   en: ca75c51c89c2c9b0
   zh: de54f3467ef3b9be
 /deepseek-ai-dsh-client-ui-workspace/known-limitations-and-deferred-work:
-  en: 8211860a1b10ac61
-  zh: 4ef11b1fce30cacd
+  en: 9d3ce760f14b7438
+  zh: b637380a7456ef8d
 /deepseek-ai-dsh-client-ui-workspace/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

@@ -1596,20 +1596,46 @@ describe('multiselect row interactions (fork)', () => {
     expect(screen.getByRole('treeitem').getAttribute('aria-selected')).toBe('false')
     expect(screen.getByRole('treeitem').className).not.toContain('multiSelected')
   })
+
+  it('toggles and ranges the selection with Space plus a modifier, keeping plain Space an open', () => {
+    const onOpen = vi.fn()
+    const onSelectionClick = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen}
+      onSelectionClick={onSelectionClick} t={t} />)
+    const row = screen.getByRole('treeitem')
+    fireEvent.keyDown(row, { key: ' ', ctrlKey: true })
+    expect(onSelectionClick).toHaveBeenCalledExactlyOnceWith(node.id, { shiftKey: false, ctrlKey: true, metaKey: false })
+    fireEvent.keyDown(row, { key: ' ', shiftKey: true })
+    expect(onSelectionClick).toHaveBeenLastCalledWith(node.id, { shiftKey: true, ctrlKey: false, metaKey: false })
+    fireEvent.keyDown(row, { key: ' ', metaKey: true })
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+    expect(onOpen).not.toHaveBeenCalled()
+    // Plain Space keeps opening the row, exactly like Enter.
+    fireEvent.keyDown(row, { key: ' ' })
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+  })
+
+  it('marks the open row with aria-current and nothing else', () => {
+    const view = render(<SessionNodeItem node={node} currentId={node.id} now={0} onOpen={vi.fn()} t={t} />)
+    expect(screen.getByRole('treeitem').getAttribute('aria-current')).toBe('page')
+    view.rerender(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={vi.fn()} t={t} />)
+    expect(screen.getByRole('treeitem').getAttribute('aria-current')).toBeNull()
+  })
 })
 
 describe('BulkDeleteSessionsDialog (fork)', () => {
   function renderDialog(overrides: Partial<ComponentProps<typeof BulkDeleteSessionsDialog>> = {}) {
     const onClose = vi.fn()
     const deleteSession = vi.fn(async () => undefined)
-    render(<BulkDeleteSessionsDialog request={{ ids: [sid('s1')], titles: ['First'] }}
+    render(<BulkDeleteSessionsDialog request={{ targets: [{ id: sid('s1'), title: 'First' }] }}
       deleteSession={deleteSession} onClose={onClose} t={t} {...overrides} />)
     return { onClose, deleteSession }
   }
 
   it('previews the titles, deletes each target in order, and closes on full success', async () => {
     const { onClose, deleteSession } = renderDialog({
-      request: { ids: [sid('s1'), sid('s2')], titles: ['First', 'Second'] },
+      request: { targets: [{ id: sid('s1'), title: 'First' }, { id: sid('s2'), title: 'Second' }] },
     })
     const dialog = screen.getByRole('dialog')
     expect(dialog.textContent).toContain('删除 2 个会话？')
@@ -1623,7 +1649,11 @@ describe('BulkDeleteSessionsDialog (fork)', () => {
 
   it('previews the first three titles and counts the rest', () => {
     renderDialog({
-      request: { ids: ['a', 'b', 'c', 'd', 'e'].map(sid), titles: ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'] },
+      request: {
+        targets: ['a', 'b', 'c', 'd', 'e'].map((id, index) => ({
+          id: sid(id), title: ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'][index] as string,
+        })),
+      },
     })
     const dialog = screen.getByRole('dialog')
     expect(dialog.textContent).toContain('删除 5 个会话？')
@@ -1637,12 +1667,12 @@ describe('BulkDeleteSessionsDialog (fork)', () => {
       .mockRejectedValueOnce('plain failure')
       .mockResolvedValue(undefined)
     const { onClose } = renderDialog({
-      request: { ids: [sid('s1'), sid('s2'), sid('s3')], titles: ['s1', 's2', 's3'] },
+      request: { targets: [sid('s1'), sid('s2'), sid('s3')].map(id => ({ id, title: id })) },
       deleteSession,
     })
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     await waitFor(() => {
-      expect(screen.getByRole('alert').textContent).toBe('该会话正在运行，请先停止后再删除。 disk exploded plain failure')
+      expect(screen.getByRole('alert').textContent).toBe('"s1"：该会话正在运行，请先停止后再删除。 "s2"：disk exploded "s3"：plain failure')
     })
     expect(screen.getByRole('dialog')).toBeTruthy()
     expect(onClose).not.toHaveBeenCalled()
@@ -1653,12 +1683,12 @@ describe('BulkDeleteSessionsDialog (fork)', () => {
 
   it('ignores close requests and shows progress while the pass runs', async () => {
     let release: (() => void) | undefined
-    const deleteSession = vi.fn(() => new Promise<undefined>((resolve) => { release = () => resolve(undefined) }))
+    const deleteSession = vi.fn(() => new Promise<undefined>((resolve) => { release = () => { resolve(undefined) } }))
     const { onClose } = renderDialog({ deleteSession })
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     expect(screen.getByRole('status').textContent).toBe('正在删除会话…')
-    expect((screen.getByRole('button', { name: '删除会话' }) as HTMLButtonElement).disabled).toBe(true)
-    expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '删除会话' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '取消' }).disabled).toBe(true)
     // The header close stays live but the guarded close drops the request.
     fireEvent.click(screen.getByRole('button', { name: '关闭' }))
     expect(screen.getByRole('dialog')).toBeTruthy()
