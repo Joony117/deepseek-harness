@@ -212,7 +212,7 @@ async function collectInstrumentedFiles(
   inventoryPath: string,
   filters: readonly string[] = [],
 ): Promise<InstrumentedInventory> {
-  const invocation = pnpmInvocation(['exec', 'vitest', 'list', '--filesOnly', `--json=${inventoryPath}`, ...filters], { npm_execpath: pnpmEntrypoint })
+  const invocation = pnpmInvocation(['exec', 'vitest', 'list', '--configLoader', 'native', '--filesOnly', `--json=${inventoryPath}`, ...filters], { npm_execpath: pnpmEntrypoint })
   await runListCommand(invocation.command, invocation.args, root)
   return parseFileInventory(await readFile(inventoryPath, 'utf8'), root)
 }
@@ -606,6 +606,8 @@ export class CoveragePartitionCoordinator {
       'exec',
       'vitest',
       'run',
+      '--configLoader',
+      'native',
       '--coverage',
       '--coverage.reportOnFailure',
       '--maxWorkers=1',
@@ -635,6 +637,8 @@ export class CoveragePartitionCoordinator {
     const invocation = pnpmInvocation([
       'exec',
       'vitest',
+      '--configLoader',
+      'native',
       `--merge-reports=${this.relativePath(this.blobsRoot)}`,
       '--coverage',
     ], { npm_execpath: this.pnpmEntrypoint })
