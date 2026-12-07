@@ -1024,4 +1024,79 @@ describe('FileSystemSkillProvider', () => {
       }
     }
   })
+
+  it('omits configured excludeSkills from discovery and loading across all roots', async () => {
+    const home = await tempDir('exclude-home')
+    const project = await tempDir('exclude-project')
+    const custom = await tempDir('exclude-custom')
+    await mkdir(join(project, '.git'), { recursive: true })
+
+    await writeSkill(join(project, '.agents/skills'), 'keep-repo', 'Keep repo skill')
+    await writeSkill(join(project, '.agents/skills'), 'drop-repo', 'Drop repo skill')
+    await writeFlatSkill(join(project, '.dsh/skills'), 'drop-flat', 'Drop flat skill')
+    await writeSkill(join(home, '.dsh/skills'), 'drop-repo', 'Lower priority copy of dropped skill')
+    await writeSkill(join(home, '.dsh/skills'), 'keep-user', 'Keep user skill')
+    // Folder name differs from frontmatter name; exclusion matches frontmatter name.
+    const mismatchedDir = join(custom, 'folder-alias')
+    await mkdir(mismatchedDir, { recursive: true })
+    await writeFile(
+      join(mismatchedDir, 'SKILL.md'),
+      '---\nname: drop-by-frontmatter\ndescription: Dropped by parsed name\n---\n\nHidden body.\n',
+    )
+
+    const ctx = await setupLocal(home, {
+      customSkillDirs: [custom],
+      excludeSkills: ['drop-repo', 'drop-flat', 'drop-by-frontmatter'],
+    })
+    onTestFinished(() => ctx.fiber.dispose())
+
+    const listed = await ctx.skills.list({ cwd: project })
+    expect(listed.map(skill => skill.name)).toEqual(['keep-repo', 'keep-user'])
+    expect(await ctx.skills.get('drop-repo', { cwd: project })).toBeUndefined()
+    expect(await ctx.skills.get('drop-flat', { cwd: project })).toBeUndefined()
+    expect(await ctx.skills.get('drop-by-frontmatter', { cwd: project })).toBeUndefined()
+    expect((await ctx.skills.get('keep-repo', { cwd: project }))?.content).toBe('Use the skill.')
+
+    // Direct provider.get() also refuses both excluded candidate names and files edited to an excluded name.
+    const provider = new SkillFileSystem.FileSystemSkillProvider(ctx, {
+      signal: new AbortController().signal,
+      invalidate() {},
+    }, {
+      dshHome: join(home, '.dsh'),
+      agentsHome: join(home, '.agents'),
+      watch: false,
+      excludeSkills: ['drop-repo', 'renamed-to-excluded'],
+    })
+    const stalePath = join(project, '.agents/skills/keep-repo/SKILL.md')
+    expect(await provider.get({
+      name: 'drop-repo',
+      description: 'Stale candidate',
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: 'project-agents',
+      provider: 'filesystem',
+      rank: 200,
+      locator: { path: stalePath, directory: dirname(stalePath) },
+    }, {})).toBeUndefined()
+
+    await writeFile(
+      stalePath,
+      '---\nname: renamed-to-excluded\ndescription: Renamed on disk\n---\n\nHidden.\n',
+    )
+    expect(await provider.get({
+      name: 'keep-repo',
+      description: 'Before rename',
+      invocation: { modelInvocable: true, userInvocable: true },
+      source: 'project-agents',
+      provider: 'filesystem',
+      rank: 200,
+      locator: { path: stalePath, directory: dirname(stalePath) },
+    }, {})).toBeUndefined()
+    await provider.dispose()
+  })
+
+  it('validates excludeSkills schema defaults and rejects empty skill names', () => {
+    expect(SkillFileSystem.Config({}).excludeSkills).toEqual([])
+    expect(SkillFileSystem.Config({ excludeSkills: ['foo-skill'] }).excludeSkills).toEqual(['foo-skill'])
+    expect(() => SkillFileSystem.Config({ excludeSkills: [''] })).toThrow()
+  })
 })

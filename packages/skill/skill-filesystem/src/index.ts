@@ -70,6 +70,8 @@ export interface Config {
   watchFollowSymlinks?: boolean
   /** Bundled skill root; defaults to `$DSH_BUNDLED_SKILL_DIR` when default roots are included, otherwise mounts none. */
   bundledSkillDir?: string
+  /** Skill names omitted from discovery and loading across every root scanned by this provider. */
+  excludeSkills?: string[]
 }
 
 export const Config: Schema<Config> = z.object({
@@ -85,6 +87,7 @@ export const Config: Schema<Config> = z.object({
   watchMaxProjects: z.number().default(DEFAULT_WATCH_MAX_PROJECTS),
   watchFollowSymlinks: z.boolean().default(true),
   bundledSkillDir: z.string(),
+  excludeSkills: z.array(z.string().min(1)).default([]),
 })
 
 interface SkillRoot {
@@ -152,6 +155,7 @@ export class FileSystemSkillProvider implements SkillProvider {
   private readonly dshHome: string
   private readonly agentsHome: string
   private readonly customSkillDirs: string[]
+  private readonly excludeSkills: ReadonlySet<string>
   private readonly watchManager: SkillWatchManager
   private readonly bundledSkillDir: string | undefined
   private disposal: Promise<void> | undefined
@@ -166,6 +170,7 @@ export class FileSystemSkillProvider implements SkillProvider {
     this.dshHome = resolveDshHome(config.dshHome)
     this.agentsHome = resolveAgentsHome(config.agentsHome)
     this.customSkillDirs = (config.customSkillDirs ?? []).map(root => resolve(root))
+    this.excludeSkills = new Set(config.excludeSkills ?? [])
     this.watchManager = new SkillWatchManager(ctx, control.invalidate, resolveWatchConfig(config))
     control.signal.addEventListener('abort', () => { void this.dispose() }, { once: true })
     // The environment bundled root is a default root: an isolated provider
@@ -195,7 +200,7 @@ export class FileSystemSkillProvider implements SkillProvider {
     for (const root of roots) {
       options.signal?.throwIfAborted()
       try {
-        const discovered = await discoverRoot(root, this.ctx, this.name)
+        const discovered = await discoverRoot(root, this.ctx, this.name, this.excludeSkills)
         options.signal?.throwIfAborted()
         candidates.push(...discovered)
       } catch (error) {
@@ -214,9 +219,10 @@ export class FileSystemSkillProvider implements SkillProvider {
    * @returns the full local skill, or `undefined` if the file disappeared.
    */
   async get(candidate: SkillCandidate, options: SkillLookupOptions): Promise<SkillDefinition | undefined> {
+    if (this.excludeSkills.has(candidate.name)) return undefined
     const locator = candidate.locator as LocalLocator
     const parsed = await parseSkillFile(locator.path, this.ctx, options.signal, candidate.source === 'bundled')
-    if (parsed === undefined) return undefined
+    if (parsed === undefined || this.excludeSkills.has(parsed.name)) return undefined
     return {
       name: parsed.name,
       description: parsed.description,
@@ -734,7 +740,12 @@ function hasErrorCode(error: unknown, code: string): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === code
 }
 
-async function discoverRoot(root: SkillRoot, ctx: Context, provider: string): Promise<SkillCandidate[]> {
+async function discoverRoot(
+  root: SkillRoot,
+  ctx: Context,
+  provider: string,
+  excludeSkills: ReadonlySet<string>,
+): Promise<SkillCandidate[]> {
   const skills: SkillCandidate[] = []
   const entries = await listSkillRootEntries(root, ctx)
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -746,7 +757,7 @@ async function discoverRoot(root: SkillRoot, ctx: Context, provider: string): Pr
         : undefined
     if (locator === undefined) continue
     const parsed = await parseSkillFile(locator.path, ctx, undefined, root.trustedHost === true)
-    if (parsed === undefined) continue
+    if (parsed === undefined || excludeSkills.has(parsed.name)) continue
     skills.push({
       name: parsed.name,
       description: parsed.description,
