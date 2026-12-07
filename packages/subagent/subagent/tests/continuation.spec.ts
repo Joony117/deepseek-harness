@@ -4655,6 +4655,69 @@ describe('per-message limits', () => {
     }
   })
 
+  it('forgets a rejected delivery while the bounded child stays resident', async () => {
+    const { ctx, parent, adapter } = await bounded(['hang'], { maxSteps: 2 })
+    const started = await ctx.subagents.startActivation({ ...startSpec(parent, 'bounded'), delivery: 'caller' })
+    try {
+      const activation = requireLocalActivation(managerState(ctx).resident.get(started.childId)!)
+      await vi.waitFor(() => { expect(requestsFor(adapter, started.childId)).toHaveLength(1) })
+      const budget = activation.budget!
+      const pending = [...budget['parentMessages']]
+      vi.spyOn(activation.handle.agent, 'followup').mockImplementationOnce(() => { throw new Error('inbox unavailable') })
+      await expect(queuePrompt(ctx, started.childId, message('retry later'))).rejects.toThrow('inbox unavailable')
+      expect([...budget['parentMessages']]).toEqual(pending)
+    } finally {
+      await started.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['history', 'resume'] as const)('cancels a cold descendant restore paused in %s', async (phase) => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const reached = Promise.withResolvers<undefined>()
+    const resume = Promise.withResolvers<undefined>()
+    const adapter = new TreeAdapter({
+      child: [{ chunks: toolCallResponse('c1', 'noop', {}), gate: releaseChild.promise }],
+      grandchild: [{ chunks: textResponse('finished') }],
+    })
+    const { ctx, parent } = await boundedWith(adapter, { maxSteps: 1 })
+    parkParent(ctx, parent)
+    try {
+      const child = await startTreeMember(ctx, parent, 'child', 'bounded')
+      const grandchild = await startTreeMember(ctx, ctx.agents.get(child.childId)!, 'grandchild')
+      await grandchild.result
+      await waitNoActivation(ctx, grandchild.childId)
+      if (phase === 'history') {
+        const observe = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery)
+        vi.spyOn(ctx.sessionQuery, 'observeSession').mockImplementationOnce(async (...args) => {
+          reached.resolve(undefined)
+          await resume.promise
+          return observe(...args)
+        })
+      } else {
+        ctx.on('agent/created', async ({ agent }) => {
+          if (agent.id === grandchild.childId) {
+            reached.resolve(undefined)
+            await resume.promise
+          }
+        })
+      }
+      const delivery = subagentManager(ctx).sendMessage(parent, grandchild.childId, message('continue'), { signal: testSignal })
+      void delivery.catch(() => undefined)
+      await reached.promise
+      releaseChild.resolve(undefined)
+      await expect(child.result).resolves.toMatchObject({ stopReason: 'error' })
+      resume.resolve(undefined)
+      await expect(delivery).rejects.toThrow()
+      expect(managerState(ctx).resident.has(grandchild.childId)).toBe(false)
+      expect(requestsFor(adapter, grandchild.childId)).toHaveLength(1)
+    } finally {
+      releaseChild.resolve(undefined)
+      resume.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('arms the time limits for a child already running when they attach', async () => {
     const adapter = new TreeAdapter({})
     const { ctx, parent } = await boundedWith(adapter, { stallMs: 50 })
@@ -4666,10 +4729,9 @@ describe('per-message limits', () => {
     const child = await startTreeMember(ctx, parent, 'child', 'bounded')
     try {
       const unsettled = new Promise((resolve) => { setTimeout(() => { resolve('unsettled') }, 2_000) })
-      await expect(Promise.race([child.result, unsettled])).resolves.toMatchObject({
-        stopReason: 'error',
-        diagnostic: expect.stringContaining('child stopped: no new model step started for 50ms'),
-      })
+      const result = await Promise.race([child.result, unsettled])
+      expect(result).toMatchObject({ stopReason: 'error' })
+      expect(result).toHaveProperty('diagnostic', expect.stringContaining('child stopped: no new model step started for 50ms'))
     } finally {
       await child.dispose()
       await ctx.fiber.dispose()

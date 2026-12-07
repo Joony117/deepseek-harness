@@ -121,8 +121,10 @@ type MaterializeInputs = MaterializeBase & (
  */
 interface Materialization {
   readonly root: Agent
-  /** The new child's creation ancestry; unset for restores, which resolve it later. */
-  readonly ancestors?: readonly SessionId[] | undefined
+  /** Creation ancestry becomes known after a cold restore reads the catalog. */
+  ancestors?: readonly SessionId[] | undefined
+  /** Limit stops observed by this restore before its ancestry became known. */
+  stoppedWhileResolving?: Set<SessionId>
   readonly settled: Promise<void>
   readonly controller: AbortController
 }
@@ -731,7 +733,7 @@ export class SubagentManager {
   private trackStartup<T>(
     { root, ancestors }: Pick<Materialization, 'root' | 'ancestors'>,
     signal: AbortSignal,
-    start: (signal: AbortSignal) => Promise<T>,
+    start: (signal: AbortSignal, pending: Materialization) => Promise<T>,
   ): Promise<T> {
     this.assertAdmitting(root)
     signal.throwIfAborted()
@@ -739,7 +741,7 @@ export class SubagentManager {
     const controller = new AbortController()
     const materialization: Materialization = { root, ancestors, settled: settled.promise, controller }
     this.materializations.add(materialization)
-    return start(AbortSignal.any([signal, controller.signal])).catch((error: unknown) => {
+    return start(AbortSignal.any([signal, controller.signal]), materialization).catch((error: unknown) => {
       if (error instanceof Error && error.name === 'AbortError') this.assertAdmitting(root)
       throw error
     }).finally(() => {
@@ -1225,7 +1227,7 @@ export class SubagentManager {
 
   /** Reconstruct only the target under its subagent tree root; the caller owns acceptance or rollback. */
   private async restoreTarget(root: Agent, childId: SessionId, signal: AbortSignal): Promise<Activation> {
-    return this.trackStartup({ root }, signal, async (signal) => {
+    return this.trackStartup({ root }, signal, async (signal, pending) => {
       using source = await this.observeContinuation(childId, signal)
       this.assertAdmitting(root)
       const ownEvents = source.events.slice(source.inheritedEventCount)
@@ -1237,6 +1239,9 @@ export class SubagentManager {
         )
       }
       const { ancestors, path } = await this.resolveCreationAncestry(source, signal, root)
+      pending.ancestors = ancestors
+      if (ancestors.some(id => pending.stoppedWhileResolving?.has(id))) pending.controller.abort()
+      signal.throwIfAborted()
       let activation: Activation
       try {
         const projectedPreset = source.projections?.values.agentPreset
@@ -1319,12 +1324,15 @@ export class SubagentManager {
     // Recorded before delivery so a claim during delivery still restarts the budget.
     // Another member's relay does not restart it; only host input or the direct parent's does.
     const { source } = options
-    if (activation.kind === 'local'
-      && (source.kind !== 'agent-message' || source.senderSessionId === activation.ancestors.at(-1))) {
-      activation.budget?.admitted(message.id)
-    }
+    const budget = activation.kind === 'local'
+      && (source.kind !== 'agent-message' || source.senderSessionId === activation.ancestors.at(-1))
+      ? activation.budget : undefined
+    budget?.admitted(message.id)
     try {
       this.deliver(activation, message, options.delivery)
+    } catch (error) {
+      budget?.rejected(message.id)
+      throw error
     } finally {
       this.wake(activation)
     }
@@ -1357,7 +1365,12 @@ export class SubagentManager {
       // The child's own subtree stops with it, pending startups included;
       // siblings and the rest of the tree keep running.
       for (const pending of this.materializations) {
-        if (pending.ancestors?.includes(activation.childId)) pending.controller.abort()
+        if (pending.root !== activation.root) continue
+        if (pending.ancestors === undefined) {
+          (pending.stoppedWhileResolving ??= new Set()).add(activation.childId)
+        } else if (pending.ancestors.includes(activation.childId)) {
+          pending.controller.abort()
+        }
       }
       const subtree = [...this.resident.values()]
         .filter(item => item === activation || item.ancestors.includes(activation.childId))

@@ -17,7 +17,7 @@ import AgentRegistry from '@deepseek-ai/dsh-agent'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import type { Agent, AgentFactory, AgentHandle, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
 import { SessionDeleteConflictError } from '@deepseek-ai/dsh-session-persistence'
 import type { RemoteFailure } from '@deepseek-ai/dsh-typert-protocol'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -88,9 +88,9 @@ function liveFactory(ctx: Context): AgentFactory {
       return {
         agent,
         dispose: () => {
-          unregister()
+          const unregistered = unregister()
           detachSession()
-          return Promise.resolve()
+          return Promise.resolve(unregistered)
         },
       }
     },
@@ -163,6 +163,7 @@ function gatedCreateFactory(
 
 async function bench(options: {
   supportsDeletion?: boolean
+  headers?: SessionHeader[]
   factory?: (ctx: Context) => AgentFactory
 } = {}): Promise<Bench> {
   const ctx = new Context()
@@ -182,7 +183,7 @@ async function bench(options: {
   ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
     list: async () => {
       await durable.holdList?.()
-      return []
+      return options.headers ?? []
     },
     inspect: () => Promise.resolve(undefined),
     supportsDeletion: options.supportsDeletion ?? true,
@@ -312,6 +313,21 @@ describe('sessions.delete leaves the surviving Session visible', () => {
 })
 
 describe('sessions.delete refusals', () => {
+  it('preserves a detached Session with a persisted subagent owner', async () => {
+    const sessionId = SessionId('cold-child')
+    const b = await bench({ headers: [{
+      version: SESSION_FORMAT_VERSION, id: sessionId, createdAt: 1, isSeeded: false, origin: 'subagent',
+    }] })
+    b.durable.artifacts.add(sessionId)
+    expect(b.ctx.sessions.get(sessionId)).toBeUndefined()
+
+    const failure = failureOf(await b.remote.delete({ sessionId }))
+
+    expect(failure.details).toMatchObject({ sessionId, reason: 'subagent-owned' })
+    expect(b.durable.deletes).toEqual([])
+    expect(b.removed).toEqual([])
+  })
+
   it.each([
     {
       name: 'a running Agent',

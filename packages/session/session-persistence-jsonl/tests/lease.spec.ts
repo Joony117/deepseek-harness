@@ -63,7 +63,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       }
       return (actual.open as (path: unknown, ...args: never[]) => Promise<unknown>)(path, ...rest)
     }) as typeof actual.open,
-    stat: (async (path: unknown, ...rest: never[]) => {
+    lstat: (async (path: unknown, ...rest: never[]) => {
       const at = String(path)
       if (at.endsWith(LOCK)) {
         if (refuse.lockStat) {
@@ -79,8 +79,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
           await actual.writeFile(at, '')
         }
       }
-      return (actual.stat as (path: unknown, ...args: never[]) => Promise<unknown>)(path, ...rest)
-    }) as typeof actual.stat,
+      return (actual.lstat as (path: unknown, ...args: never[]) => Promise<unknown>)(path, ...rest)
+    }) as typeof actual.lstat,
   }
 })
 

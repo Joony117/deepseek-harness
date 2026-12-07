@@ -366,6 +366,12 @@ export class SessionCommandController {
           { sessionId },
         )
       }
+      if (attached === undefined) {
+        const stored = await persistence.stat(sessionId, { signal })
+        if (stored !== undefined && hasApiSessionSubagentOwner(stored)) {
+          throw apiSessionDeleteUnavailable(sessionId, 'subagent-owned')
+        }
+      }
       if (live !== undefined) {
         // Every expected refusal is now behind us, so disposal is the last
         // reversible step. A live Agent this service did not activate keeps its

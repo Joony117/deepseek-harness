@@ -49,6 +49,14 @@ export class MessageBudget {
   }
 
   /**
+   * Undo admission when the inbox rejects a delivery.
+   * @param messageId - the undelivered parent message.
+   */
+  rejected(messageId: MessageId): void {
+    this.parentMessages.delete(messageId)
+  }
+
+  /**
    * A turn claimed one inbox message; a parent message starts a fresh budget.
    * @param messageId - the claimed message.
    */

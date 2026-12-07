@@ -28,7 +28,8 @@
  * @module @deepseek-ai/dsh-session-persistence-jsonl/lease
  */
 
-import { mkdir, open, stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { lstat, mkdir, open } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
@@ -85,10 +86,12 @@ export class SessionWriteLease {
       return new SessionWriteLease({ kind: 'win32', handle })
     }
     /* v8 ignore stop */
+    // The browser worker accepts string flags only and has no O_NOFOLLOW.
+    const flags = Object.hasOwn(constants, 'O_NOFOLLOW') ? constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW : 'a'
     // Bounded retry: locking an inode a releasing creator just unlinked (or a
     // recreated path) re-opens the fresh file; steady state needs one pass.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const handle = await open(path, 'w')
+      const handle = await open(path, flags, 0o600)
       try {
         try {
           await tryLockExclusive(handle.fd)
@@ -97,7 +100,7 @@ export class SessionWriteLease {
           throw error
         }
         const held = await handle.stat({ bigint: true })
-        const current = await stat(path, { bigint: true }).catch((error: unknown) => {
+        const current = await lstat(path, { bigint: true }).catch((error: unknown) => {
           if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined
           throw error
         })

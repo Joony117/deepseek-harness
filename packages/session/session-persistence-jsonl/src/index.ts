@@ -567,7 +567,7 @@ class JsonlSessionPersistence extends SessionPersistence {
 
   /**
    * Durably delete one stored session directory; see the seam contract.
-   * Absence is the postcondition, so an id with no stored generation succeeds.
+   * An absent id succeeds. Unidentified files left without a generation require operator cleanup.
    * @param id - the stored session to remove.
    * @param signal - optional cancellation, honored until the first removal.
    * @throws {SessionDeleteConflictError} while a writer or reader claims the id.
@@ -593,7 +593,7 @@ class JsonlSessionPersistence extends SessionPersistence {
       if (this.migrationPreparations.has(id) || [...this.tracker.openHandles].some(handle => handle.id === id)) {
         throw new SessionDeleteConflictError(id, 'loading')
       }
-      const resolved = await this.findLog(id, signal)
+      const resolved = await this.findLog(id, signal, true)
       if (resolved === undefined) return
       const dir = dirname(resolved.currentPath)
       // The headers prove who owns the BYTES, not what the removal TARGET is:
@@ -1632,6 +1632,7 @@ class JsonlSessionPersistence extends SessionPersistence {
   private async resolveGenerationInDirectory(
     dir: string,
     signal?: AbortSignal,
+    rejectResidue = false,
   ): Promise<ResolvedJsonlGeneration | undefined> {
     signal?.throwIfAborted()
     let entries: Dirent[]
@@ -1656,7 +1657,10 @@ class JsonlSessionPersistence extends SessionPersistence {
     }
     if (opposite.length > 0) throw this.encodingMismatch(opposite[0] as string)
     const latest = generations.sort((left, right) => right.version - left.version)[0]
-    if (latest === undefined) return undefined
+    if (latest === undefined) {
+      if (rejectResidue && entries.length > 0) throw new Error(`cannot delete "${dir}": files remain without a session generation`)
+      return undefined
+    }
     return {
       sourcePath: latest.path,
       sourceVersion: latest.version,
@@ -1668,14 +1672,14 @@ class JsonlSessionPersistence extends SessionPersistence {
   }
 
   /** Find the unique authoritative generation for an id across project directories. */
-  private async findLog(id: SessionId, signal?: AbortSignal): Promise<ResolvedJsonlGeneration | undefined> {
+  private async findLog(id: SessionId, signal?: AbortSignal, rejectResidue = false): Promise<ResolvedJsonlGeneration | undefined> {
     const matches: ResolvedJsonlGeneration[] = []
     for (const project of await this.listProjectDirs(signal)) {
       signal?.throwIfAborted()
       await this.rejectLegacyFlatArtifact(project, id, signal)
       signal?.throwIfAborted()
       const dir = join(project, encodeSegment(id))
-      const selected = await this.resolveGenerationInDirectory(dir, signal)
+      const selected = await this.resolveGenerationInDirectory(dir, signal, rejectResidue)
       if (selected !== undefined) matches.push(selected)
     }
     if (matches.length > 1) {

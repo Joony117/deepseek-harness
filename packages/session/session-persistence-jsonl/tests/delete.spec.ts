@@ -31,6 +31,7 @@ import { meta, oneTurnLog, releasedV1OneTurnLog } from '../../session-persistenc
 /** Records removal order and can hold a delete between its claim and its removal. */
 const fsHooks = vi.hoisted(() => ({
   removed: [] as string[],
+  failRemoval: undefined as string | undefined,
   lstatGate: undefined as Promise<void> | undefined,
   lstatReached: undefined as (() => void) | undefined,
 }))
@@ -41,6 +42,7 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     rm: async (...args: Parameters<typeof actual.rm>) => {
       fsHooks.removed.push(String(args[0]))
+      if (args[0] === fsHooks.failRemoval) throw new Error('injected sidecar removal failure')
       return actual.rm(...args)
     },
     lstat: async (...args: Parameters<typeof actual.lstat>) => {
@@ -57,6 +59,7 @@ afterEach(async () => {
   fsHooks.removed.length = 0
   fsHooks.lstatGate = undefined
   fsHooks.lstatReached = undefined
+  fsHooks.failRemoval = undefined
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
@@ -162,6 +165,35 @@ describe('JSONL durable session deletion', () => {
     await persistence.delete(header.id)
     await persistence.delete(header.id)
     await persistence.delete(SessionId('never-stored'))
+  })
+
+  it('reports remaining files on retry after directory removal failed', async () => {
+    const root = await freshRoot()
+    const persistence = await mount(root)
+    const header = meta('sidecar-retry', '/work')
+    await store(persistence, header)
+    const dir = sessionDir(root, header.cwd, header.id)
+    const sidecar = join(dir, 'sidecar')
+    await writeFile(sidecar, 'fixture')
+    fsHooks.failRemoval = dir
+
+    await expect(persistence.delete(header.id)).rejects.toThrow('injected sidecar removal failure')
+    expect(await persistence.stat(header.id)).toBeUndefined()
+    fsHooks.failRemoval = undefined
+    await expect(persistence.delete(header.id)).rejects.toThrow(/without a session generation/)
+    expect(await readFile(sidecar, 'utf8')).toBe('fixture')
+  })
+
+  it('refuses to acknowledge absence while an unidentified sidecar remains', async () => {
+    const root = await freshRoot()
+    const persistence = await mount(root)
+    const header = meta('delete-residue', '/work')
+    const dir = sessionDir(root, header.cwd, header.id)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'sidecar'), 'preserve')
+
+    await expect(persistence.delete(header.id)).rejects.toThrow(/without a session generation/)
+    expect(await readFile(join(dir, 'sidecar'), 'utf8')).toBe('preserve')
   })
 
   it('refuses while a write handle owns the id, then deletes once it closes', async () => {
