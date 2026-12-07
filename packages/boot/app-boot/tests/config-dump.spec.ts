@@ -14,7 +14,7 @@ import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import * as yaml from 'js-yaml'
 import { entryListSchema } from '@deepseek-ai/cordis-plugin-include'
-import { loadOverlayPatches, renderConfigDump } from '../src/index.ts'
+import { loadOverlayPatches, renderConfigDump, renderConfigTrace, type ConfigDumpTrace } from '../src/index.ts'
 
 const NAME = 'dsh-test-bin'
 
@@ -98,6 +98,89 @@ describe('renderConfigDump', () => {
     expect(dump).toContain('# == base.yml\n- id: untouched')
     expect(dump).toContain('# == surface.yml, patched by user.yml\n- id: surface-extra')
     expect(dump.indexOf('# == base.yml, patched by surface.yml')).toBeLessThan(dump.indexOf('# == base.yml\n- id: untouched'))
+  })
+
+  it('collects the --explain trace: layer order, per-row winners, and unmatched patches', () => {
+    const dir = tmp()
+    const base = writeBase(dir)
+    const surface = join(dir, 'surface.yml')
+    writeFileSync(surface, [
+      '- id: shared',
+      '  config:',
+      '    value: surface',
+      '- id: absent-row',
+      '  config:',
+      '    value: never-applies',
+      '- insert:',
+      '    - id: surface-extra',
+      '      name: ./noop.mjs',
+      '',
+    ].join('\n'))
+    const trace: ConfigDumpTrace = { base: '', layers: [], rows: [], unmatched: [] }
+    const dump = renderConfigDump(NAME, base, [
+      { label: 'surface.yml', patches: loadOverlayPatches(NAME, surface) },
+    ], () => {}, trace)
+    expect(trace.base).toBe('base.yml')
+    expect(trace.layers).toEqual(['surface.yml'])
+    expect(trace.rows).toEqual([
+      { id: 'shared', origin: 'base.yml', patchedBy: ['surface.yml'] },
+      { id: 'untouched', origin: 'base.yml', patchedBy: [] },
+      { id: 'surface-extra', origin: 'surface.yml', patchedBy: [] },
+    ])
+    expect(trace.unmatched).toEqual([`${NAME}: [surface.yml] patch: entry "absent-row" not found`])
+    const explained = dump + renderConfigTrace(trace)
+    // The trace is comments: the explained output still parses as the dump.
+    expect(yaml.load(explained, { schema: entryListSchema })).toHaveLength(3)
+    const text = renderConfigTrace(trace)
+    expect(text).toContain('# base: base.yml')
+    expect(text).toContain('#   1. surface.yml')
+    expect(text).toContain('#   shared: base.yml -> surface.yml')
+    expect(text).toContain('#   surface-extra: inserted by surface.yml')
+    expect(text).toContain('#   (1 more row unchanged from base.yml)')
+    expect(text).toContain('#   dsh-test-bin: [surface.yml] patch: entry "absent-row" not found')
+  })
+
+  it('collapses untouched bundle rows in --explain and resets a reused trace', () => {
+    const dir = tmp()
+    const base = writeBase(dir)
+    const bundle = join(dir, 'bundle.yml')
+    writeFileSync(bundle, [
+      '- id: shared',
+      '  config:',
+      '    value: bundle',
+      '- insert:',
+      '    - id: bundle-row',
+      '      name: ./noop.mjs',
+      '- id: absent-row',
+      '  config:',
+      '    value: never-applies',
+      '',
+    ].join('\n'))
+    const overlay = join(dir, 'overlay.yml')
+    writeFileSync(overlay, [
+      '- insert:',
+      '    - id: overlay-row',
+      '      name: ./noop.mjs',
+      '',
+    ].join('\n'))
+    const layers = [
+      { label: 'bundle.yml', bundle: true, patches: loadOverlayPatches(NAME, bundle) },
+      { label: 'overlay.yml', patches: loadOverlayPatches(NAME, overlay) },
+    ]
+    const trace: ConfigDumpTrace = { base: '', layers: [], rows: [], unmatched: [] }
+    renderConfigDump(NAME, base, layers, () => {}, trace)
+    expect(trace.bundles).toEqual(['bundle.yml'])
+    expect(trace.unmatched).toEqual([`${NAME}: [bundle.yml] patch: entry "absent-row" not found`])
+    // A reused collector must not accumulate the same unmatched lines twice.
+    renderConfigDump(NAME, base, layers, () => {}, trace)
+    expect(trace.unmatched).toHaveLength(1)
+    const text = renderConfigTrace(trace)
+    expect(text).toContain('#   shared: base.yml -> bundle.yml')
+    expect(text).toContain('#   overlay-row: inserted by overlay.yml')
+    expect(text).toContain('# rows a bundle inserted and no later layer touched:')
+    expect(text).toContain('#   bundle.yml: 1 row')
+    expect(text).not.toContain('#   bundle-row:')
+    expect(text).toContain('#   (1 more row unchanged from base.yml)')
   })
 
   it('groups contiguous rows with the same origin and patches under one separator', () => {

@@ -45,6 +45,9 @@ Options:
                                  patches without mounting
   --dump-default-config          print the profile tree without its user layer
                                  or --patch overlays and exit
+  --explain                      with --dump-config: append the layer order,
+                                 per-row winners, and unmatched patches as
+                                 comments
 
 Examples:
   dsh web                                   boot the web profile (same as: dsh --profile web)

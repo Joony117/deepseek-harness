@@ -59,6 +59,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<void> {
         invocation.defaultOnly,
         invocation.patches,
         invocation.fromDefaultProfile,
+        invocation.explain,
       )
       break
     }

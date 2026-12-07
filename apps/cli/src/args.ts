@@ -37,6 +37,8 @@ interface DumpConfigInvocation {
   fromDefaultProfile?: string | undefined
   /** Omit the profile's user layer and --patch overlays; print bundle layers only. */
   defaultOnly: boolean
+  /** Append the layer order, per-row winners, and unmatched patches as comments. */
+  explain: boolean
   patches: string[]
 }
 
@@ -66,6 +68,7 @@ interface BootOptions {
   dumpConfig?: boolean
   dumpDefaultConfig?: boolean
   dumpConfigSchema?: boolean
+  explain?: boolean
   fromDefaultProfile?: string
 }
 
@@ -112,6 +115,11 @@ function resolveBoot(program: Command, profile: string, options: BootOptions, ar
   const patches = options.patch ?? []
   if (patches.includes('')) program.error('error: --patch needs a path')
   if (options.fromDefaultProfile === '') program.error('error: --from-default-profile needs a name')
+  // --explain is a dump annotation: rejecting it here also covers a bare boot
+  // that never reaches the dump branch below.
+  if (options.explain === true && options.dumpConfig !== true) {
+    program.error('error: --explain applies only to --dump-config')
+  }
   const dumps = [options.dumpConfig, options.dumpDefaultConfig, options.dumpConfigSchema].filter(Boolean)
   if (dumps.length === 0) {
     return { mode: 'profile', profile, fromDefaultProfile: options.fromDefaultProfile, patches, args }
@@ -132,7 +140,7 @@ function resolveBoot(program: Command, profile: string, options: BootOptions, ar
   if (defaultOnly && patches.length > 0) {
     program.error('error: --dump-default-config prints the bundle layers and takes no --patch')
   }
-  return { mode: 'dump-config', profile, fromDefaultProfile: options.fromDefaultProfile, defaultOnly, patches }
+  return { mode: 'dump-config', profile, fromDefaultProfile: options.fromDefaultProfile, defaultOnly, patches, explain: options.explain === true }
 }
 
 /**
@@ -171,6 +179,7 @@ export function parseDshArgs(argv: readonly string[], version: string, manageDes
     .option('--dump-config', 'print the composed profile tree and exit')
     .option('--dump-config-schema', 'print JSON Schema for profile entries and patches without mounting')
     .option('--dump-default-config', 'print the profile tree without its user layer or --patch overlays and exit')
+    .option('--explain', 'with --dump-config: append the layer order, per-row winners, and unmatched patches as comments')
     .action((args: string[], options: BootOptions & { profile?: string }) => {
       // With the app owning -h, the launcher's own help is what a bare
       // `dsh -h` (no profile to hand it to) must print.

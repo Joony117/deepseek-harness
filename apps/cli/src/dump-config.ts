@@ -12,7 +12,9 @@ import {
   loadOptionalPatches,
   loadOverlayPatches,
   renderConfigDump,
+  renderConfigTrace,
   type ConfigDumpLayer,
+  type ConfigDumpTrace,
   type Profile,
 } from '@deepseek-ai/dsh-app-boot'
 import { homePatchPath, prepareProfile, PROFILE_ROOT_FILENAME } from './profile-boot.ts'
@@ -28,17 +30,27 @@ const NAME = 'dsh'
  * never parsed).
  * @param patches - `--patch` overlay paths, in argv order.
  * @param fromDefaultProfile - shipped template that replaces the profile before loading it.
+ * @param explain - append the layer order, per-row winners, and unmatched patches as comments.
  */
 export function runDumpConfig(
   profile: string,
   defaultOnly: boolean,
   patches: readonly string[],
   fromDefaultProfile?: string,
+  explain = false,
 ): void {
   const loaded = prepareProfile(profile, !defaultOnly, fromDefaultProfile)
   const layers = collectConfigDumpLayers(loaded, defaultOnly, patches)
   // The dump anchors on the same empty root file the boot includes.
-  process.stdout.write(renderConfigDump(NAME, join(loaded.dir, PROFILE_ROOT_FILENAME), layers))
+  const config = join(loaded.dir, PROFILE_ROOT_FILENAME)
+  if (!explain) {
+    process.stdout.write(renderConfigDump(NAME, config, layers))
+    return
+  }
+  // The trace carries the unmatched-patch warnings, so explain mode collects
+  // them into the comment block instead of repeating them on stderr.
+  const trace: ConfigDumpTrace = { base: '', layers: [], rows: [], unmatched: [] }
+  process.stdout.write(renderConfigDump(NAME, config, layers, () => {}, trace) + renderConfigTrace(trace))
 }
 
 /**
@@ -46,7 +58,8 @@ export function runDumpConfig(
  * @param loaded - prepared profile and parsed bundle and profile patches.
  * @param defaultOnly - omit profile, home, and argv layers without reading their files.
  * @param patches - overlay paths relative to the invoking directory, in argv order.
- * @returns the labeled layers shared by YAML and schema dumps.
+ * @returns the labeled layers shared by YAML and schema dumps; bundle layers carry
+ * `bundle: true` so `--explain` collapses the rows they inserted untouched.
  */
 export function collectConfigDumpLayers(
   loaded: Profile,
@@ -56,6 +69,7 @@ export function collectConfigDumpLayers(
   const layers: ConfigDumpLayer[] = loaded.layers.map(layer => ({
     label: layer.packageName,
     patches: layer.patches,
+    bundle: true,
   }))
   if (!defaultOnly) {
     if (existsSync(loaded.patchPath)) {

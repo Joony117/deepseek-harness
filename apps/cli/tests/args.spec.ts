@@ -157,9 +157,9 @@ describe('parseDshArgs', () => {
 
   it('routes profile and web config dumps', () => {
     expect(parse(['--profile', 'web', '--dump-config']))
-      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: false, patches: [] })
+      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: false, patches: [], explain: false })
     expect(parse(['--profile', 'web', '--dump-default-config']))
-      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: true, patches: [] })
+      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: true, patches: [], explain: false })
     expect(parse(['--profile', 'rescue', '--from-default-profile', 'web', '--dump-config']))
       .toEqual({
         mode: 'dump-config',
@@ -167,13 +167,27 @@ describe('parseDshArgs', () => {
         fromDefaultProfile: 'web',
         defaultOnly: false,
         patches: [],
+        explain: false,
       })
     expect(parse(['--profile', 'tui', '--dump-config', '--patch', 'x.yml']))
-      .toEqual({ mode: 'dump-config', profile: 'tui', defaultOnly: false, patches: ['x.yml'] })
+      .toEqual({ mode: 'dump-config', profile: 'tui', defaultOnly: false, patches: ['x.yml'], explain: false })
     expect(parse(['web', '--dump-config']))
-      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: false, patches: [] })
+      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: false, patches: [], explain: false })
     expect(parse(['web', '--dump-default-config']))
-      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: true, patches: [] })
+      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: true, patches: [], explain: false })
+  })
+
+  it('routes --explain only with --dump-config', () => {
+    expect(parse(['--profile', 'web', '--dump-config', '--explain']))
+      .toEqual({ mode: 'dump-config', profile: 'web', defaultOnly: false, patches: [], explain: true })
+    expect(parse(['web', '--dump-config', '--patch', 'x.yml', '--explain']))
+      .toMatchObject({ mode: 'dump-config', explain: true, patches: ['x.yml'] })
+    expect(parse(['web', '--explain', '--dump-config']))
+      .toMatchObject({ mode: 'dump-config', explain: true })
+    expect(exitCode(['web', '--explain'])).toBe(1)
+    expect(exitCode(['web', '--dump-default-config', '--explain'])).toBe(1)
+    expect(exitCode(['web', '--dump-config-schema', '--explain'])).toBe(1)
+    expect(exitCode(['--dump-config', '--explain'])).toBe(1) // no profile
   })
 
   it('routes schema dumps with ordered overlays and explicit initialization', () => {

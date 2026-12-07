@@ -614,6 +614,26 @@ export interface ConfigDumpLayer {
   label: string
   /** The layer's patches, from {@link loadOverlayPatches} / {@link loadOptionalPatches}. */
   patches: PatchOptions[]
+  /** True for profile-mounted bundle layers; `--explain` collapses the rows they inserted that no later layer touched. */
+  bundle?: boolean
+}
+
+/** The provenance a `--explain` dump reports: who wrote each row, and in what order. */
+export interface ConfigDumpTrace {
+  /** Basename of the base config file, the origin every untouched row falls back to. */
+  base: string
+  /** Layer labels in application order; the last layer to touch a row wins it. */
+  layers: string[]
+  /** Labels of the bundle layers among {@link layers}, when the caller tagged them. */
+  bundles?: string[]
+  /**
+   * One record per composed row, in composed order; `patchedBy` lists every
+   * layer that changed the row, last one winning. The diff is by value: a
+   * layer that restates a row's config identically is not listed.
+   */
+  rows: { id: string; origin: string; patchedBy: string[] }[]
+  /** The labeled `warn` lines of patch entries that matched no row, in layer order. */
+  unmatched: string[]
 }
 
 /**
@@ -645,6 +665,9 @@ export interface ConfigDumpLayer {
  * @param absoluteConfigPath - the base config file `boot()` would include.
  * @param layers - overlay layers in application order (later wins).
  * @param warn - sink for skipped-patch diagnostics; defaults to stderr.
+ * @param trace - optional collector filled with the base file, the layer
+ * order, the bundle tags, the per-row winners, and the unmatched-patch lines
+ * for `--explain`; omit it to compose without collecting provenance.
  * @returns the composed entry list rendered as a YAML document with
  * source comment separators.
  */
@@ -653,6 +676,7 @@ export function renderConfigDump(
   absoluteConfigPath: string,
   layers: ConfigDumpLayer[],
   warn: (line: string) => void = line => void process.stderr.write(`${line}\n`),
+  trace?: ConfigDumpTrace,
 ): string {
   let content: string
   try {
@@ -691,6 +715,7 @@ export function renderConfigDump(
   let previous = base
   let previousWarnings: string[] = []
   const entryOrigins: { origin: string; patchedBy: string[] }[] = base.map(() => ({ origin: baseLabel, patchedBy: [] }))
+  if (trace !== undefined) trace.unmatched = [] // a reused collector must not accumulate
   let composed = base
   for (let count = 1; count <= layers.length; count += 1) {
     const layer = layers[count - 1]
@@ -699,8 +724,11 @@ export function renderConfigDump(
     const warnings: string[] = []
     composed = snapshot(count, warnings)
     for (const line of warnings.slice(previousWarnings.length)) {
-      warn(`${binName}: [${layer.label}] ${line}`)
+      const labeled = `${binName}: [${layer.label}] ${line}`
+      warn(labeled)
+      trace?.unmatched.push(labeled)
     }
+    // Value diff: a layer that restates a row identically does not join patchedBy.
     const before = previous.map(entry => JSON.stringify(entry))
     for (let index = 0; index < composed.length; index += 1) {
       if (index >= before.length) entryOrigins.push({ origin: layer.label, patchedBy: [] })
@@ -708,6 +736,16 @@ export function renderConfigDump(
     }
     previous = composed
     previousWarnings = warnings
+  }
+  if (trace !== undefined) {
+    trace.base = baseLabel
+    trace.layers = layers.map(layer => layer.label)
+    trace.bundles = layers.filter(layer => layer.bundle === true).map(layer => layer.label)
+    trace.rows = composed.map((row, index) => {
+      const record = entryOrigins[index]
+      /* v8 ignore next -- index-aligned with composed by construction */
+      return { id: row.id, origin: record?.origin ?? baseLabel, patchedBy: record?.patchedBy ?? [] }
+    })
   }
   return groupedDump(composed, entryOrigins)
 }
@@ -740,6 +778,46 @@ function groupedDump(
     group.push(composed[index])
   }
   flush()
+  return lines.join('\n') + '\n'
+}
+
+/**
+ * Render a {@link ConfigDumpTrace} as YAML comment lines for `--explain`: the
+ * base file, the layer order, every row a layer patched or an overlay inserted,
+ * one summary line per bundle whose inserted rows no later layer touched, and
+ * the patches that matched no row. Append it after the dump to keep the output
+ * one loadable YAML document.
+ * @param trace - the trace {@link renderConfigDump} collected.
+ * @returns the comment block, one comment line per record, newline-terminated.
+ */
+export function renderConfigTrace(trace: ConfigDumpTrace): string {
+  const lines: string[] = ['', '# -- explain --', `# base: ${trace.base}`]
+  lines.push('# layers (application order; the last layer to touch a row wins it):')
+  trace.layers.forEach((label, index) => lines.push(`#   ${index + 1}. ${label}`))
+  const bundles = new Set(trace.bundles ?? [])
+  const listed: ConfigDumpTrace['rows'] = []
+  const bundleCounts = new Map<string, number>()
+  let unchanged = 0
+  for (const row of trace.rows) {
+    if (row.patchedBy.length > 0 || (row.origin !== trace.base && !bundles.has(row.origin))) listed.push(row)
+    else if (bundles.has(row.origin)) bundleCounts.set(row.origin, (bundleCounts.get(row.origin) ?? 0) + 1)
+    else unchanged += 1
+  }
+  lines.push('# rows any layer changed (the last layer in a chain wins):')
+  for (const row of listed) {
+    lines.push(row.patchedBy.length === 0
+      ? `#   ${row.id}: inserted by ${row.origin}`
+      : `#   ${row.id}: ${[row.origin, ...row.patchedBy].join(' -> ')}`)
+  }
+  if (bundleCounts.size > 0) {
+    lines.push('# rows a bundle inserted and no later layer touched:')
+    for (const [label, count] of bundleCounts) lines.push(`#   ${label}: ${count} row${count === 1 ? '' : 's'}`)
+  }
+  if (unchanged > 0) lines.push(`#   (${unchanged} more row${unchanged === 1 ? '' : 's'} unchanged from ${trace.base})`)
+  if (trace.unmatched.length > 0) {
+    lines.push('# patches that matched no row:')
+    for (const line of trace.unmatched) lines.push(`#   ${line}`)
+  }
   return lines.join('\n') + '\n'
 }
 
