@@ -1756,6 +1756,7 @@ describe('default one-shot summarizer', () => {
     expect(lastText).toContain('Write concise English engineering prose.')
     expect(lastText).toContain('numeric values, function signatures, and syntax fragments.')
     expect(lastText).toContain('## Primary Request and Intent')
+    expect(lastText).toContain('## Evidence Appendix')
   })
 
   it('applies the routed model policy without changing the replayed prefix', async () => {
