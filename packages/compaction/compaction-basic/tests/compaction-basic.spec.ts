@@ -1604,6 +1604,51 @@ describe('default one-shot summarizer', () => {
       expect(options.messages.slice(0, -1)).toEqual(surface.slice(0, 2))
       expect(options.maxTokens).toBe(65_536)
     })
+
+    it('reserves the re-ask nudge so a tool-only answer stays within the window', async () => {
+      const call: ContentBlock = { type: 'tool-call', id: ToolCallId('call_1'), name: 'read', arguments: '{}' }
+      const harness = await summarizerHarness(
+        [{ type: 'text', text: 'summary' }],
+        undefined,
+        MODEL,
+        { auto: false, appendOnly: true, maxTokens: 65_536 },
+      )
+      const session = conversation(3)
+      session.append('request/header', {
+        header: {
+          config: { provider: MODEL, model: MODEL },
+          tools: [{ name: 'do_thing', description: 'd', parameters: { type: 'object' } }],
+        },
+        reason: 'resume',
+      })
+      const meter = harness.ctx.tokenMeter
+      const base = meter.measure(session).totalTokens
+      const contextWindow = base + 20_000
+      vi.spyOn(harness.ctx.llm, 'resolveModelInfo').mockImplementation((provider, model) => Promise.resolve({
+        provider, id: model, name: model, context: { contextWindow },
+      }))
+      // A tool-call-only first answer triggers the single re-ask, which replays the first
+      // request's messages plus one nudge message under the same output cap.
+      harness.adapter.queued = [[call], [{ type: 'text', text: 'summary' }]]
+      const nodes = session.surface.nodes
+      await harness.compact.compactRegion(nodes[0]!, nodes[1]!, agent(session, MODEL), SIGNAL)
+
+      expect(harness.adapter.calls).toHaveLength(2)
+      const reask = harness.adapter.calls[1]!
+      const instruction = reask.messages.at(-2)!
+      const nudge = reask.messages.at(-1)!
+      if (instruction.role !== 'user' || nudge.role !== 'user') {
+        throw new Error('expected user instruction and nudge messages on re-ask')
+      }
+      // The whole-surface room is priced against the replayed prompt, but a tool-only
+      // answer makes the summarizer re-ask with one extra nudge message. The reserved
+      // room must leave those nudge tokens or the re-ask input plus its cap exceeds the
+      // context window.
+      const reaskInput = base
+        + meter.estimateMessage(createUserMessage({ content: instruction.content, source: { kind: 'user' } }))
+        + meter.estimateMessage(createUserMessage({ content: nudge.content, source: { kind: 'user' } }))
+      expect(reaskInput + (reask.maxTokens ?? 0)).toBeLessThanOrEqual(contextWindow)
+    })
   })
 
   it('requires complete raw output when a subclass marks one local LLM stream call', () => {

@@ -29,7 +29,7 @@ import {
   compactSurfaceRegion,
   selectCompactableRange,
 } from './region.ts'
-import { COMPACTION_INSTRUCTION, summarizeWithLlm } from './summarizer.ts'
+import { COMPACTION_INSTRUCTION, NO_TOOLS_NUDGE, summarizeWithLlm } from './summarizer.ts'
 import type { SummarizationInput, SummaryResult } from './summarizer.ts'
 import type {
   BasicCompactionConfig,
@@ -394,9 +394,15 @@ export class BasicCompactionEngine extends CompactionEngine {
     const contextWindow = info.context?.contextWindow
     if (contextWindow === undefined) return undefined
     const meter = this.ctx.tokenMeter
+    // A tool-only first answer makes the summarizer re-ask with NO_TOOLS_NUDGE under the
+    // same cap, so the room must already leave that message's tokens to stay in the window.
     const prompt = meter.measure(agent.session).totalTokens
       + meter.estimateMessage(createUserMessage({
         content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
+        source: { kind: 'user' },
+      }))
+      + meter.estimateMessage(createUserMessage({
+        content: [{ type: 'text', text: NO_TOOLS_NUDGE }],
         source: { kind: 'user' },
       }))
     const room = Math.min(config.maxTokens, contextWindow - prompt)

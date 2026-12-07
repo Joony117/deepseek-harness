@@ -89,9 +89,10 @@ export const COMPACTION_INSTRUCTION = [
 /**
  * Sent once, after the instruction, when the model answered the instruction
  * with only tool calls. The rejected output is not replayed, so the request is
- * the first one's cached prefix plus this message.
+ * the first one's cached prefix plus this message. The append-only room
+ * reservation prices this exact text so the re-ask stays inside the window.
  */
-const NO_TOOLS_NUDGE =
+export const NO_TOOLS_NUDGE =
   'Tool calls are disabled for this request; any tool call is discarded. Do not call a tool. Output only the checkpoint text in the structure above.'
 
 /** Framing that makes the replacement user message established context. */
