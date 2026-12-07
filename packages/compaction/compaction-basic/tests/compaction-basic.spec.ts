@@ -1930,6 +1930,60 @@ describe('default one-shot summarizer', () => {
     expect(adapter.calls).toHaveLength(1)
   })
 
+  it('strips leading reasoning blocks and trailing summary wrapper tags while keeping rawOutput verbatim', async () => {
+    const leaked = [
+      '<reasoning>',
+      'Draft outline:',
+      '## Primary Request and Intent',
+      '- scratchpad draft',
+      '</reasoning>',
+      '## Primary Request and Intent',
+      '- preserve real checkpoint',
+      '</summary>',
+    ].join('\n')
+    const { compact } = await summarizerHarness([{ type: 'text', text: leaked }])
+    const output = await compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL))
+
+    expect(output.summary).toEqual([
+      { type: 'text', text: '## Primary Request and Intent\n- preserve real checkpoint' },
+    ])
+    expect(output.rawOutput).toEqual([{ type: 'text', text: leaked }])
+  })
+
+  it('strips leading comment preamble before the first checkpoint heading', async () => {
+    const leaked = '<comment>internal preamble</comment>\nSure, here is the checkpoint:\n## Primary Request and Intent\n- clean body'
+    const { compact } = await summarizerHarness([{ type: 'text', text: leaked }])
+    const output = await compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL))
+
+    expect(output.summary).toEqual([
+      { type: 'text', text: '## Primary Request and Intent\n- clean body' },
+    ])
+    expect(output.rawOutput).toEqual([{ type: 'text', text: leaked }])
+  })
+
+  it('fails closed when a text block contains only reasoning markup', async () => {
+    const { adapter, compact } = await summarizerHarness([
+      { type: 'text', text: '<reasoning>private thoughts only</reasoning>' },
+    ])
+    await expect(compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL)))
+      .rejects.toThrow('summarization produced no text summary content')
+    expect(adapter.calls).toHaveLength(1)
+  })
+
+  it('strips scratchpad tags split across consecutive text blocks', async () => {
+    const blocks: ContentBlock[] = [
+      { type: 'text', text: '<reaso' },
+      { type: 'text', text: 'ning>draft scratchpad</reasoning>\n## Primary Request and Intent\n- split tag handled' },
+    ]
+    const { compact } = await summarizerHarness(blocks)
+    const output = await compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL))
+
+    expect(output.summary).toEqual([
+      { type: 'text', text: '## Primary Request and Intent\n- split tag handled' },
+    ])
+    expect(output.rawOutput).toEqual(blocks)
+  })
+
   it('rejects image summary output instead of silently dropping it', async () => {
     const { compact } = await summarizerHarness([
       {

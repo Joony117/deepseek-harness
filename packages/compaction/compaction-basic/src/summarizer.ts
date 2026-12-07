@@ -22,6 +22,14 @@ interface SummaryConfig {
 const SUMMARY_OPEN_TAG = '<compacted-summary>'
 const SUMMARY_CLOSE_TAG = '</compacted-summary>'
 
+/** First Markdown heading required by `COMPACTION_INSTRUCTION`. */
+const FIRST_SECTION_HEADING = '## Primary Request and Intent'
+
+/** Closed reasoning/scratchpad markup that may leak into text blocks. */
+const REASONING_BLOCK_RE = /<(?:think|reasoning|thought|analysis)\b[^>]*>[\s\S]*?<\/(?:think|reasoning|thought|analysis)>/gi
+const FIRST_SECTION_HEADING_RE = new RegExp(`^${FIRST_SECTION_HEADING}\\b`, 'm')
+const TRAILING_WRAPPER_CLOSE_RE = /(?:\s*<\/(?:summary|compacted-summary)>)+$/i
+
 /**
  * The adapter-owned reasoning level meaning "produce no thinking". A thinking
  * model spends the summarization output cap on reasoning before it writes a
@@ -42,7 +50,7 @@ export const COMPACTION_INSTRUCTION = [
   '',
   'Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.',
   '',
-  '## Primary Request and Intent',
+  FIRST_SECTION_HEADING,
   "- [the user's original and evolving goals; quote verbatim where the exact wording matters]",
   '',
   '## Key Technical Concepts',
@@ -299,12 +307,32 @@ function finishError(finish: FinishReason): Error | undefined {
   }
 }
 
-/** Reject visual output and keep only text before synthesizing a user message. */
+/**
+ * Strip leaked scratchpad markup, pre-heading preamble, and trailing wrapper
+ * close tags from projected summary text while leaving `rawOutput` untouched.
+ */
+function normalizeSummaryText(raw: string): string {
+  // Strip closed reasoning/scratchpad blocks before heading anchoring so a
+  // heading drafted inside `<reasoning>...</reasoning>` is never matched.
+  let cleaned = raw.replace(REASONING_BLOCK_RE, '')
+  const heading = FIRST_SECTION_HEADING_RE.exec(cleaned)
+  if (heading !== null) {
+    cleaned = cleaned.slice(heading.index)
+  }
+  return cleaned.trim().replace(TRAILING_WRAPPER_CLOSE_RE, '').trim()
+}
+
+/** Reject visual output and keep only normalized text before synthesizing a user message. */
 function summaryText(
   blocks: readonly ContentBlock[],
 ): Array<Extract<ContentBlock, { type: 'text' }>> {
   if (contentHasImage(blocks)) {
     throw new LlmError('compaction summary cannot contain image output', 'UNSUPPORTED_CONTENT')
   }
-  return blocks.filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+  const combined = blocks
+    .filter((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')
+    .map(block => block.text)
+    .join('')
+  const normalized = normalizeSummaryText(combined)
+  return normalized.length === 0 ? [] : [{ type: 'text', text: normalized }]
 }
