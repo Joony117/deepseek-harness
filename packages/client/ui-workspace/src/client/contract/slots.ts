@@ -330,6 +330,18 @@ export type WorkspaceBrowserInjected = {
   unarchiveSession: (sessionId: SessionId) => Promise<void>
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>
+  /**
+   * Archive a batch of sessions. Sessions that refuse (running work) are
+   * skipped; the count of skipped sessions is reported through a toast.
+   * Non-archive errors are logged.
+   */
+  archiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
+  /**
+   * Permanently remove one Session log. Resolves `undefined` only once the Host
+   * confirms durable absence, else the failure; the Host's removal event, not
+   * this call, takes the row away.
+   */
+  deleteSession: (sessionId: SessionId) => Promise<SessionDeleteFailure | undefined>
 }
 
 /** The browser's declared viewing store handle, shared with the row actions that write view state. */
@@ -365,6 +377,8 @@ export type RowToast =
    * a report can be searched by it — and any other failure's own message.
    */
   | { kind: 'createFailed'; message: string }
+  /** Some sessions in a bulk archive were still running and were skipped. */
+  | { kind: 'bulkArchiveSkipped'; count: number }
 
 /** The notice on display; `seq` keys remounts so a repeated notice restarts its hold. */
 export type RowToastState = RowToast & { seq: number }

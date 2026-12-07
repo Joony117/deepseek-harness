@@ -25,6 +25,10 @@
   background-color: var(--dsw-alias-interactive-bg-hover);
 }
 
+.sessionRow.multiSelected {
+  background-color: var(--dsw-alias-bg-multi-select);
+}
+
 .dragPreview {
   background: var(--dsw-specific-sidebar-fill);
 }

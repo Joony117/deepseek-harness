@@ -11,6 +11,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { HostObservable, PropsRenderSlots, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ShortcutCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
+import type { ActionSpec, CommandContribution } from '@deepseek-ai/dsh-client-ui-commands/client'
 import { RemoteError, StaticRemoteAccess, TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { apply, inject } from '@deepseek-ai/dsh-client-ui-workspace/client'
@@ -57,7 +58,7 @@ const workspaceState = (
 
 const ALLOWED: HostObservable<boolean> = createSnapshotStore(true)
 
-async function bench(access: 'fake' | 'static' = 'fake') {
+async function bench(access: 'fake' | 'static' = 'fake', allows: (action: string) => boolean = () => true) {
   const ctx = new Context()
   const commands = new Map<string, ShortcutCommand>()
   ctx.provide('shortcuts', {
@@ -75,7 +76,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   const accessSource = vi.fn((_kind: string, _id: string, _action: string): HostObservable<boolean> => ALLOWED)
   const stopGuard = vi.fn()
   const whenResourceAccess = vi.fn((): () => void => stopGuard)
-  if (access === 'static') new StaticRemoteAccess(ctx)
+  if (access === 'static') new StaticRemoteAccess(ctx, allows)
   else ctx.provide('remoteAccess', { source: accessSource, whenAccess: vi.fn(() => () => {}), whenResourceAccess })
   const create = vi.fn(async (input: { name: string } | { path: string }) => ({
     workspaceId: 'ws-new' as never,
@@ -346,7 +347,8 @@ describe('ui-workspace apply', () => {
     expect(rowToastEntry.store).toBeUndefined()
     expect(b.slots.entries('workspace.toast').map(row => row.options.key)).toEqual([
       'sessionIdCopied', 'sessionIdCopyFailed', 'pinFailed', 'unpinFailed', 'archivedNotOpenable',
-      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'forkRequiresOpen', 'archived', 'stoppedAndArchived',
+      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'forkRequiresOpen', 'bulkArchiveSkipped',
+      'archived', 'stoppedAndArchived',
     ])
     for (const registration of b.slots.entries('workspace.toast')) {
       expect(registration.locale).toBe('workspace')
@@ -557,6 +559,47 @@ describe('ui-workspace apply', () => {
     }
     // A rejected archive raises no notice.
     expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'archived', sessionId: 'one', seq: 1 })
+  })
+
+  it('bulk archives every target silently when nothing refuses', async () => {
+    const b = await bench()
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const archiveSession = vi.spyOn(b.ctx.uiWorkspace, 'archiveSession').mockResolvedValue(undefined)
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+
+    await browser.archiveSessions([sid('one'), sid('two')])
+    expect(archiveSession.mock.calls).toEqual([['one'], ['two']])
+    expect(toast.hooks.toast.getSnapshot()).toBeNull()
+  })
+
+  it('bulk archive skips running sessions, logs other failures, and reports the skip count once', async () => {
+    const b = await bench()
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const refusal = Object.assign(new Error('workspace session archive failed: workspace/session-active: active'), {
+      name: 'WorkspaceArchiveError',
+      rpcError: new RemoteError('workspace/session-active', 'active', { sessionId: sid('busy'), activity: [{ kind: 'turn' as const }] }),
+    })
+    const otherFailure = new Error('archive exploded')
+    const archiveSession = vi.spyOn(b.ctx.uiWorkspace, 'archiveSession')
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(refusal)
+      .mockRejectedValueOnce(otherFailure)
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await browser.archiveSessions([sid('one'), sid('busy'), sid('two')])
+      expect(archiveSession.mock.calls).toEqual([['one'], ['busy'], ['two']])
+      // The non-activity failure is a console diagnostic, not a skip.
+      expect(warn).toHaveBeenCalledWith('session archive rejected:', otherFailure)
+    } finally {
+      warn.mockRestore()
+    }
+    // The running refusal reports through one toast carrying its count.
+    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkArchiveSkipped', count: 1, seq: 1 })
   })
 
   it('turns the Host\'s running-work refusal into the stop-and-archive confirmation, which archives with stopActivity', async () => {
@@ -1045,4 +1088,62 @@ it('captures Workspace menu requests, rechecks mutable access, and withdraws reg
   await pending.ready
   await fiber.dispose()
   expect(pending.source.getSnapshot()).toEqual([])
+})
+
+describe('the /clear command contribution (fork)', () => {
+  /** A commandUi double: captures contributions and one shared disposer for withdrawal. */
+  function commandUiDouble() {
+    const contributions: CommandContribution[] = []
+    const dispose = vi.fn()
+    return {
+      contributions,
+      dispose,
+      service: {
+        register: (contribution: CommandContribution) => { contributions.push(contribution); return dispose },
+        decorate: vi.fn(), dismiss: vi.fn(), popupFor: vi.fn(),
+      } as never,
+    }
+  }
+
+  it('registers /clear for session-creating peers and withdraws it on unload', async () => {
+    const b = await bench('static')
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const double = commandUiDouble()
+    b.ctx.provide('commandUi', double.service)
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    expect(double.contributions.map(contribution => contribution.name)).toEqual(['clear'])
+    const clear = double.contributions[0]!
+    expect(clear.label?.()).toBe('清空对话')
+    expect(clear.description?.()).toBe('在当前工作区打开一个新的空白会话')
+    // Subagent history never offers the command; an ordinary session does.
+    expect(clear.available({ sessionId: sid('one') } as never)).toBe(true)
+    vi.spyOn(b.ctx.sessions, 'subagentAddress').mockReturnValue({ parentSessionId: sid('parent') } as never)
+    expect(clear.available({ sessionId: sid('one') } as never)).toBe(false)
+    await b.ctx.fiber.dispose()
+    expect(double.dispose).toHaveBeenCalledOnce()
+  })
+
+  it('clears by opening a replaced blank session in the invoking session\'s workspace', async () => {
+    const b = await bench('static')
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const double = commandUiDouble()
+    b.ctx.provide('commandUi', double.service)
+    b.setWorkspaces(workspaceState([workspace('alpha', ['one', 'two']), workspace('beta', ['three'])]))
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const startSession = vi.spyOn(b.ctx.uiWorkspace, 'startSession').mockImplementation(() => {})
+    const { ui } = double.contributions[0]!
+    expect(ui.kind).toBe('action')
+    const action = ui as ActionSpec
+    action.run({ sessionId: sid('two') } as never)
+    expect(startSession).toHaveBeenCalledExactlyOnceWith('alpha' as WorkspaceId, { whenDraftExists: 'replace' })
+  })
+
+  it('stays unregistered when the peer cannot create sessions', async () => {
+    const b = await bench('static', action => action !== 'session/create')
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const double = commandUiDouble()
+    b.ctx.provide('commandUi', double.service)
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    expect(double.contributions).toEqual([])
+  })
 })

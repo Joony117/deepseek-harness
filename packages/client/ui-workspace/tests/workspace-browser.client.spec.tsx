@@ -148,6 +148,8 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     renameWorkspace: vi.fn(async () => {}),
     deleteWorkspace: vi.fn(async () => {}),
     unarchiveSession: vi.fn(async () => {}),
+    archiveSessions: vi.fn(async () => {}),
+    deleteSession: vi.fn(async () => undefined),
     insertWorkspaceBefore: vi.fn(async () => {}),
     createWorkspace: vi.fn(async () => workspace('created', [])),
     useDirectoryFlow: bindSnapshotSelector({ getSnapshot: () => true, subscribe: () => () => {} }),
@@ -2834,5 +2836,310 @@ describe('Workspace tree grouping', () => {
     fireEvent.dragEnd(alpha)
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledOnce()
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledWith(wid('alpha'), wid('gamma'))
+  })
+})
+
+describe('multiselect bulk actions (fork)', () => {
+  /** Three sessions of one expanded Workspace, rendered in the given order. */
+  function mountTree(ids: readonly string[], overrides: Partial<WorkspaceBrowserProps> = {}) {
+    const preferences = createWorkspaceViewStore().create()
+    preferences.actions.setGroupExpanded('alpha', true)
+    preferences.actions.setSessionOrder('alpha', [...ids], {})
+    return mount({
+      useSessions: hook(sessionState(ids.map((id, index) => summary(id, ids.length - index)))),
+      useWorkspaces: hook(workspaceState([workspace('alpha', [...ids])])),
+      ...overrides,
+    })
+  }
+  /** Persist an archived filter before mount; the mounted store hydrates it. */
+  function withFilter(filter: 'default' | 'show' | 'only'): void {
+    createWorkspaceViewStore().create().actions.setArchivedFilter(filter)
+  }
+  const row = (id: string): HTMLElement =>
+    screen.getByText(id).closest('[role="treeitem"]') as HTMLElement
+  const bar = (): HTMLElement => screen.getByRole('toolbar', { name: '批量会话操作' })
+
+  it('toggles rows with Ctrl/Cmd clicks and reports the count in the bulk bar', () => {
+    const open = vi.fn()
+    mountTree(['s1', 's2', 's3'], { open })
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    fireEvent.click(row('s2'), { metaKey: true })
+    expect(bar().textContent).toContain('已选 2 个')
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    expect(row('s1').getAttribute('aria-selected')).toBe('false')
+    expect(row('s2').getAttribute('aria-selected')).toBe('true')
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it('extends the selection from the anchor to a Shift click backwards', () => {
+    mountTree(['s1', 's2', 's3'])
+    fireEvent.click(row('s3'), { ctrlKey: true })
+    fireEvent.click(row('s1'), { shiftKey: true })
+    expect(bar().textContent).toContain('已选 3 个')
+    for (const id of ['s1', 's2', 's3']) expect(row(id).getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('replaces the selection with the forward range and moves the anchor', () => {
+    mountTree(['s1', 's2', 's3'])
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    fireEvent.click(row('s2'), { ctrlKey: true })
+    fireEvent.click(row('s3'), { shiftKey: true })
+    expect(bar().textContent).toContain('已选 2 个')
+    expect(row('s1').getAttribute('aria-selected')).toBe('false')
+    expect(row('s2').getAttribute('aria-selected')).toBe('true')
+    expect(row('s3').getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('anchors a Shift range at the main session when no row was clicked yet', () => {
+    const preferences = createWorkspaceViewStore().create()
+    preferences.actions.setGroupExpanded('alpha', true)
+    preferences.actions.setSessionOrder('alpha', ['s1', 's2', 's3'], {})
+    mount({
+      useSessions: hook(sessionState([summary('s1', 3), summary('s2', 2), summary('s3', 1)], { main: sid('s1') })),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['s1', 's2', 's3'])])),
+    })
+    fireEvent.click(row('s3'), { shiftKey: true })
+    expect(bar().textContent).toContain('已选 3 个')
+  })
+
+  it('selects only the clicked row when a Shift click has neither anchor nor main session', () => {
+    mountTree(['s1', 's2', 's3'])
+    fireEvent.click(row('s2'), { shiftKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    expect(row('s2').getAttribute('aria-selected')).toBe('true')
+    expect(row('s1').getAttribute('aria-selected')).toBe('false')
+    expect(row('s3').getAttribute('aria-selected')).toBe('false')
+  })
+
+  it('opens the session and clears the selection on a plain click', () => {
+    const open = vi.fn()
+    mountTree(['s1', 's2'], { open })
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    expect(screen.queryByRole('toolbar')).toBeTruthy()
+    fireEvent.click(row('s2'))
+    expect(open).toHaveBeenCalledWith(sid('s2'))
+    expect(screen.queryByRole('toolbar')).toBeNull()
+  })
+
+  it('clears the selection on Escape and on the bar clear button', () => {
+    mountTree(['s1', 's2'])
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    fireEvent.click(row('s2'), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '清除选择' }))
+    expect(screen.queryByRole('toolbar')).toBeNull()
+  })
+
+  it('hides the bulk bar while searching and restores it when the query empties', async () => {
+    vi.useFakeTimers()
+    try {
+      mountTree(['s1', 's2'])
+      fireEvent.click(row('s1'), { ctrlKey: true })
+      expect(screen.queryByRole('toolbar')).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: '搜索会话' }))
+      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+      fireEvent.change(input, { target: { value: 's' } })
+      expect(screen.queryByRole('toolbar')).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+      fireEvent.change(input, { target: { value: '' } })
+      expect(screen.queryByRole('toolbar')).toBeTruthy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('archives the whole selection through the injected bulk hop', () => {
+    const archiveSessions = vi.fn(async () => {})
+    mountTree(['s1', 's2'], { archiveSessions })
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    fireEvent.click(row('s2'), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '归档会话' }))
+    expect(archiveSessions).toHaveBeenCalledWith([sid('s1'), sid('s2')])
+  })
+
+  it('offers unarchive under the only-archived filter and for an all-archived selection', () => {
+    withFilter('only')
+    mountTree(['gone'], {
+      useSessions: hook(sessionState([summary('gone', 1)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['gone'])], [sid('gone')])),
+    })
+    fireEvent.click(row('gone'), { ctrlKey: true })
+    expect(screen.getByRole('button', { name: '取消归档' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '归档会话' })).toBeNull()
+  })
+
+  it('offers unarchive once every picked row is archived, and archive otherwise', () => {
+    withFilter('show')
+    mountTree(['alive', 'gone'], {
+      useSessions: hook(sessionState([summary('alive', 2), summary('gone', 1)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['alive', 'gone'])], [sid('gone')])),
+    })
+    fireEvent.click(row('alive'), { ctrlKey: true })
+    fireEvent.click(row('gone'), { ctrlKey: true })
+    expect(screen.getByRole('button', { name: '归档会话' })).toBeTruthy()
+    fireEvent.click(row('alive'), { ctrlKey: true })
+    expect(screen.getByRole('button', { name: '取消归档' })).toBeTruthy()
+  })
+
+  it('hides the bulk actions the session cannot perform', () => {
+    const b = mountTree(['s1'], {
+      useSessionAccess: (_sessionId, action) => action !== 'session/delete',
+    })
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    expect(screen.getByRole('button', { name: '归档会话' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '删除' })).toBeNull()
+    rerender(b, {
+      useSessionAccess: (_sessionId, action) => !action.startsWith('workspace/'),
+    })
+    expect(screen.queryByRole('button', { name: '归档会话' })).toBeNull()
+    expect(screen.getByRole('button', { name: '删除' })).toBeTruthy()
+  })
+
+  it('prunes a deleted session from the selection', () => {
+    withFilter('show')
+    const b = mountTree(['s1', 'gone'], {
+      useSessions: hook(sessionState([summary('s1', 2), summary('gone', 1)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['s1', 'gone'])], [sid('gone')])),
+    })
+    fireEvent.click(row('gone'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    rerender(b, { useSessions: hook(sessionState([summary('s1', 2)])) })
+    expect(screen.queryByRole('toolbar')).toBeNull()
+  })
+
+  it('prunes a selection hidden by switching to the default archived filter', () => {
+    withFilter('show')
+    const b = mountTree(['s1', 'gone'], {
+      useSessions: hook(sessionState([summary('s1', 2), summary('gone', 1)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['s1', 'gone'])], [sid('gone')])),
+    })
+    fireEvent.click(row('gone'), { ctrlKey: true })
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 2 个')
+    act(() => { b.store.actions.setArchivedFilter('default') })
+    expect(bar().textContent).toContain('已选 1 个')
+    expect(row('s1').getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('prunes a selection the only-archived filter no longer shows', () => {
+    withFilter('only')
+    const b = mountTree(['gone'], {
+      useSessions: hook(sessionState([summary('gone', 1)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['gone'])], [sid('gone')])),
+    })
+    fireEvent.click(row('gone'), { ctrlKey: true })
+    expect(bar().textContent).toContain('已选 1 个')
+    rerender(b, { useWorkspaces: hook(workspaceState([workspace('alpha', ['gone'])])) })
+    expect(screen.queryByRole('toolbar')).toBeNull()
+  })
+
+  it('confirms a bulk delete, deletes every target in order, and keeps rows until the Host removes them', async () => {
+    const deleteSession = vi.fn(async () => undefined)
+    mountTree(['s1', 's2', 's3', 's4'], { deleteSession })
+    for (const id of ['s1', 's2', 's3', 's4']) fireEvent.click(row(id), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.textContent).toContain('删除 4 个会话？')
+    expect(dialog.textContent).toContain('s1, s2, s3 以及另外 1 个')
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => {
+      expect(deleteSession.mock.calls).toEqual([[sid('s1')], [sid('s2')], [sid('s3')], [sid('s4')]])
+    })
+    await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
+    // Delete invariant: only the Host's removal takes rows down, not the local pass.
+    for (const id of ['s1', 's2', 's3', 's4']) expect(row(id)).toBeTruthy()
+  })
+
+  it('names one target in the singular title', async () => {
+    const deleteSession = vi.fn(async () => undefined)
+    mountTree(['solo'], { deleteSession })
+    fireEvent.click(row('solo'), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    expect(screen.getByRole('dialog').textContent).toContain('删除 1 个会话？')
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
+    expect(deleteSession).toHaveBeenCalledExactlyOnceWith(sid('solo'))
+  })
+
+  it('keeps the dialog open and lists refusals until a retry succeeds', async () => {
+    const deleteSession = vi.fn()
+      .mockResolvedValueOnce({ reason: 'running', message: 'generic host sentence' })
+      .mockResolvedValueOnce({ message: 'disk exploded' })
+      .mockRejectedValueOnce('plain failure')
+      .mockResolvedValue(undefined)
+    mountTree(['s1', 's2', 's3'], { deleteSession })
+    for (const id of ['s1', 's2', 's3']) fireEvent.click(row(id), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('该会话正在运行，请先停止后再删除。 disk exploded plain failure')
+    })
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(row('s1')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
+    expect(deleteSession).toHaveBeenCalledTimes(6)
+  })
+
+  it('ignores close requests while the delete pass is in flight', async () => {
+    let release: (() => void) | undefined
+    const deleteSession = vi.fn(() => new Promise<undefined>((resolve) => { release = () => resolve(undefined) }))
+    mountTree(['s1'], { deleteSession })
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    expect(screen.getByRole('status').textContent).toBe('正在删除会话…')
+    expect((screen.getByRole('button', { name: '删除会话' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    act(() => { release?.() })
+    await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
+  })
+
+  it('keeps the anchor across Shift range adjustments and updates it on plain clicks', () => {
+    mountTree(['s1', 's2', 's3', 's4'])
+    fireEvent.click(row('s1'))
+    fireEvent.click(row('s4'), { shiftKey: true })
+    expect(bar().textContent).toContain('已选 4 个')
+    // A second Shift+click shrinks the range from the same anchor (s1), not from s4.
+    fireEvent.click(row('s2'), { shiftKey: true })
+    expect(bar().textContent).toContain('已选 2 个')
+    expect(row('s1').getAttribute('aria-selected')).toBe('true')
+    expect(row('s2').getAttribute('aria-selected')).toBe('true')
+    expect(row('s3').getAttribute('aria-selected')).toBe('false')
+    expect(row('s4').getAttribute('aria-selected')).toBe('false')
+  })
+
+  it('unarchives every selected session when unarchiveMode is active', async () => {
+    withFilter('only')
+    const unarchiveSession = vi.fn(async () => {})
+    const archiveSessions = vi.fn(async () => {})
+    mountTree(['g1', 'g2'], {
+      unarchiveSession,
+      archiveSessions,
+      useSessions: hook(sessionState([summary('g1', 2), summary('g2', 1)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['g1', 'g2'])], [sid('g1'), sid('g2')])),
+    })
+    fireEvent.click(row('g1'), { ctrlKey: true })
+    fireEvent.click(row('g2'), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '取消归档' }))
+    await waitFor(() => {
+      expect(unarchiveSession.mock.calls).toEqual([[sid('g1')], [sid('g2')]])
+    })
+    expect(archiveSessions).not.toHaveBeenCalled()
+  })
+
+  it('closes the dialog on Escape and keeps the selection for retry', () => {
+    mountTree(['s1'])
+    fireEvent.click(row('s1'), { ctrlKey: true })
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('toolbar')).toBeTruthy()
   })
 })

@@ -72,6 +72,9 @@
       "path": "../ui-session"
     },
     {
+      "path": "../../util/brand"
+    },
+    {
       "path": "../../util/values"
     },
     {
@@ -85,6 +88,9 @@
     },
     {
       "path": "../ui-context-menu"
+    },
+    {
+      "path": "../ui-commands"
     }
   ]
 }

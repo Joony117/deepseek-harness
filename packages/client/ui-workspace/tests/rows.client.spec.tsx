@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { contextMenuHook } from '@deepseek-ai/dsh-client-test-runtime'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, createEvent, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -14,6 +14,7 @@ import type { RowDragProps } from '../src/client/rows/Rows.tsx'
 import {
   ProjectRowItem as ProjectRowItemComponent, SearchResultItem, SessionNodeItem as SessionNodeItemComponent,
 } from '../src/client/rows/Rows.tsx'
+import { BulkDeleteSessionsDialog } from '../src/client/rows/BulkDeleteSessions.tsx'
 import type { GroupNode, SearchResultNode, SessionNode } from '../src/client/tree.ts'
 import { en, zh } from '../src/client/locales.ts'
 import rowCss from '../src/client/rows/Rows.module.css'
@@ -1545,4 +1546,124 @@ it.each([['未命名', t], ['Untitled', tEn]])('labels unnamed search results as
     onUnarchive={vi.fn()} useSessionAccess={allowAllAccess.useSessionAccess} t={translate} />)
   fireEvent.click(screen.getByText(label))
   expect(onOpen).toHaveBeenCalledWith(result.id)
+})
+
+describe('multiselect row interactions (fork)', () => {
+  const node: SessionNode = {
+    id: sid('row-1'), title: 'First', blank: false, running: false,
+    runningSubagentCount: 0, completed: false, updatedAt: 0, pinned: false, archived: false,
+  }
+
+  it('routes modifier clicks to the selection handler and plain clicks to open', () => {
+    const onOpen = vi.fn()
+    const onSelectionClick = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen}
+      onSelectionClick={onSelectionClick} t={t} />)
+    const row = screen.getByRole('treeitem')
+    fireEvent.click(row, { shiftKey: true })
+    expect(onSelectionClick).toHaveBeenCalledExactlyOnceWith(node.id, { shiftKey: true, ctrlKey: false, metaKey: false })
+    expect(onOpen).not.toHaveBeenCalled()
+    fireEvent.click(row, { ctrlKey: true })
+    expect(onSelectionClick).toHaveBeenLastCalledWith(node.id, { shiftKey: false, ctrlKey: true, metaKey: false })
+    fireEvent.click(row, { metaKey: true })
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+    fireEvent.click(row)
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+  })
+
+  it('falls back to open for modifier clicks without a selection handler', () => {
+    const onOpen = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen} t={t} />)
+    fireEvent.click(screen.getByRole('treeitem'), { ctrlKey: true })
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+  })
+
+  it('marks multiselect rows without opening them and keeps keyboard opens plain', () => {
+    const onOpen = vi.fn()
+    const view = render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen}
+      multiSelected t={t} />)
+    const row = screen.getByRole('treeitem')
+    expect(row.getAttribute('aria-selected')).toBe('true')
+    expect(row.className).toContain('multiSelected')
+    // A modifier click without a selection handler still opens: selection is opt-in per browser.
+    fireEvent.click(row, { ctrlKey: true })
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+    // Keyboard open stays a plain open even while the row is part of a selection.
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(onOpen).toHaveBeenCalledTimes(2)
+    view.rerender(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen} t={t} />)
+    expect(screen.getByRole('treeitem').getAttribute('aria-selected')).toBe('false')
+    expect(screen.getByRole('treeitem').className).not.toContain('multiSelected')
+  })
+})
+
+describe('BulkDeleteSessionsDialog (fork)', () => {
+  function renderDialog(overrides: Partial<ComponentProps<typeof BulkDeleteSessionsDialog>> = {}) {
+    const onClose = vi.fn()
+    const deleteSession = vi.fn(async () => undefined)
+    render(<BulkDeleteSessionsDialog request={{ ids: [sid('s1')], titles: ['First'] }}
+      deleteSession={deleteSession} onClose={onClose} t={t} {...overrides} />)
+    return { onClose, deleteSession }
+  }
+
+  it('previews the titles, deletes each target in order, and closes on full success', async () => {
+    const { onClose, deleteSession } = renderDialog({
+      request: { ids: [sid('s1'), sid('s2')], titles: ['First', 'Second'] },
+    })
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.textContent).toContain('删除 2 个会话？')
+    expect(dialog.textContent).toContain('First, Second')
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => {
+      expect(deleteSession.mock.calls).toEqual([[sid('s1')], [sid('s2')]])
+    })
+    await waitFor(() => { expect(onClose).toHaveBeenCalledOnce() })
+  })
+
+  it('previews the first three titles and counts the rest', () => {
+    renderDialog({
+      request: { ids: ['a', 'b', 'c', 'd', 'e'].map(sid), titles: ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon'] },
+    })
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.textContent).toContain('删除 5 个会话？')
+    expect(dialog.textContent).toContain('Alpha, Beta, Gamma 以及另外 2 个')
+  })
+
+  it('keeps the dialog open and lists refusals until a retry succeeds', async () => {
+    const deleteSession = vi.fn()
+      .mockResolvedValueOnce({ reason: 'running', message: 'generic host sentence' })
+      .mockResolvedValueOnce({ message: 'disk exploded' })
+      .mockRejectedValueOnce('plain failure')
+      .mockResolvedValue(undefined)
+    const { onClose } = renderDialog({
+      request: { ids: [sid('s1'), sid('s2'), sid('s3')], titles: ['s1', 's2', 's3'] },
+      deleteSession,
+    })
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toBe('该会话正在运行，请先停止后再删除。 disk exploded plain failure')
+    })
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(onClose).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    await waitFor(() => { expect(onClose).toHaveBeenCalledOnce() })
+    expect(deleteSession).toHaveBeenCalledTimes(6)
+  })
+
+  it('ignores close requests and shows progress while the pass runs', async () => {
+    let release: (() => void) | undefined
+    const deleteSession = vi.fn(() => new Promise<undefined>((resolve) => { release = () => resolve(undefined) }))
+    const { onClose } = renderDialog({ deleteSession })
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    expect(screen.getByRole('status').textContent).toBe('正在删除会话…')
+    expect((screen.getByRole('button', { name: '删除会话' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true)
+    // The header close stays live but the guarded close drops the request.
+    fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(onClose).not.toHaveBeenCalled()
+    act(() => { release?.() })
+    await waitFor(() => { expect(onClose).toHaveBeenCalledOnce() })
+  })
 })

@@ -80,6 +80,15 @@ export function registerToasts(
         }),
       }),
     }, ToastEntry<PropsRuntime<'workspace.toast', 'forkRequiresOpen'>>)
+    yield ctx.slots.register({
+      name: 'workspace.toast', key: 'bulkArchiveSkipped', locale: 'workspace',
+      inject: (): ToastDisplayInjected<'bulkArchiveSkipped'> => ({
+        display: (notice, t) => ({
+          text: t(notice.count === 1 ? 'toast.bulkArchiveSkipped.one' : 'toast.bulkArchiveSkipped.other', { n: notice.count }),
+          tone: 'warning', holdMs: 6000,
+        }),
+      }),
+    }, ToastEntry<PropsRuntime<'workspace.toast', 'bulkArchiveSkipped'>>)
     for (const key of ['archived', 'stoppedAndArchived'] as const) {
       yield ctx.slots.register({
         name: 'workspace.toast', key, locale: 'workspace', store: viewStore,

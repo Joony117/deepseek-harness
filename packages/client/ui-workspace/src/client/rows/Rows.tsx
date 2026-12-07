@@ -566,6 +566,9 @@ export function SearchResultItem({
   )
 }
 
+/** Modifier keys on a session row click (Shift range, Ctrl/Cmd toggle). */
+export interface RowClickModifiers { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }
+
 /**
  * One top-level 32px session row: leading 16px cell (status dot, or the
  * leading seat while the row's primary state is idle), title, relative time or
@@ -595,7 +598,7 @@ export function SearchResultItem({
  */
 export function SessionNodeItem({
   node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuTarget,
-  useContextMenu, onReveal, drag, home, useSessionAccess, t,
+  useContextMenu, onReveal, drag, home, useSessionAccess, t, multiSelected, onSelectionClick,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
   renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
@@ -612,6 +615,10 @@ export function SessionNodeItem({
   drag?: RowDragProps | undefined
   /** Host account home; POSIX home-rooted hover paths display as `~`. */
   home?: string | undefined
+  /** Whether this row is part of the current multiselect (Shift/Ctrl-click range or toggle). */
+  multiSelected?: boolean | undefined
+  /** Handle a modifier click (Shift range or Ctrl/Cmd toggle); absent when multiselect is not available. */
+  onSelectionClick?: ((id: SessionNode['id'], modifiers: RowClickModifiers) => void) | undefined
   t: RowTranslate
 } & Pick<WorkspaceBrowserProps, 'useSessionAccess'> & PropsRenderSlots<
   | 'sidebar.workspaces.session.row.action'
@@ -657,15 +664,27 @@ export function SessionNodeItem({
       data-row-key={`session:${node.id}`}
       className={clsx(
         css.sessionRow, selected && css.selected, menuOpen && css.menuOpen,
-        row.archived && css.archived,
+        row.archived && css.archived, multiSelected && css.multiSelected,
         drag?.marker === 'before' && css.dropBefore, drag?.marker === 'after' && css.dropAfter,
       )}
       role="treeitem"
-      aria-selected={selected}
+      aria-selected={selected || multiSelected === true}
       aria-description={row.archived ? t('toast.archivedNotOpenable') : undefined}
       tabIndex={0}
 
-      onClick={() => { onOpen(node.id) }}
+      onMouseDown={(event) => {
+        if ((event.shiftKey || event.ctrlKey || event.metaKey) && onSelectionClick !== undefined) {
+          event.preventDefault()
+        }
+      }}
+      onClick={(event) => {
+        if ((event.shiftKey || event.ctrlKey || event.metaKey) && onSelectionClick !== undefined) {
+          event.preventDefault()
+          onSelectionClick(node.id, { shiftKey: event.shiftKey, ctrlKey: event.ctrlKey, metaKey: event.metaKey })
+        } else {
+          onOpen(node.id)
+        }
+      }}
       {...getTriggerProps(row.blank ? undefined : { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } }, { onKeyDown: (event) => {
         if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return

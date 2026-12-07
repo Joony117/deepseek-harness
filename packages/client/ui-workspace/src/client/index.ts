@@ -40,8 +40,11 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 // Type-only: pulls the Session root standard-hook merge.
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
+// Type-only: pulls the command UI's Context merge (ctx.commandUi).
+import type {} from '@deepseek-ai/dsh-client-ui-commands/client'
 import {
-  type ArchiveSessionInjected, type DeleteSessionInjected, type DirectoryFlowSlotName, type ForkSessionInjected, menuOpenStateFactory, type PinSessionInjected,
+  type ArchiveSessionInjected, type DeleteSessionInjected, type DirectoryFlowSlotName,
+  type ForkSessionInjected, menuOpenStateFactory, type PinSessionInjected,
   type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
   type SessionDeleteConfirmInjected, type SessionDeleteConfirmRequest,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
@@ -293,19 +296,21 @@ export function apply(ctx: Context): void {
   const deleteInjected = (): DeleteSessionInjected => ({
     requestSessionDelete: (sessionId, displayTitle) => { deleteRequest.set({ sessionId, displayTitle }) },
   })
+  // Nothing is removed here: the Host's `api-session/removed` is the only
+  // removal path, so a refused target stays listed and the dialog shows why.
+  // Shared by the single-session confirm dialog and the multiselect bulk bar.
+  const deleteSession: SessionDeleteConfirmInjected['deleteSession'] = async (sessionId) => {
+    const result = await sessions.delete(sessionId)
+    if (result.ok) return undefined
+    const { error } = result
+    if (error.code === 'session/delete-unavailable') return { reason: error.details.reason, message: error.message }
+    if (error.code === 'session/delete-unsupported') return { reason: 'unsupported', message: error.message }
+    return { message: error.message }
+  }
   const deleteConfirmInjected = (): SessionDeleteConfirmInjected => ({
     hooks: { deleteRequest },
     settleSessionDelete: () => { deleteRequest.set(null) },
-    // Nothing is removed here: the Host's `api-session/removed` is the only
-    // removal path, so a refused target stays listed and the dialog shows why.
-    deleteSession: async (sessionId) => {
-      const result = await sessions.delete(sessionId)
-      if (result.ok) return undefined
-      const { error } = result
-      if (error.code === 'session/delete-unavailable') return { reason: error.details.reason, message: error.message }
-      if (error.code === 'session/delete-unsupported') return { reason: 'unsupported', message: error.message }
-      return { message: error.message }
-    },
+    deleteSession,
   })
   const renameDialogInjected = (): SessionRenameDialogInjected => ({
     hooks: { renameRequest },
@@ -353,6 +358,25 @@ export function apply(ctx: Context): void {
       ? [{ id: 'delete', label: ctx.locale.bind(NS)('delete.workspace'), icon: { key: 'workspace.delete' }, danger: true, separatorBefore: true,
         run: () => { requestWorkspaceAction(workspaceId, displayTitle, 'delete') } }] : [],
   }), 'workspace: delete menu action')
+  // Fork: `/clear` clears the active conversation by switching to a new
+  // blank session in the invoking session's workspace. Only peers that can
+  // create sessions see it; subagent sessions never offer it.
+  ctx.inject(['commandUi'], (scope: Context) => {
+    scope.effect(() => scope.remoteAccess.whenAccess('session/create', () => scope.commandUi.register({
+      name: 'clear',
+      label: () => ctx.locale.bind(NS)('command.clear'),
+      description: () => ctx.locale.bind(NS)('command.clearDescription'),
+      available: session => sessions.subagentAddress(session.sessionId) === undefined,
+      ui: {
+        kind: 'action',
+        run: (session) => {
+          const workspaceId = workspaces.list.getSnapshot().items
+            .find(item => item.sessionIds.includes(session.sessionId))?.workspaceId
+          uiWorkspace.startSession(workspaceId, { whenDraftExists: 'replace' })
+        },
+      },
+    })), 'ui-workspace: /clear access gate')
+  })
   const browserInjected = (): WorkspaceBrowserInjected => ({
     settleWorkspaceAction: () => { workspaceActionRequest.set(null) },
     // Explicit group actions keep their target; unscoped New Session inherits
@@ -369,6 +393,21 @@ export function apply(ctx: Context): void {
       await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
     },
     unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
+    // Bulk archive: running sessions refuse (WorkspaceArchiveError) and are
+    // skipped; the skipped count reports through one toast, other failures log.
+    archiveSessions: async (sessionIds) => {
+      let skipped = 0
+      for (const sessionId of sessionIds) {
+        try {
+          await uiWorkspace.archiveSession(sessionId)
+        } catch (reason: unknown) {
+          if (activeSessionRefusal(reason) === undefined) console.warn('session archive rejected:', reason)
+          else skipped += 1
+        }
+      }
+      if (skipped > 0) notify({ kind: 'bulkArchiveSkipped', count: skipped })
+    },
+    deleteSession,
     createWorkspace: input => workspaces.create(input),
     requestSearch: shortcutControls.search,
     requestAddWorkspace: shortcutControls.add,

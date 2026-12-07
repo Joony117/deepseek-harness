@@ -588,6 +588,16 @@ describe('RowActionToast', () => {
     expect(screen.getByRole('alert').textContent).toBe(translate('toast.sessionIdCopyFailed'))
   })
 
+  it.each([t, tEn])('reports bulk archive skips with the singular or plural line', async (translate) => {
+    const { notify } = await toastSurface(undefined, translate)
+    notify({ kind: 'bulkArchiveSkipped', count: 1 })
+    expect(screen.getByRole('alert').textContent).toBe(
+      translate('toast.bulkArchiveSkipped.one', { n: 1 }))
+    notify({ kind: 'bulkArchiveSkipped', count: 3 })
+    expect(screen.getByRole('alert').textContent).toBe(
+      translate('toast.bulkArchiveSkipped.other', { n: 3 }))
+  })
+
   it.each([t, tEn])('replaces other notices with plain shortcut fork failures and only keeps the latest', async (translate) => {
     const { dismissToast, notify } = await toastSurface(undefined, translate)
     vi.useFakeTimers()

@@ -30,6 +30,7 @@ import type {
 import type { WorkspaceId, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller/default-workspace'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
 import type { WorkspaceBrowserProps } from '../contract/slots.ts'
 import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
@@ -37,7 +38,8 @@ import {
   deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, owningGroupKey, owningParentFolder,
   pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
-import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+import { ProjectRowItem, SearchResultItem, SessionNodeItem, type RowClickModifiers } from './Rows.tsx'
+import { BulkDeleteSessionsDialog, type BulkDeleteRequest } from './BulkDeleteSessions.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
 import css from './WorkspaceBrowser.module.css'
@@ -55,6 +57,8 @@ const SEARCH_QUERY_MAX_CODE_UNITS = 500
 const SESSION_WATERMARK_BASE = 5
 /** Highest watermark that attention-bearing Sessions raise automatically; Show more and search reveals may exceed it. */
 const SESSION_WATERMARK_AUTO_MAX = 50
+/** Access-probe key while nothing is selected; the bulk bar stays hidden then. */
+const NO_SESSION_ID = brandString<SessionId>('')
 
 /** Show the blank row plus the first `watermark` non-blank rows, in list order. */
 function watermarkRows(sessions: readonly SessionNode[], watermark: number): {
@@ -292,6 +296,10 @@ type SessionTreeProps = Pick<
   revealSessionId?: SessionId | undefined
   /** Acknowledge that the chosen Session row has been revealed. */
   onSessionRevealed: (sessionId: SessionId) => void
+  /** Sessions in the current multiselect (Shift/Ctrl-click range or toggle). */
+  selectedIdSet: ReadonlySet<SessionId>
+  /** Handle a modifier click; `visibleIds` is this view's row order for range math. */
+  onSelectionClick: (id: SessionId, modifiers: RowClickModifiers, visibleIds: readonly SessionId[]) => void
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -321,6 +329,7 @@ function SessionTree({
   nestWorkspaces, groupExpansion, setGroupExpanded,
   setSessionOrder, home, t,
   revealSessionId, onSessionRevealed, shortcuts,
+  selectedIdSet, onSelectionClick,
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const statuses = useSessionStatus(s => s)
@@ -469,6 +478,9 @@ function SessionTree({
     && workspaceDrag.over.half === 'before'
 
   const rowKeys: string[] = groups.length === 0 ? ['empty'] : []
+  // Render-order session ids, built alongside the row keys so a Shift range
+  // covers exactly the rows this render exposes.
+  const visibleSessionIds: SessionId[] = []
   const renderGroup = (group: GroupNode, depth: number): ReactNode => {
     const workspaceId = group.workspaceId
     const children = childrenByParent.get(group.key) ?? []
@@ -480,7 +492,7 @@ function SessionTree({
     rowKeys.push(`workspace:${group.key}`)
     const childRows = group.expanded ? children.map(child => renderGroup(child, depth + 1)) : []
     const sessions = visible.rows
-    for (const node of sessions) rowKeys.push(`session:${node.id}`)
+    for (const node of sessions) { rowKeys.push(`session:${node.id}`); visibleSessionIds.push(node.id) }
     if (collapsed.hiddenCount > 0) rowKeys.push(`overflow:${group.key}`)
     const workspaceMarker = workspaceId !== undefined && workspaceDrag?.over?.id === workspaceId
       ? workspaceDrag.over.half
@@ -622,6 +634,8 @@ function SessionTree({
               drag={dragProps}
               home={home}
               useSessionAccess={useSessionAccess}
+              multiSelected={selectedIdSet.has(node.id)}
+              onSelectionClick={(id, modifiers) => { onSelectionClick(id, modifiers, visibleSessionIds) }}
               t={t}
             />
           )
@@ -679,6 +693,7 @@ function FlatList({
   list, sessionIds, rowState, onLeaveArchivedOnly, useSessionStatus, useSessionAccess, open, onSessionRenameRequest,
   usePanelInfo, setSessionOrder, workspaceReady, animationResetKey,
   revealSessionId, onSessionRevealed, renderSlot, renderFactorySlot, useContextMenuTarget, useContextMenu, home, t,
+  selectedIdSet, onSelectionClick,
 }: Pick<
   SessionTreeProps,
   | 'useSessionStatus'
@@ -697,6 +712,8 @@ function FlatList({
   | 'onLeaveArchivedOnly'
   | 'home'
   | 't'
+  | 'selectedIdSet'
+  | 'onSelectionClick'
 > & {
   list: SessionListState
   sessionIds: readonly SessionId[]
@@ -721,6 +738,8 @@ function FlatList({
     if (nextOrder !== undefined) setSessionOrder(FLAT_SESSION_ORDER_KEY, nextOrder)
   }
   const now = Date.now()
+  // The row order this render exposes; the Shift range reads it for bounds.
+  const visibleIds = rows.map(row => row.id)
   return (
     <HoverCardGroup className={clsx(css.treeBody, css.wide)}>
       <AnimatedRows
@@ -775,6 +794,8 @@ function FlatList({
                 },
               }}
               home={home}
+              multiSelected={selectedIdSet.has(node.id)}
+              onSelectionClick={(id, modifiers) => { onSelectionClick(id, modifiers, visibleIds) }}
               t={t}
             />
           )
@@ -910,6 +931,8 @@ export function WorkspaceBrowser({
   deleteWorkspace,
   insertWorkspaceBefore,
   unarchiveSession,
+  archiveSessions,
+  deleteSession,
   createWorkspace,
   searchSessions,
   searchResultLimit,
@@ -969,6 +992,70 @@ export function WorkspaceBrowser({
   const workspaceReady = workspacePhase === 'ready' && workspaceStreamState !== 'loading'
   const mainSessionId = Object.values(list.byId)
     .find(session => (session.retainedBy.mainView ?? 0) > 0)?.id
+  // Fork: multiselect state for bulk archive/delete operations.
+  const [selectedIds, setSelectedIds] = useState<readonly SessionId[]>([])
+  const [anchorId, setAnchorId] = useState<SessionId | undefined>(undefined)
+  const [bulkDelete, setBulkDelete] = useState<BulkDeleteRequest | null>(null)
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds])
+  // Sessions that left the current view (deleted, or hidden by the archived
+  // filter) leave the selection with them.
+  if (list.phase === 'ready' && selectedIds.length > 0) {
+    const alive = selectedIds.filter((id) => {
+      const session = list.byId[id]
+      if (session === undefined) return false
+      const archived = archivedSessionIds.includes(id)
+      if (archivedFilter === 'default' && archived) return false
+      if (archivedFilter === 'only' && !archived) return false
+      return true
+    })
+    if (alive.length !== selectedIds.length) setSelectedIds(alive)
+  }
+  const allSelectedArchived = selectedIds.length > 0 && selectedIds.every(id => archivedSessionIds.includes(id))
+  const unarchiveMode = archivedFilter === 'only' || allSelectedArchived
+  // Fixed hook count: one archive-mode probe, one delete probe. The first
+  // selected row stands for the selection: access classifies by owner, which
+  // every row of one surface shares.
+  const probeId = selectedIds[0] ?? NO_SESSION_ID
+  const canBulkArchive = useSessionAccess(probeId, unarchiveMode ? 'workspace/unarchiveSession' : 'workspace/archiveSession')
+  const canBulkDelete = useSessionAccess(probeId, 'session/delete')
+  const handleSelectionClick = (
+    clickedId: SessionId,
+    modifiers: RowClickModifiers,
+    visibleIds: readonly SessionId[],
+  ): void => {
+    if (modifiers.shiftKey) {
+      const anchor = anchorId ?? mainSessionId
+      const from = anchor === undefined ? -1 : visibleIds.indexOf(anchor)
+      const to = visibleIds.indexOf(clickedId)
+      if (from === -1 || to === -1) {
+        setSelectedIds([clickedId])
+        setAnchorId(clickedId)
+      } else {
+        const [start, end] = from <= to ? [from, to] : [to, from]
+        setSelectedIds(visibleIds.slice(start, end + 1))
+        if (anchorId === undefined) setAnchorId(anchor)
+      }
+    } else {
+      setSelectedIds(current => current.includes(clickedId)
+        ? current.filter(id => id !== clickedId)
+        : [...current, clickedId])
+      setAnchorId(clickedId)
+    }
+  }
+  const handleRowOpen = (sessionId: SessionId): void => {
+    if (selectedIds.length > 0) setSelectedIds([])
+    setAnchorId(sessionId)
+    guardedOpen(sessionId)
+  }
+  // Escape clears the multiselect (but not while the bulk delete dialog is open).
+  useEffect(() => {
+    if (selectedIds.length === 0) return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && bulkDelete === null) setSelectedIds([])
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => { window.removeEventListener('keydown', onKeyDown) }
+  }, [selectedIds.length, bulkDelete])
   const currentBlank = mainSessionId !== undefined && list.byId[mainSessionId]?.blank === true
     ? mainSessionId
     : undefined
@@ -1349,6 +1436,54 @@ export function WorkspaceBrowser({
         </Tooltip>
       </div>}
 
+      {/* Fork: multiselect bulk bar; wide only, hidden while searching. */}
+      {wide && selectedIds.length > 0 && normalizedQuery === '' && (
+        <div className={css.bulkBar} role="toolbar" aria-label={t('selection.aria')}>
+          <span className={css.bulkCount}>
+            {t(selectedIds.length === 1 ? 'selection.count.one' : 'selection.count.other', { n: selectedIds.length })}
+          </span>
+          {canBulkArchive && (
+            <button
+              type="button"
+              className={css.bulkButton}
+              onClick={() => {
+                if (unarchiveMode) {
+                  const targets = [...selectedIds]
+                  void (async () => {
+                    for (const id of targets) {
+                      try {
+                        await unarchiveSession(id)
+                      } catch (reason: unknown) {
+                        console.warn('session unarchive rejected:', reason)
+                      }
+                    }
+                  })()
+                } else {
+                  void archiveSessions(selectedIds)
+                }
+              }}
+            >
+              {unarchiveMode ? t('actions.unarchive') : t('actions.archive')}
+            </button>
+          )}
+          {canBulkDelete && (
+            <button
+              type="button"
+              className={clsx(css.bulkButton, css.bulkDeleteButton)}
+              onClick={() => {
+                const titles = selectedIds.map(id => list.byId[id]?.displayTitle ?? t('session.untitled'))
+                setBulkDelete({ ids: [...selectedIds], titles })
+              }}
+            >
+              {t('selection.delete')}
+            </button>
+          )}
+          <button type="button" className={css.clearButton} aria-label={t('selection.clear')} onClick={() => { setSelectedIds([]) }}>
+            <IconCloseFillRegular />
+          </button>
+        </div>
+      )}
+
       {/* Always-mounted seat keeps the region's flex slot while the list
           itself is wide-only. */}
       <div ref={wide ? bindScrollerRef : undefined} className={css.listArea} data-sidebar-list-area="">
@@ -1382,7 +1517,9 @@ export function WorkspaceBrowser({
                 workspaceReady={workspaceReady}
                 animationResetKey={`${groupBy}/${orderBy}/${archivedFilter}`}
                 useSessionStatus={useSessionStatus}
-                open={guardedOpen}
+                open={handleRowOpen}
+                selectedIdSet={selectedIdSet}
+                onSelectionClick={handleSelectionClick}
                 onSessionRenameRequest={requestSessionRename}
                 renderSlot={renderSlot}
                 renderFactorySlot={renderFactorySlot} useContextMenu={useContextMenu}
@@ -1417,11 +1554,13 @@ export function WorkspaceBrowser({
                 rowState={rowState}
                 onLeaveArchivedOnly={leaveArchivedOnly}
                 startSession={startSession}
-                open={guardedOpen}
+                open={handleRowOpen}
                 insertWorkspaceBefore={insertWorkspaceBefore}
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}
                 home={home}
+                selectedIdSet={selectedIdSet}
+                onSelectionClick={handleSelectionClick}
                 t={t}
               />
             ))}
@@ -1430,6 +1569,15 @@ export function WorkspaceBrowser({
       {workspaceActionRequest !== null && <WorkspaceDialogs key={`${workspaceActionRequest.action}/${workspaceActionRequest.workspaceId}`}
         request={workspaceActionRequest} workspaces={workspaces} renameWorkspace={renameWorkspace} deleteWorkspace={deleteWorkspace}
         settleWorkspaceAction={settleWorkspaceAction} t={t} />}
+
+      {bulkDelete !== null && (
+        <BulkDeleteSessionsDialog
+          request={bulkDelete}
+          deleteSession={deleteSession}
+          onClose={() => { setBulkDelete(null) }}
+          t={t}
+        />
+      )}
     </div>
   )
 }

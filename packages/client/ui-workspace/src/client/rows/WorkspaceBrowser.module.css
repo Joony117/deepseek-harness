@@ -366,6 +366,55 @@
   }
 }
 
+/* Fork: multiselect bulk bar — selection count, bulk actions, and clear.
+   Sits between the section header and the list while a selection exists. */
+.bulkBar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  margin-bottom: var(--workspace-toolbar-gap);
+  padding-left: var(--dsh-sidebar-row-padding);
+  box-sizing: border-box;
+  border-radius: var(--dsw-radius-md);
+  overflow: hidden;
+}
+
+.bulkCount {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.bulkButton {
+  flex: none;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  padding: 4px 8px;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .bulkButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.bulkDeleteButton {
+  color: var(--dsw-alias-state-error-primary);
+}
+
 /* Positions the top insertion marker and the exit overlay of animated rows. */
 .treeBody {
   flex: 1;
