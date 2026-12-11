@@ -93,7 +93,7 @@ export const COMPACTION_INSTRUCTION = [
  * reservation prices this exact text so the re-ask stays inside the window.
  */
 export const NO_TOOLS_NUDGE =
-  'Tool calls are disabled for this request; any tool call is discarded. Do not call a tool. Output only the checkpoint text in the structure above.'
+  'Tool calls are disabled for this request; any tool call is discarded. Do not call a tool. Write the whole checkpoint as your visible answer, starting with "## Primary Request and Intent", in the structure above.'
 
 /** Framing that makes the replacement user message established context. */
 const CHECKPOINT_PREAMBLE =
@@ -234,10 +234,20 @@ export async function summarizeWithLlm(
   let call = await streamOnce(ctx, options)
   let summary = summaryText(call.blocks)
   let rejectedOutput: ContentBlock[] | undefined
+  // A thinking model can draft the entire structured checkpoint inside its
+  // reasoning block (discarded) and emit only a brief visible remark without
+  // the checkpoint heading. Re-ask once, then fail closed instead of landing
+  // an amnesia stub.
+  const checkpointInReasoningOnly = (blocks: readonly ContentBlock[], text: typeof summary): boolean =>
+    blocks.some(block => block.type === 'reasoning' && FIRST_SECTION_HEADING_RE.test(block.text))
+    && !text.some(block => FIRST_SECTION_HEADING_RE.test(block.text))
+  const unusable = (blocks: readonly ContentBlock[], text: typeof summary): boolean =>
+    (!hasText(text) && blocks.some(block => block.type === 'tool-call'))
+    || checkpointInReasoningOnly(blocks, text)
   // A tool-oriented model can answer the instruction with a tool call even
   // though the tools are only replayed for the cache. Ask once more instead of
   // failing the whole compaction.
-  if (!hasText(summary) && call.blocks.some(block => block.type === 'tool-call')) {
+  if (unusable(call.blocks, summary)) {
     rejectedOutput = call.blocks
     call = await streamOnce(ctx, {
       ...options,
@@ -245,7 +255,7 @@ export async function summarizeWithLlm(
     })
     summary = summaryText(call.blocks)
   }
-  if (!hasText(summary)) {
+  if (!hasText(summary) || unusable(call.blocks, summary)) {
     throw new Error('summarization produced no text summary content')
   }
   const { blocks: rawOutput, usage } = call

@@ -6569,6 +6569,84 @@ describe('workspace context inbox synchronization', () => {
     }
   })
 
+  it('skips nested file-touch instruction projection when nestedOnTouch is off while keeping baseline', async () => {
+    const root = await tempRepo()
+    const home = await tempRepo()
+    try {
+      await mkdir(join(root, '.git'), { recursive: true })
+      await write(join(root, 'AGENTS.md'), 'root baseline rule')
+      await write(join(root, 'pkg/AGENTS.md'), 'nested package rule')
+      await write(join(root, 'pkg/deep/file.txt'), 'hello')
+      const ctx = new Context()
+      provideWorkingDirectoryFixture(ctx)
+      pinHarnessHome(home)
+      await mountFileToolsAndAgentInstructions(ctx, { maxBytes: 65536, nestedOnTouch: 'off' })
+      const agent = await stubAgent(root)
+      expect(blocksText((await syncedAgentInstructions(ctx, agent)).content)).toContain('root baseline rule')
+      await appendAdditionalContexts(ctx, agent)
+
+      await executeToolFixture(ctx, {
+        signal: testToolSignal,
+        callId: ToolCallId('read-nested-off'),
+        name: 'read',
+        arguments: { file_path: join('pkg', 'deep', 'file.txt') },
+        agent,
+      })
+      await syncAgentInstructions(ctx, agent)
+      expect(agent.inbox.nextStep).toHaveLength(0)
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
+  it('projects a nested instruction once and suppresses post-compaction re-injection when nestedOnTouch is once', async () => {
+    const root = await tempRepo()
+    const home = await tempRepo()
+    try {
+      await mkdir(join(root, '.git'), { recursive: true })
+      await write(join(root, 'pkg/AGENTS.md'), 'nested package rule once')
+      await write(join(root, 'pkg/deep/file.txt'), 'hello')
+      const ctx = new Context()
+      provideWorkingDirectoryFixture(ctx)
+      pinHarnessHome(home)
+      await mountFileToolsAndAgentInstructions(ctx, { maxBytes: 65536, nestedOnTouch: 'once' })
+      const agent = await stubAgent(root)
+      await executeToolFixture(ctx, {
+        signal: testToolSignal,
+        callId: ToolCallId('read-before-compact-once'),
+        name: 'read',
+        arguments: { file_path: join('pkg', 'deep', 'file.txt') },
+        agent,
+      })
+      const contextSeq = (await appendAdditionalContexts(ctx, agent))!
+      expect(contextSeq).toBeDefined()
+
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'compacted summary' }],
+        source: checkpointSource('instruction-compaction-once'),
+      }), {
+        surfaceOp: { op: 'replace', startSeq: SessionSeq(contextSeq), endSeq: SessionSeq(contextSeq) },
+        sourceEventSeqs: [SessionSeq(contextSeq)],
+      })
+
+      await executeToolFixture(ctx, {
+        signal: testToolSignal,
+        callId: ToolCallId('read-after-compact-once'),
+        name: 'read',
+        arguments: { file_path: join('pkg', 'deep', 'file.txt') },
+        agent,
+      })
+      await syncAgentInstructions(ctx, agent)
+      expect(agent.inbox.nextStep).toHaveLength(0)
+    } finally {
+      vi.unstubAllEnvs()
+      await rm(root, { recursive: true, force: true })
+      await rm(home, { recursive: true, force: true })
+    }
+  })
+
 })
 
 describe('workspace context plugin export shape', () => {

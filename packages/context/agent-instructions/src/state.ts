@@ -260,6 +260,7 @@ export async function reconcileInstructionContext(
     touchedPaths: readonly string[]
     includeBaselineScopes: boolean
     excludedBaselineScopes?: ReadonlySet<string>
+    suppressedNestedScopes?: ReadonlySet<string>
     projectRoot?: string
     signal?: AbortSignal
   },
@@ -301,6 +302,11 @@ export async function reconcileInstructionContext(
   }
   for (const touchedPath of options.touchedPaths) {
     for (const dir of descendantDirsBetween(cwd, touchedPath)) addProjectScopes(scopes, dir)
+  }
+  if (options.suppressedNestedScopes !== undefined && options.suppressedNestedScopes.size > 0) {
+    for (const scope of options.suppressedNestedScopes) {
+      if (!baselineScopes.has(scope) && !effective.has(scope)) scopes.delete(scope)
+    }
   }
 
   const versions = versionStatesFor(session, versionCache)

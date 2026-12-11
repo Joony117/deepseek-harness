@@ -2029,6 +2029,35 @@ describe('default one-shot summarizer', () => {
     expect(output.rawOutput).toEqual(blocks)
   })
 
+  it('re-asks once when reasoning holds the checkpoint heading and visible text omits it', async () => {
+    const stub: ContentBlock[] = [
+      { type: 'reasoning', text: '## Primary Request and Intent\n- full task hidden in thinking' },
+      { type: 'text', text: 'Sure, checkpoint prepared.' },
+    ]
+    const good: ContentBlock[] = [
+      { type: 'text', text: '## Primary Request and Intent\n- preserved task' },
+    ]
+    const { adapter, compact } = await summarizerHarness(good)
+    adapter.queued = [stub]
+    const output = await compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL))
+
+    expect(adapter.calls).toHaveLength(2)
+    expect(output.rejectedOutput).toEqual(stub)
+    expect(output.summary).toEqual(good)
+  })
+
+  it('fails closed after one re-ask when reasoning still swallows the checkpoint heading', async () => {
+    const stub: ContentBlock[] = [
+      { type: 'reasoning', text: '## Primary Request and Intent\n- hidden again' },
+      { type: 'text', text: 'Checkpoint complete.' },
+    ]
+    const { adapter, compact } = await summarizerHarness(stub)
+
+    await expect(compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL)))
+      .rejects.toThrow(/no text summary content/)
+    expect(adapter.calls).toHaveLength(2)
+  })
+
   it('rejects image summary output instead of silently dropping it', async () => {
     const { compact } = await summarizerHarness([
       {

@@ -31,6 +31,7 @@ import {
 import { instructionCandidateGroup, instructionScopeKey, scopeForDisplayPath, type AgentInstructionChange } from './render.ts'
 
 export { Config, name }
+export type { NestedOnTouchPolicy } from './config.ts'
 /** Services required by workspace instruction projection. */
 export const inject = ['agents', 'workingDirectory']
 export {
@@ -85,6 +86,7 @@ function filePathFromExecution(exec: ToolExecution): string | undefined {
 export function apply(ctx: Context, config: Config): void {
   const resolved: ResolvedConfig = resolveConfig(config)
   const instructionVersions: InstructionVersionCache = new WeakMap()
+  const injectedNestedScopes = new WeakMap<Session, Set<string>>()
   const baselinePreparations = new WeakMap<Session, {
     identity: string
     excludedScopes: ReadonlySet<string>
@@ -204,6 +206,9 @@ export function apply(ctx: Context, config: Config): void {
         desiredBaseline = true
       }
     }
+    const suppressedNestedScopes = resolved.nestedOnTouch === 'once'
+      ? injectedNestedScopes.get(agent.session)
+      : undefined
     const update = await reconcileInstructionContext(
       agent,
       resolved,
@@ -215,7 +220,8 @@ export function apply(ctx: Context, config: Config): void {
         scopeMessages: pending,
         includeBaselineScopes: keepVisibleBaseline,
         ...keepVisibleBaseline ? { excludedBaselineScopes } : {},
-        touchedPaths,
+        ...suppressedNestedScopes !== undefined ? { suppressedNestedScopes } : {},
+        touchedPaths: resolved.nestedOnTouch === 'off' ? [] : touchedPaths,
         projectRoot,
         signal,
       },
@@ -225,6 +231,16 @@ export function apply(ctx: Context, config: Config): void {
       /* v8 ignore next -- reconciliation constructs only agent-instructions contexts. */
       if (update.context.source.kind === 'agent-instructions') {
         changes.push(...update.context.source.changes)
+        if (resolved.nestedOnTouch === 'once') {
+          let seen = injectedNestedScopes.get(agent.session)
+          if (seen === undefined) {
+            seen = new Set()
+            injectedNestedScopes.set(agent.session, seen)
+          }
+          for (const change of update.context.source.changes) {
+            if (change.action === 'set' || change.action === 'replace') seen.add(change.scope)
+          }
+        }
       }
       applyInstructionVersionUpdates(agent.session, update.versionUpdates, instructionVersions)
     }
@@ -309,6 +325,7 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const projectTouch = (touch: ProjectionTouch): void => {
+    if (resolved.nestedOnTouch === 'off') return
     const session = touch.agent.session
     if (!stepIsOpen(session)) {
       queueProjection(touch.agent, touch.path)
