@@ -13,7 +13,8 @@ const BOOT = '<script>globalThis.__DSH_BOOT_READY__ = Promise.withResolvers()</s
  * Read an application-owned static asset; the index waits for asynchronous Host injections.
  * @param request - Local application request.
  * @param root - Packaged Web dist directory.
- * @returns Static response, or a missing/invalid path response.
+ * @returns Local GET and HEAD responses carry `X-Content-Type-Options: nosniff`
+ * and `Referrer-Policy: no-referrer` on success. Errors have an empty body.
  */
 export async function serveWebDocument(request: Request, root: string): Promise<Response> {
   if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
@@ -31,7 +32,11 @@ export async function serveWebDocument(request: Request, root: string): Promise<
   const content = pathname === '/' || pathname === '/index.html'
     ? body.toString().replace('<head>', '<head>' + BOOT) : new Uint8Array(body)
   return new Response(request.method === 'HEAD' ? null : content, {
-    headers: { 'content-type': MIME[extname(target)] ?? 'application/octet-stream' },
+    headers: {
+      'content-type': MIME[extname(target)] ?? 'application/octet-stream',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    },
   })
 }
 

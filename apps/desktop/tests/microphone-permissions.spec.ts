@@ -1,4 +1,4 @@
-/** Desktop media permissions exclude external pages, subframes and camera requests. */
+/** Desktop permission checks and requests for the primary application frame. */
 import type { Session, WebContents } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { installMicrophonePermissions } from '../src/microphone-permissions.ts'
@@ -11,19 +11,60 @@ function fixture(platform: NodeJS.Platform = 'darwin') {
   const setPermissionCheckHandler = vi.fn<Session['setPermissionCheckHandler']>()
   const setPermissionRequestHandler = vi.fn<Session['setPermissionRequestHandler']>()
   const primary = {} as WebContents
-  installMicrophonePermissions({ setPermissionCheckHandler, setPermissionRequestHandler }, () => primary)
-  return { primary, check: setPermissionCheckHandler.mock.calls[0]![0]!, request: setPermissionRequestHandler.mock.calls[0]![0]! }
+  const current = vi.fn<() => WebContents | undefined>(() => primary)
+  installMicrophonePermissions({ setPermissionCheckHandler, setPermissionRequestHandler }, current)
+  return { primary, current, check: setPermissionCheckHandler.mock.calls[0]![0]!, request: setPermissionRequestHandler.mock.calls[0]![0]! }
 }
-it('allows only audio checks from the owned primary application frame', () => {
-  const f = fixture(), details = { isMainFrame: true, mediaType: 'audio' as const }
-  expect(f.check(f.primary, 'media', 'dsh-app://app', details)).toBe(true)
-  expect(f.check(null, 'media', 'dsh-app://app', details)).toBe(false)
-  expect(f.check({} as WebContents, 'media', 'dsh-app://app', details)).toBe(false)
-  expect(f.check(f.primary, 'media', 'https://example.com', details)).toBe(false)
-  expect(f.check(f.primary, 'media', 'invalid', details)).toBe(false)
-  expect(f.check(f.primary, 'media', 'dsh-app://app', { ...details, isMainFrame: false })).toBe(false)
-  expect(f.check(f.primary, 'media', 'dsh-app://app', { ...details, mediaType: 'video' })).toBe(false)
-  expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app', details)).toBe(true)
+it.each(['media', 'clipboard-sanitized-write'] as const)('denies %s outside the current primary application frame', (permission) => {
+  const f = fixture()
+  const denied = (contents: WebContents, requestingUrl: string, isMainFrame = true) => {
+    expect(f.check(contents, permission, requestingUrl, { isMainFrame, mediaType: 'audio' })).toBe(false)
+    const done = vi.fn()
+    f.request(contents, permission, done, { isMainFrame, requestingUrl, mediaTypes: ['audio'] })
+    expect(done).toHaveBeenCalledExactlyOnceWith(false)
+  }
+  expect(f.check(null, permission, 'dsh-app://app', { isMainFrame: true, mediaType: 'audio' })).toBe(false)
+  denied({} as WebContents, 'dsh-app://app')
+  denied(f.primary, 'dsh-app://app', false)
+  denied(f.primary, 'https://example.com')
+  denied(f.primary, 'https://app')
+  denied(f.primary, 'dsh-app://shell/welcome.html')
+  denied(f.primary, 'invalid')
+  f.current.mockReturnValue(undefined)
+  denied(f.primary, 'dsh-app://app')
+  expect(access.getMediaAccessStatus).not.toHaveBeenCalled()
+  expect(access.askForMediaAccess).not.toHaveBeenCalled()
+})
+it('allows sanitized clipboard writes from the primary application frame without microphone authorization', () => {
+  const f = fixture(), done = vi.fn()
+  expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app', { isMainFrame: true })).toBe(true)
+  f.request(f.primary, 'clipboard-sanitized-write', done, { isMainFrame: true, requestingUrl: 'dsh-app://app/index.html' })
+  expect(done).toHaveBeenCalledExactlyOnceWith(true)
+  expect(access.getMediaAccessStatus).not.toHaveBeenCalled()
+  expect(access.askForMediaAccess).not.toHaveBeenCalled()
+})
+it.each(['clipboard-read', 'notifications', 'geolocation', 'usb', 'hid', 'serial', 'midi', 'openExternal'] as const)(
+  'denies %s even in the primary application frame', (permission) => {
+    const f = fixture(), done = vi.fn()
+    expect(f.check(f.primary, permission, 'dsh-app://app', { isMainFrame: true })).toBe(false)
+    expect(f.check(f.primary, permission, 'https://example.com', { isMainFrame: true })).toBe(false)
+    f.request(f.primary, permission, done, { isMainFrame: true, requestingUrl: 'dsh-app://app/' })
+    expect(done).toHaveBeenCalledExactlyOnceWith(false)
+    expect(access.askForMediaAccess).not.toHaveBeenCalled()
+  },
+)
+it('denies camera, mixed and unspecified media without prompting', () => {
+  const f = fixture(), details = { isMainFrame: true, requestingUrl: 'dsh-app://app/' }
+  expect(f.check(f.primary, 'media', 'dsh-app://app', { isMainFrame: true, mediaType: 'video' })).toBe(false)
+  expect(f.check(f.primary, 'media', 'dsh-app://app', { isMainFrame: true })).toBe(false)
+  for (const denied of [details, { ...details, mediaTypes: [] }, { ...details, mediaTypes: ['video'] },
+    { ...details, mediaTypes: ['audio', 'video'] }]) {
+    const done = vi.fn()
+    f.request(f.primary, 'media', done, denied)
+    expect(done).toHaveBeenCalledExactlyOnceWith(false)
+  }
+  expect(access.getMediaAccessStatus).not.toHaveBeenCalled()
+  expect(access.askForMediaAccess).not.toHaveBeenCalled()
 })
 it.each(['not-determined', 'granted', 'denied', 'restricted', 'unknown'] as const)(
   'reports existing macOS microphone authorization for %s', (status) => {
@@ -48,22 +89,17 @@ it.each([true, false])('waits for the first macOS authorization decision: %s', a
 it('requests macOS microphone access and reports operating-system rejection', async () => {
   const f = fixture(), done = vi.fn(), details = { isMainFrame: true, requestingUrl: 'dsh-app://app/', mediaTypes: ['audio'] }
   f.request(f.primary, 'media', done, details)
-  await vi.waitFor(() => { expect(done).toHaveBeenLastCalledWith(true) })
-  expect(access.askForMediaAccess).toHaveBeenCalledWith('microphone')
+  await vi.waitFor(() => { expect(done).toHaveBeenCalledExactlyOnceWith(true) })
+  expect(access.askForMediaAccess).toHaveBeenCalledExactlyOnceWith('microphone')
+  done.mockClear()
   access.askForMediaAccess.mockRejectedValueOnce(new Error('permission denied'))
   f.request(f.primary, 'media', done, details)
-  await vi.waitFor(() => { expect(done).toHaveBeenLastCalledWith(false) })
-  for (const denied of [{ ...details, mediaTypes: ['audio', 'video'] }, { ...details, mediaTypes: [] },
-    { ...details, isMainFrame: false }, { isMainFrame: true, requestingUrl: 'dsh-app://app/' }]) {
-    f.request(f.primary, 'media', done, denied); expect(done).toHaveBeenLastCalledWith(false)
-  }
-  f.request(f.primary, 'clipboard-sanitized-write', done, details)
-  expect(done).toHaveBeenLastCalledWith(true)
+  await vi.waitFor(() => { expect(done).toHaveBeenCalledExactlyOnceWith(false) })
 })
 it.each(['win32', 'linux'] as const)('leaves system authorization to Chromium on %s', (platform) => {
   const f = fixture(platform), done = vi.fn()
   expect(f.check(f.primary, 'media', 'dsh-app://app', { isMainFrame: true, mediaType: 'audio' })).toBe(true)
   f.request(f.primary, 'media', done, { isMainFrame: true, requestingUrl: 'dsh-app://app/', mediaTypes: ['audio'] })
-  expect(done).toHaveBeenCalledWith(true)
+  expect(done).toHaveBeenCalledExactlyOnceWith(true)
   expect(access.askForMediaAccess).not.toHaveBeenCalled()
 })

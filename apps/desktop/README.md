@@ -55,7 +55,9 @@ Desktop Host Platform API requests and update-policy requests identify the insta
 
 A server-expired account credential returns to Welcome when no official API key is configured; an available API key keeps the workspace open. Explicit sign-out follows the same rule. Both Welcome and the workspace display the localized expiry notice.
 
-Desktop microphone access is restricted to audio requests from the primary `dsh-app://app` frame. macOS uses system microphone authorization, a packaged usage description, and `com.apple.security.device.audio-input` in the main application and Helper signatures.
+The default Electron session's permission handlers allow the primary window's `dsh-app://app` main frame to capture audio without video and write sanitized content to the clipboard. They deny all other permissions and all requests from other frames. macOS uses system microphone authorization, a packaged usage description, and `com.apple.security.device.audio-input` in the main application and Helper signatures.
+
+Desktop sets `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on successful GET and HEAD responses for locally served application and shell documents and assets.
 
 Press F12 (Fn+F12 on media-key keyboards), Command+Option+I on macOS, or Ctrl+Shift+I on Windows and Linux to toggle DevTools for the focused application page, including in packaged builds. The application menu shows a localized “Developer tools” command in a separate group before Hide and Quit (before Exit on Windows). Windows and Linux expose it in the titlebar application popup; their hidden native application menus register the shortcuts. macOS keeps a hidden F12 shortcut alias in its application menu. Update overlays and packaged embedded browser guests disable DevTools.
 

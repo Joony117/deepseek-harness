@@ -61,6 +61,7 @@ async function loadComposition(): Promise<Context> {
   const distIndex = join(dist, 'index.html')
   await writeFile(distIndex, '<head></head><body>shell</body>')
   await writeFile(join(dist, 'app.js'), 'export {}')
+  await writeFile(join(dist, 'app.css'), 'body {}')
   await writeFile(join(dist, 'preview.html'), '<body>preview</body>')
   await writeFile(join(dist, 'blob.bin'), 'BLOB')
   await writeFile(join(dist, 'manifest.webmanifest'), '{}')
@@ -111,16 +112,22 @@ async function loadComposition(): Promise<Context> {
   return context
 }
 
-/** GET (by default) one path against the running server; returns status, content-type, and the body. */
+function expectStaticHeaders(headers: Headers): void {
+  expect(headers.get('x-content-type-options')).toBe('nosniff')
+  expect(headers.get('referrer-policy')).toBe('no-referrer')
+}
+
+/** GET (by default) one path against the running server. */
 async function request(
   port: number | undefined,
   path: string,
   init?: RequestInit,
-): Promise<{ status: number; type: string | null; body: string }> {
+): Promise<{ status: number; headers: Headers; type: string | null; body: string }> {
   if (port === undefined) throw new Error('frontend-static test: the listener has not bound a port')
   const response = await fetch(`http://127.0.0.1:${String(port)}${path}`, init)
   return {
     status: response.status,
+    headers: response.headers,
     type: response.headers.get('content-type'),
     body: await response.text(),
   }
@@ -156,7 +163,12 @@ describe('real Loader composition', () => {
     })
 
     // Real assets with their MIME types; a live rebuild is served on the next read.
-    expect(await request(port, '/app.js')).toMatchObject({ status: 200, type: 'text/javascript; charset=utf-8', body: 'export {}' })
+    const script = await request(port, '/app.js')
+    expect(script).toMatchObject({ status: 200, type: 'text/javascript; charset=utf-8', body: 'export {}' })
+    expectStaticHeaders(script.headers)
+    const style = await request(port, '/app.css')
+    expect(style).toMatchObject({ status: 200, type: 'text/css; charset=utf-8', body: 'body {}' })
+    expectStaticHeaders(style.headers)
     expect(await request(port, '/manifest.webmanifest')).toMatchObject({
       status: 200,
       type: 'application/manifest+json',
@@ -164,11 +176,11 @@ describe('real Loader composition', () => {
     })
     // The install icons are images; a launcher must not receive them as octet-stream.
     expect(await request(port, '/icon-192.png')).toMatchObject({ status: 200, type: 'image/png', body: 'PNG' })
-    expect(await request(port, '/app.js', { method: 'HEAD' })).toEqual({
-      status: 200,
-      type: 'text/javascript; charset=utf-8',
-      body: '',
-    })
+    const scriptHead = await request(port, '/app.js', { method: 'HEAD' })
+    expect(scriptHead).toMatchObject({ status: 200, type: script.type, body: '' })
+    expectStaticHeaders(scriptHead.headers)
+    expect(scriptHead.headers.get('etag')).toBe(script.headers.get('etag'))
+    expect(scriptHead.headers.get('cache-control')).toBe('no-cache')
     await writeFile(join(root!, 'dist', 'app.js'), 'export const rebuilt = true')
     expect(await request(port, '/app.js')).toMatchObject({ status: 200, body: 'export const rebuilt = true' })
 
@@ -189,6 +201,7 @@ describe('real Loader composition', () => {
       const got = await request(port, path, authenticated())
       expect(got.status).toBe(200)
       expect(got.type).toBe('text/html; charset=utf-8')
+      expectStaticHeaders(got.headers)
       expect(got.body).toContain('__T__')
       expect(got.body).toContain('shell')
       // The served document carries the entry-directory base exactly once, and
@@ -205,11 +218,9 @@ describe('real Loader composition', () => {
     expect(admission.peer).not.toBe(loaded.connection.browserPeer)
     expect(renderedFor).toEqual([admission.peer, admission.peer, admission.peer, admission.peer])
     offRows()
-    expect(await request(port, '/', authenticated({ method: 'HEAD' }))).toEqual({
-      status: 200,
-      type: 'text/html; charset=utf-8',
-      body: '',
-    })
+    const indexHead = await request(port, '/', authenticated({ method: 'HEAD' }))
+    expect(indexHead).toMatchObject({ status: 200, type: 'text/html; charset=utf-8', body: '' })
+    expectStaticHeaders(indexHead.headers)
     untap()
     expect((await request(port, '/', authenticated())).body).not.toContain('__T__')
 
@@ -217,10 +228,11 @@ describe('real Loader composition', () => {
     // of its public entry paths and for both supported methods.
     await rm(join(root!, 'dist', 'index.html'))
     for (const path of ['/', '/index.html']) {
-      const get = await request(port, path, authenticated())
-      const head = await request(port, path, authenticated({ method: 'HEAD' }))
-      expect(get).toEqual({ status: 404, type: null, body: '' })
-      expect(head).toEqual(get)
+      for (const method of ['GET', 'HEAD']) {
+        const missing = await request(port, path, authenticated({ method }))
+        expect(missing).toMatchObject({ status: 404, type: null, body: '' })
+        expectStaticHeaders(missing.headers)
+      }
     }
 
     // Ordinary unknown paths and static-resource misses are empty 404s for
@@ -235,12 +247,13 @@ describe('real Loader composition', () => {
       '/missing.manifest',
     ]
     for (const path of [...ordinaryMisses, ...assetMisses]) {
-      const get = await request(port, path)
-      const head = await request(port, path, { method: 'HEAD' })
-      expect(get).toEqual({ status: 404, type: null, body: '' })
-      expect(head).toEqual(get)
+      for (const method of ['GET', 'HEAD']) {
+        const missing = await request(port, path, { method })
+        expect(missing).toMatchObject({ status: 404, type: null, body: '' })
+        expectStaticHeaders(missing.headers)
+      }
     }
-    expect(await request(port, '/api/no/such/route', authenticated())).toEqual({
+    expect(await request(port, '/api/no/such/route', authenticated())).toMatchObject({
       status: 404,
       type: 'text/plain;charset=UTF-8',
       body: 'not found',
@@ -248,7 +261,9 @@ describe('real Loader composition', () => {
 
     // Traversal outside the dist root is 403, non-GET/HEAD is 405, and a
     // malformed filesystem target still reaches the webserver's 400 guard.
-    expect((await request(port, '/..%2f..%2fetc%2fpasswd')).status).toBe(403)
+    const traversal = await request(port, '/..%2f..%2fetc%2fpasswd')
+    expect(traversal).toMatchObject({ status: 403, type: null, body: '' })
+    expectStaticHeaders(traversal.headers)
     expect((await request(port, '/app.js', { method: 'POST' })).status).toBe(405)
     expect((await request(port, '/bad%00path')).status).toBe(400)
 
@@ -377,12 +392,18 @@ describe('real Loader composition', () => {
     const asset = await read('/app.js')
     expect({ status: asset.status, type: asset.headers.get('content-type'), body: await asset.text() })
       .toEqual({ status: 200, type: 'text/javascript; charset=utf-8', body: 'export {}' })
-    expect((await read('/missing.js')).status).toBe(404)
-    expect((await read('/..%2f..%2fetc%2fpasswd')).status).toBe(403)
+    const missing = await read('/missing.js')
+    expect(missing.status).toBe(404)
+    expectStaticHeaders(missing.headers)
+    const traversal = await read('/..%2f..%2fetc%2fpasswd')
+    expect(traversal.status).toBe(403)
+    expectStaticHeaders(traversal.headers)
     expect((await read('/app.js', { method: 'POST', body: 'x' })).status).toBe(405)
     await expect(read('/bad%00path')).rejects.toThrow()
     await rm(join(root!, 'dist', 'index.html'))
-    expect((await read('/')).status).toBe(404)
+    const missingIndex = await read('/')
+    expect(missingIndex.status).toBe(404)
+    expectStaticHeaders(missingIndex.headers)
   })
 
   it('lets browsers revalidate every file except the index', { timeout: 60_000 }, async () => {
@@ -393,15 +414,19 @@ describe('real Loader composition', () => {
     if (etag === null) throw new Error('a dist file carried no ETag')
     expect(etag).toMatch(/^W\/"[A-Za-z0-9_-]+"$/)
     expect(first.headers.get('cache-control')).toBe('no-cache')
+    expectStaticHeaders(first.headers)
     expect(await first.text()).toBe('export {}')
 
     const revalidated = await fetch(`${base}/app.js`, { headers: { 'if-none-match': etag } })
     expect([revalidated.status, revalidated.headers.get('etag'), revalidated.headers.get('cache-control')]).toEqual([304, etag, 'no-cache'])
+    expectStaticHeaders(revalidated.headers)
     expect(await revalidated.text()).toBe('')
     // An in-process read revalidates the same way.
     const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
     const read = await loaded.webServer.readResource(new Request(`${base}/app.js`, { headers: { 'if-none-match': etag } }), reader)
     expect(read.status).toBe(304)
+    expectStaticHeaders(read.headers)
+    expect(read.body).toBeNull()
 
     // New content under the same name changes the ETag, so the stale copy is replaced.
     await writeFile(join(root!, 'dist', 'app.js'), 'export const rebuilt = true')
@@ -417,5 +442,6 @@ describe('real Loader composition', () => {
     expect(await html.text()).toBe('<body>preview</body>')
     const index = await loaded.webServer.readResource(new Request(`${base}/`), reader)
     expect([index.status, index.headers.get('cache-control'), index.headers.get('etag')]).toEqual([200, null, null])
+    expectStaticHeaders(index.headers)
   })
 })

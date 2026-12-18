@@ -53,6 +53,11 @@ const STATIC_MISS_CODES: ReadonlySet<string | undefined> = new Set([
   'ENOTDIR',
 ])
 
+const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+}
+
 /** A Response body that is `bytes` itself, without the copy a buffer body gets. */
 function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -67,13 +72,14 @@ function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
  * Answer one GET or HEAD dist request; the webserver answers any other method
  * with 405 before a resource runs. A malformed percent-escape or a filesystem
  * failure other than a missing or non-file target rejects.
- * @param request - the request; only its method and URL path are read.
+ * @param request - dist request with an optional If-None-Match validator.
  * @param distRoot - absolute dist root directory (resolved by the caller).
  * @param distIndex - absolute path of index.html inside distRoot.
  * @param renderIndex - present for index requests to turn the raw index.html
  * into the served document; omitted for ordinary static files.
- * @returns the dist response; a HEAD response carries the GET status and
- * headers without a body. A file other than the index carries
+ * @returns A dist response with `X-Content-Type-Options: nosniff` and
+ * `Referrer-Policy: no-referrer`. HEAD carries the GET status and headers
+ * without a body. A file other than the index carries
  * `cache-control: no-cache` and a weak ETag from a SHA-1 of its bytes, and a
  * request whose `If-None-Match` equals that ETag receives an empty 304.
  */
@@ -85,7 +91,9 @@ async function serveStatic(
   // Traversal rejection: the target must be distRoot itself (`/`) or stay under
   // it. `sep`, not '/': resolve() emits backslash paths on Windows, where a '/'
   // suffix would reject every legitimate subpath as traversal.
-  if (target !== distRoot && !target.startsWith(distRoot + sep)) return new Response(null, { status: 403 })
+  if (target !== distRoot && !target.startsWith(distRoot + sep)) {
+    return new Response(null, { status: 403, headers: { ...SECURITY_HEADERS } })
+  }
   let body: string | Uint8Array<ArrayBuffer>
   let headers: Record<string, string>
   try {
@@ -93,19 +101,21 @@ async function serveStatic(
       const html = await readFile(distIndex, 'utf8')
       request.signal.throwIfAborted()
       body = renderIndex(html)
-      headers = { 'content-type': HTML_MIME }
+      headers = { 'content-type': HTML_MIME, ...SECURITY_HEADERS }
     } else {
       body = await readFile(target)
       // Weak: gzip changes the transferred bytes.
       const cache = { 'cache-control': 'no-cache', etag: `W/"${createHash('sha1').update(body).digest('base64url')}"` }
-      if (request.headers.get('if-none-match') === cache.etag) return new Response(null, { status: 304, headers: cache })
-      headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache }
+      if (request.headers.get('if-none-match') === cache.etag) {
+        return new Response(null, { status: 304, headers: { ...cache, ...SECURITY_HEADERS } })
+      }
+      headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache, ...SECURITY_HEADERS }
     }
   } catch (error) {
     // Only absent or non-file targets are 404; other filesystem failures reach
     // the caller, which the webserver answers with 400 over HTTP.
     if (!STATIC_MISS_CODES.has((error as NodeJS.ErrnoException).code)) throw error
-    return new Response(null, { status: 404 })
+    return new Response(null, { status: 404, headers: { ...SECURITY_HEADERS } })
   }
   if (request.method === 'HEAD') return new Response(null, { status: 200, headers })
   return new Response(typeof body === 'string' ? body : bytesBody(body), { status: 200, headers })

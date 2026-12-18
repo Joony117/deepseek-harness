@@ -1,3 +1,4 @@
+/** Local document serving, Host forwarding and cookie handling. */
 import { afterEach, expect, it, vi } from 'vitest'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -20,8 +21,23 @@ it('serves the Web entry and assets without starting or contacting a Host', asyn
   vi.stubGlobal('fetch', fetch)
   const response = await serveWebDocument(new Request('dsh-app://app/'), root)
   const html = await response.text()
+  expect(html).toContain('Promise.withResolvers()')
   expect(html.indexOf('Promise.withResolvers()')).toBeLessThan(html.indexOf('assets/entry.js'))
-  expect(await (await serveWebDocument(new Request('dsh-app://app/assets/entry.js'), root)).text()).toContain('entryLoaded')
+  const asset = await serveWebDocument(new Request('dsh-app://app/assets/entry.js'), root)
+  expect(await asset.text()).toContain('entryLoaded')
+  for (const [path, get, type] of [
+    ['/', response, 'text/html; charset=utf-8'],
+    ['/assets/entry.js', asset, 'text/javascript; charset=utf-8'],
+  ] as const) {
+    const head = await serveWebDocument(new Request(`dsh-app://app${path}`, { method: 'HEAD' }), root)
+    expect(head.body).toBeNull()
+    for (const local of [get, head]) {
+      expect(local.status).toBe(200)
+      expect(local.headers.get('content-type')).toBe(type)
+      expect(local.headers.get('x-content-type-options')).toBe('nosniff')
+      expect(local.headers.get('referrer-policy')).toBe('no-referrer')
+    }
+  }
   expect(fetch).not.toHaveBeenCalled()
   expect((await serveWebDocument(new Request('dsh-app://app/%2e%2e%2fprivate'), root)).status).toBe(403)
   expect((await serveWebDocument(new Request('dsh-app://app/missing.js'), root)).status).toBe(404)
