@@ -177,10 +177,12 @@ it('shares activation while observed and retires groups and queued updates when 
   snapshot.set({ views, activeTargets: new Set(['chat']) })
   update(['second'])
   expect(deactivate).not.toHaveBeenCalled()
-  for (const release of releases.splice(0)) {
-    release()
-    release()
-  }
+  const [releaseFirst, releaseSecond] = releases.splice(0)
+  releaseFirst!()
+  releaseFirst!()
+  expect(deactivate).not.toHaveBeenCalled()
+  releaseSecond!()
+  releaseSecond!()
   expect(deactivate).toHaveBeenCalledOnce()
   expect(deactivate).toHaveBeenCalledWith('chat')
   const hidden = model.getSnapshot()

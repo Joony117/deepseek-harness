@@ -5,8 +5,8 @@
  * is mocked; native access checks live in sandbox-windows-acl's runner suite.
  */
 
-import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir, userInfo } from 'node:os'
 import { basename, join } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -276,12 +276,18 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
   })
 
   it('includes an actionable icacls remediation hint only when workspace grantWrite fails with SetNamedSecurityInfoW Win32 5', async () => {
+    const previousDomain = process.env.USERDOMAIN
+    const previousUser = process.env.USERNAME
     try {
       const { sandbox } = await setup()
       const ws = workspaceRoot()
-      const spacedWs = realpathSync(mkdtempSync(join(tmpdir(), 'dsh acl ws ')))
-      scratch.push(ws, spacedWs)
+      const ampWs = join(ws, 'R&D', 'proj')
+      mkdirSync(ampWs, { recursive: true })
+      const resolvedAmpWs = realpathSync(ampWs)
+      scratch.push(ws)
 
+      process.env.USERDOMAIN = 'WORKSTATION'
+      process.env.USERNAME = 'alice'
       const win32AccessDenied = Object.assign(
         new Error(`SetNamedSecurityInfoW failed (Win32 5): grantWrite(${ws})`),
         { name: 'Win32Error', code: 'WIN32_ERROR', api: 'SetNamedSecurityInfoW', win32Code: 5 },
@@ -296,28 +302,63 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
         code: 'SANDBOX_PREPARATION_FAILED',
         cause: win32AccessDenied,
       })
-      expect(rejected.message).toContain(`icacls ${ws} /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`)
+      expect(rejected.message).toContain(`icacls "${ws}" /grant "WORKSTATION\\alice:(OI)(CI)F"`)
+      expect(rejected.message).not.toContain(' /T')
+      expect(rejected.message).not.toContain(' /Q')
       expect(rejected.message).not.toMatch(/[\r\n]/u)
 
-      // Workspaces containing spaces are quoted so the one-line command is copy-paste safe.
+      // Workspaces containing shell metacharacters like '&' (without spaces) and usernames with spaces stay quoted.
+      process.env.USERDOMAIN = 'CORP'
+      process.env.USERNAME = 'Jane Doe'
       mockState.addFailure = Object.assign(
-        new Error(`SetNamedSecurityInfoW failed (Win32 5): grantWrite(${spacedWs})`),
+        new Error(`SetNamedSecurityInfoW failed (Win32 5): grantWrite(${resolvedAmpWs})`),
         { name: 'Win32Error', code: 'WIN32_ERROR', api: 'SetNamedSecurityInfoW', win32Code: 5 },
       )
       await expect(sandbox.confine(['true'], {
-        mode: 'workspace-write', workspaceRoot: spacedWs, sessionId: SessionId('acl-win32-5-spaced'),
+        mode: 'workspace-write', workspaceRoot: resolvedAmpWs, sessionId: SessionId('acl-win32-5-amp'),
       })).rejects.toMatchObject({
         code: 'SANDBOX_PREPARATION_FAILED',
-        message: expect.stringContaining(`icacls "${spacedWs}" /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`) as string,
+        message: expect.stringContaining(`icacls "${resolvedAmpWs}" /grant "CORP\\Jane Doe:(OI)(CI)F"`) as string,
       })
 
+      // Without USERDOMAIN, the quoted grant uses the username directly.
+      delete process.env.USERDOMAIN
+      await expect(sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-win32-5-no-domain'),
+      })).rejects.toMatchObject({
+        code: 'SANDBOX_PREPARATION_FAILED',
+        message: expect.stringContaining(`icacls "${ws}" /grant "Jane Doe:(OI)(CI)F"`) as string,
+      })
+
+      // Without USERNAME, fall back to os.userInfo().username, and to %USERDOMAIN%\%USERNAME% only when unavailable.
+      process.env.USERDOMAIN = 'CORP'
+      delete process.env.USERNAME
+      const osUser = userInfo().username.trim()
+      await expect(sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-win32-5-os-user'),
+      })).rejects.toMatchObject({
+        code: 'SANDBOX_PREPARATION_FAILED',
+        message: expect.stringContaining(`icacls "${ws}" /grant "CORP\\${osUser}:(OI)(CI)F"`) as string,
+      })
+
+      sandbox.internals.userInfo = () => { throw new Error('no user info') }
+      await expect(sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-win32-5-fallback'),
+      })).rejects.toMatchObject({
+        code: 'SANDBOX_PREPARATION_FAILED',
+        message: expect.stringContaining(`icacls "${ws}" /grant "%USERDOMAIN%\\%USERNAME%:(OI)(CI)F"`) as string,
+      })
+      delete sandbox.internals.userInfo
+
       // Plain Error fallback without Win32Error fields also matches SetNamedSecurityInfoW (Win32 5).
+      process.env.USERDOMAIN = 'WORKSTATION'
+      process.env.USERNAME = 'alice'
       mockState.addFailure = new Error(`SetNamedSecurityInfoW failed (Win32 5): grantWrite(${ws})`)
       await expect(sandbox.confine(['true'], {
         mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-win32-5-plain'),
       })).rejects.toMatchObject({
         code: 'SANDBOX_PREPARATION_FAILED',
-        message: expect.stringContaining(`icacls ${ws} /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`) as string,
+        message: expect.stringContaining(`icacls "${ws}" /grant "WORKSTATION\\alice:(OI)(CI)F"`) as string,
       })
 
       // Non-5 Win32 errors, other APIs, non-object throws, and objects without a string message omit the hint.
@@ -352,6 +393,10 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
       }).catch((caught: unknown) => caught) as Error
       expect(tempError.message).not.toContain('icacls ')
     } finally {
+      if (previousDomain === undefined) delete process.env.USERDOMAIN
+      else process.env.USERDOMAIN = previousDomain
+      if (previousUser === undefined) delete process.env.USERNAME
+      else process.env.USERNAME = previousUser
       cleanup()
     }
   })

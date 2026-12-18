@@ -23,7 +23,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -54,10 +54,25 @@ function isWorkspaceGrantAccessDenied(error: unknown): boolean {
     && /^SetNamedSecurityInfoW failed \(Win32 5\)(?::\s*grantWrite\(|$)/u.test(error.message)
 }
 
+/** Resolve `<DOMAIN>\<user>` (or `<user>`, else `%USERDOMAIN%\%USERNAME%`) for the `icacls` hint. */
+function currentUserGrantPrincipal(readUserInfo: () => { username: string } = userInfo): string {
+  const domain = process.env.USERDOMAIN?.trim()
+  let user = process.env.USERNAME?.trim()
+  if (!user) {
+    try {
+      user = readUserInfo().username.trim()
+    } catch {
+      user = ''
+    }
+  }
+  if (!user) return '%USERDOMAIN%\\%USERNAME%'
+  return domain ? `${domain}\\${user}` : user
+}
+
 /** One-line `icacls` command granting Full Control on the workspace so `SetNamedSecurityInfoW` can label it. */
-function formatWorkspaceAclHint(workspaceRoot: string): string {
-  const target = /\s/u.test(workspaceRoot) ? `"${workspaceRoot}"` : workspaceRoot
-  return ` Grant Full Control on the workspace and retry: icacls ${target} /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`
+function formatWorkspaceAclHint(workspaceRoot: string, readUserInfo?: () => { username: string }): string {
+  const principal = currentUserGrantPrincipal(readUserInfo)
+  return ` Grant Full Control on the workspace and retry: icacls "${workspaceRoot}" /grant "${principal}:(OI)(CI)F"`
 }
 
 /**
@@ -67,6 +82,7 @@ function formatWorkspaceAclHint(workspaceRoot: string): string {
  * @param error - the step's own failure, typically a `Win32Error` or Node errno error.
  * @param cleanupFailures - rollback failures that followed it.
  * @param workspaceRoot - workspace root when the failure occurred in workspace `grantWrite`.
+ * @param readUserInfo - optional `os.userInfo` override for testing principal resolution.
  * @returns the coded preparation failure.
  */
 function aclPreparationFailure(
@@ -74,10 +90,11 @@ function aclPreparationFailure(
   error: unknown,
   cleanupFailures: readonly unknown[] = [],
   workspaceRoot?: string,
+  readUserInfo?: () => { username: string },
 ): SandboxPreparationError {
   const failed = cleanupFailures.length === 0 ? `${step} failed` : `${step} failed and its cleanup also failed`
   const hint = workspaceRoot !== undefined && isWorkspaceGrantAccessDenied(error)
-    ? formatWorkspaceAclHint(workspaceRoot)
+    ? formatWorkspaceAclHint(workspaceRoot, readUserInfo)
     : ''
   return new SandboxPreparationError(
     `sandbox-local: windows-acl ${failed}: ${String(error)}. The command did not run; `
@@ -183,6 +200,8 @@ export interface SandboxInternals {
   probeWindowsAcl?: () => boolean
   /** Replaces the private-temp-directory removal at provider dispose (a throwing fake exercises the cleanup-failure path). */
   rmTempDir?: (path: string) => void
+  /** Replaces `os.userInfo` when resolving the current user for ACL remediation hints. */
+  userInfo?: () => { username: string }
 }
 
 /** The chain's verdict: which runner confines, and how completely it enforces. */
@@ -484,9 +503,9 @@ export class LocalSandboxProvider extends SandboxProvider {
         try {
           grant.dispose()
         } catch (cleanupError) {
-          throw aclPreparationFailure('workspace grant', error, [cleanupError], workspaceRoot)
+          throw aclPreparationFailure('workspace grant', error, [cleanupError], workspaceRoot, this.internals.userInfo)
         }
-        throw aclPreparationFailure('workspace grant', error, [], workspaceRoot)
+        throw aclPreparationFailure('workspace grant', error, [], workspaceRoot, this.internals.userInfo)
       }
       this.workspaceGrants.set(workspaceRoot, grant)
     }
