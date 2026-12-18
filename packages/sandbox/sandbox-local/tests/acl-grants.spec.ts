@@ -5,26 +5,40 @@
  * is mocked; native access checks live in sandbox-windows-acl's runner suite.
  */
 
-import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import type { SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
+import { SandboxPreparationError, type SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
-/** Cross-file state shared with the vi.mock factory (hoisting contract). */
-const mockState = vi.hoisted(() => ({
-  grants: [] as Array<{ writeSid: string; added: Array<{ path: string; standing: boolean }>; disposed: boolean }>,
-  addFailure: undefined as Error | undefined,
+interface MockState {
+  grants: Array<{ writeSid: string; added: Array<{ path: string; standing: boolean }>; disposed: boolean }>
+  addFailure: unknown
   /** Restrict an add failure to standing (workspace) or revocable (temp). */
-  addFailureStanding: undefined as boolean | undefined,
-  createTempFailure: undefined as Error | undefined,
-  createWorkspaceFailure: undefined as Error | undefined,
-  disposeFailure: undefined as Error | undefined,
+  addFailureStanding: boolean | undefined
+  createTempFailure: Error | undefined
+  createWorkspaceFailure: Error | undefined
+  disposeFailure: Error | undefined
+}
+
+const mockState = vi.hoisted((): MockState => ({
+  grants: [],
+  addFailure: undefined,
+  addFailureStanding: undefined,
+  createTempFailure: undefined,
+  createWorkspaceFailure: undefined,
+  disposeFailure: undefined,
 }))
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return { ...actual, spawnSync: vi.fn() }
+})
 
 vi.mock('@deepseek-ai/dsh-sandbox-windows-acl', () => {
   class MockAclWriteGrant {
@@ -274,6 +288,138 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
     } finally {
       cleanup()
     }
+  })
+
+  describe('workspace ACL diagnostic', () => {
+    async function setupDenial() {
+      const { sandbox, fiber } = await setup()
+      onTestFinished(async () => {
+        vi.unstubAllEnvs()
+        try { await fiber.dispose() } finally { cleanup() }
+      })
+      const ws = workspaceRoot()
+      scratch.push(ws)
+      const denied = Object.assign(new Error('Access denied'), {
+        name: 'Win32Error', code: 'WIN32_ERROR', api: 'SetNamedSecurityInfoW', win32Code: 5,
+      })
+      mockState.addFailureStanding = true
+      mockState.addFailure = denied
+
+      async function failure(sessionId: SessionId, root = ws): Promise<SandboxPreparationError> {
+        try {
+          await sandbox.confine(['true'], { mode: 'workspace-write', workspaceRoot: root, sessionId })
+        } catch (error) {
+          if (!(error instanceof SandboxPreparationError)) throw error
+          expect(error.code).toBe('SANDBOX_PREPARATION_FAILED')
+          expect(spawnSync).not.toHaveBeenCalled()
+          return error
+        }
+        throw new Error('Expected Windows ACL preparation to fail')
+      }
+      return { sandbox, ws, denied, failure }
+    }
+
+    function expectHint(error: SandboxPreparationError, root: string, principal: string) {
+      const hint = ` Grant Full Control on the workspace and retry: icacls "${root}" /grant "${principal}:(OI)(CI)F"`
+      expect(error.message.endsWith(hint)).toBe(true)
+      expect(error.message.match(/icacls /gu)).toHaveLength(1)
+      expect(error.message).not.toMatch(/[\r\n]| \/[TQ]\b/iu)
+    }
+
+    it('preserves the denied workspace grant and any later cleanup failure with one hint', async () => {
+      const { ws, denied, failure } = await setupDenial()
+      vi.stubEnv('USERDOMAIN', ' WORKSTATION ')
+      vi.stubEnv('USERNAME', ' alice ')
+      const sessionId = brandString<SessionId>('acl-win32-5')
+      const error = await failure(sessionId)
+      expect(error.cause).toBe(denied)
+      expectHint(error, ws, 'WORKSTATION\\alice')
+      expect(mockState.grants[0]?.disposed).toBe(true)
+
+      mockState.disposeFailure = new Error('workspace cleanup failed')
+      const retry = await failure(sessionId)
+      expect(retry.cause).toBeInstanceOf(AggregateError)
+      expect(retry.cause).toMatchObject({ errors: [denied, mockState.disposeFailure] })
+      expectHint(retry, ws, 'WORKSTATION\\alice')
+    })
+
+    it('quotes the canonical workspace and the principal with or without a domain', async () => {
+      const { ws, failure } = await setupDenial()
+      const ampersand = join(ws, 'R&D')
+      const spaced = join(ampersand, 'my project')
+      mkdirSync(spaced, { recursive: true })
+      vi.stubEnv('USERDOMAIN', 'CORP')
+      vi.stubEnv('USERNAME', 'Jane Doe')
+      const sessionId = brandString<SessionId>('acl-win32-5-amp')
+      for (const root of [ampersand, spaced]) {
+        expectHint(await failure(sessionId, `${root}/.`), realpathSync.native(root), 'CORP\\Jane Doe')
+      }
+      vi.stubEnv('USERDOMAIN', undefined)
+      expectHint(await failure(brandString<SessionId>('acl-win32-5-no-domain')), ws, 'Jane Doe')
+    })
+
+    it('falls back to the OS username or placeholders when the account is unavailable', async () => {
+      const { sandbox, ws, failure } = await setupDenial()
+      vi.stubEnv('USERDOMAIN', 'CORP')
+      vi.stubEnv('USERNAME', ' ')
+      sandbox.internals.userInfo = () => ({ username: ' alice ' })
+      expectHint(await failure(brandString<SessionId>('acl-win32-5-os-user')), ws, 'CORP\\alice')
+
+      vi.stubEnv('USERNAME', undefined)
+      const sessionId = brandString<SessionId>('acl-win32-5-fallback')
+      sandbox.internals.userInfo = () => { throw new Error('no user info') }
+      expectHint(await failure(sessionId), ws, '%USERDOMAIN%\\%USERNAME%')
+      sandbox.internals.userInfo = () => ({ username: ' ' })
+      expectHint(await failure(sessionId), ws, '%USERDOMAIN%\\%USERNAME%')
+    })
+
+    it('matches only the bare or grantWrite denial message when native fields are unavailable', async () => {
+      const { ws, failure } = await setupDenial()
+      vi.stubEnv('USERDOMAIN', '')
+      vi.stubEnv('USERNAME', 'alice')
+      const message = 'SetNamedSecurityInfoW failed (Win32 5)'
+      for (const text of [message, `${message}: grantWrite(${ws})`]) {
+        mockState.addFailure = new Error(text)
+        const error = await failure(brandString<SessionId>('acl-win32-5-plain'))
+        expect(error.cause).toBe(mockState.addFailure)
+        expectHint(error, ws, 'alice')
+      }
+    })
+
+    it('omits the hint for other APIs, codes, operations and non-error throws', async () => {
+      const { ws, failure } = await setupDenial()
+      const message = `SetNamedSecurityInfoW failed (Win32 5): grantWrite(${ws})`
+      for (const cause of [
+        Object.assign(new Error(message), { api: 'SetNamedSecurityInfoW', win32Code: 2 }),
+        Object.assign(new Error(message), { api: 'GetNamedSecurityInfoW', win32Code: 5 }),
+        new Error('SetNamedSecurityInfoW failed (Win32 5): revokeWrite(temp)'),
+        new Error('SetNamedSecurityInfoW failed (Win32 50)'),
+        new Error(`other operation: ${message}`),
+        message, null, {}, { message: 5 },
+      ]) {
+        mockState.addFailure = cause
+        const error = await failure(brandString<SessionId>('acl-other'))
+        expect(error.cause).toBe(cause)
+        expect(error.message).not.toContain('icacls')
+      }
+    })
+
+    it('omits the hint for the same denial during SID allocation or private temp setup', async () => {
+      const { denied, failure } = await setupDenial()
+      mockState.createWorkspaceFailure = denied
+      const sessionId = brandString<SessionId>('acl-temp-win32-5')
+      const allocation = await failure(sessionId)
+      expect(allocation.cause).toBe(denied)
+      expect(allocation.message).not.toContain('icacls')
+      expect(mockState.grants).toHaveLength(0)
+
+      mockState.createWorkspaceFailure = undefined
+      mockState.addFailureStanding = false
+      const temp = await failure(sessionId)
+      expect(temp.cause).toBe(denied)
+      expect(temp.message).not.toContain('icacls')
+      expect(mockState.grants.at(-1)?.disposed).toBe(true)
+    })
   })
 
   it('codes a workspace SID allocation failure and an unresolvable workspace before any grant', async () => {

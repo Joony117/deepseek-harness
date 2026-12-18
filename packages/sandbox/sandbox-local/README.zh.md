@@ -58,7 +58,11 @@ kind: "package-reference"
 
 不受支持的平台或不可用的 runner 会拒绝执行：`confine()` 以 `SANDBOX_UNAVAILABLE` 拒绝 并列出该平台的 runner 选项，消费方会呈现该错误，而不是让命令不受限制地运行。启动后拒绝自身 profile 的 runner 由其致命 stderr 签名与退出码识别，因此损坏的沙箱不会被误认为被拒绝的命令。`runnerCommand` 覆盖是操作方断言：它跳过功能探测，并假定配置的 runner 诚实实现与 bwrap 兼容的 profile。
 
-Seatbelt、bwrap 和 Landlock 在 `workspace-write` 下包含策略显式指定的 `additionalWritableRoots`。只读模式忽略这些授权。不存在的路径、非目录、符号链接目录和其他检查失败会在命令启动前触发 `SANDBOX_INVALID_ROOT`。Windows ACL 后端不检查这些额外根目录，仅保留工作区与私有临时目录访问权限。其按 session 的准备阶段会在命令启动前以 `SandboxPreparationError` 拒绝：主机临时根目录位于工作区内时为 `SANDBOX_INVALID_TEMP_ROOT`；无法创建 SID、ACL 授权或私有临时目录时为 `SANDBOX_PREPARATION_FAILED`，以 `Win32Error` 或 Node 错误作为 `cause`，并回滚已创建的部分授权。
+Seatbelt、bwrap 和 Landlock 在 `workspace-write` 下包含策略显式指定的 `additionalWritableRoots`。只读模式忽略这些授权。不存在的路径、非目录、符号链接目录和其他检查失败会在命令启动前触发 `SANDBOX_INVALID_ROOT`。Windows ACL 后端不检查这些额外根目录，仅保留工作区与私有临时目录访问权限。
+
+在 Windows 上，按会话准备沙箱时可能在命令启动前抛出 `SandboxPreparationError`。主机临时根目录位于工作区内时，错误码为 `SANDBOX_INVALID_TEMP_ROOT`。如果无法创建 SID、ACL 授权或私有临时目录，提供方会尝试清理并报告 `SANDBOX_PREPARATION_FAILED`，`cause` 保留原始的 `Win32Error` 或 Node 错误。若清理也失败，`cause` 为 `AggregateError`，其中第一项是原始错误。
+
+应用工作区常驻授权时，如果 `SetNamedSecurityInfoW` 返回拒绝访问（Win32 错误 5），提供方会显示 `icacls "<workspace>" /grant "<account>:(OI)(CI)F"` 供核对。提供方不会执行此命令。授予可继承的完全控制权限前，请核对解析后的路径、账户和所用 shell 的引号规则。如果无法确定用户名，提供方会显示 `cmd.exe` 占位符 `%USERDOMAIN%\%USERNAME%`。
 
 -----
 

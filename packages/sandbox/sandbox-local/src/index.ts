@@ -8,7 +8,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -28,19 +28,65 @@ import { BWRAP_DENIAL_SIGNATURES, BWRAP_RUNNER_FAILURE_RULES, bwrapProfileArgs, 
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { landlockProfileArgs, seatbeltProfileArgs } from './profiles.ts'
 
+const WIN32_ERROR_ACCESS_DENIED = 5
+
+/** Prefer the native API and code. A message alone must identify the same grant failure. */
+function isWorkspaceGrantAccessDenied(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  if ('api' in error && 'win32Code' in error) {
+    return error.api === 'SetNamedSecurityInfoW' && error.win32Code === WIN32_ERROR_ACCESS_DENIED
+  }
+  return 'message' in error && typeof error.message === 'string'
+    && /^SetNamedSecurityInfoW failed \(Win32 5\)(?::\s*grantWrite\(|$)/u.test(error.message)
+}
+
+function currentUserGrantPrincipal(readUserInfo: () => { username: string } = userInfo): string {
+  const domain = process.env.USERDOMAIN?.trim()
+  let user = process.env.USERNAME?.trim()
+  if (!user) {
+    try {
+      user = readUserInfo().username.trim()
+    } catch {
+      user = ''
+    }
+  }
+  if (!user) return '%USERDOMAIN%\\%USERNAME%'
+  if (domain) return `${domain}\\${user}`
+  return user
+}
+
+/** Display only. The operator must review the account and the inheritable grant. */
+function formatWorkspaceAclHint(workspaceRoot: string, readUserInfo?: SandboxInternals['userInfo']): string {
+  const principal = currentUserGrantPrincipal(readUserInfo)
+  return ` Grant Full Control on the workspace and retry: icacls "${workspaceRoot}" /grant "${principal}:(OI)(CI)F"`
+}
+
 /**
  * Classify one failed Windows ACL preparation step; the platform failure, or an
  * `AggregateError` of it and its cleanup failures, becomes the `cause`.
  * @param step - the preparation step, as the message names it.
  * @param error - the step's own failure, typically a `Win32Error` or Node errno error.
  * @param cleanupFailures - rollback failures that followed it.
+ * @param workspaceRoot - canonical root only when applying the standing workspace grant failed.
+ * @param readUserInfo - optional account lookup for the workspace hint.
  * @returns the coded preparation failure.
  */
-function aclPreparationFailure(step: string, error: unknown, cleanupFailures: readonly unknown[] = []): SandboxPreparationError {
+function aclPreparationFailure(
+  step: string,
+  error: unknown,
+  cleanupFailures: readonly unknown[] = [],
+  workspaceRoot?: string,
+  readUserInfo?: SandboxInternals['userInfo'],
+): SandboxPreparationError {
   const failed = cleanupFailures.length === 0 ? `${step} failed` : `${step} failed and its cleanup also failed`
+  let hint = ''
+  if (workspaceRoot !== undefined && isWorkspaceGrantAccessDenied(error)) {
+    hint = formatWorkspaceAclHint(workspaceRoot, readUserInfo)
+  }
   return new SandboxPreparationError(
     `sandbox-local: windows-acl ${failed}: ${String(error)}. The command did not run; `
-    + 'check that the current user can change permissions on the workspace and temp directories, or run with danger-full-access.',
+    + 'check that the current user can change permissions on the workspace and temp directories, or run with danger-full-access.'
+    + hint,
     'SANDBOX_PREPARATION_FAILED',
     { cause: cleanupFailures.length === 0 ? error : new AggregateError([error, ...cleanupFailures], `sandbox-local windows-acl ${failed}`) },
   )
@@ -141,6 +187,8 @@ export interface SandboxInternals {
   probeWindowsAcl?: () => boolean
   /** Replaces the private-temp-directory removal at provider dispose (a throwing fake exercises the cleanup-failure path). */
   rmTempDir?: (path: string) => void
+  /** Replaces `os.userInfo` when the workspace ACL hint needs a username. */
+  userInfo?: () => { username: string }
 }
 
 /** The chain's verdict: which runner confines, and how completely it enforces. */
@@ -441,9 +489,9 @@ export class LocalSandboxProvider extends SandboxProvider {
         try {
           grant.dispose()
         } catch (cleanupError) {
-          throw aclPreparationFailure('workspace grant', error, [cleanupError])
+          throw aclPreparationFailure('workspace grant', error, [cleanupError], workspaceRoot, this.internals.userInfo)
         }
-        throw aclPreparationFailure('workspace grant', error)
+        throw aclPreparationFailure('workspace grant', error, [], workspaceRoot, this.internals.userInfo)
       }
       this.workspaceGrants.set(workspaceRoot, grant)
     }
