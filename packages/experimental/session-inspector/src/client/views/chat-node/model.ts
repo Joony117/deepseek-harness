@@ -81,11 +81,13 @@ export class ChatNodeModel implements ObservableSnapshot<readonly InspectorRow[]
   subscribe = (listener: () => void): (() => void) => {
     const stop = this.rows.subscribe(listener)
     if (this.subscribers++ === 0) {
-      this.disconnect = this.binding.snapshot.subscribe(() => { this.refresh() })
-      this.binding.activate('chat')
+      this.disconnect = this.binding.target('chat').subscribe(() => { this.refresh() })
       this.refresh(true)
     }
+    let released = false
     return () => {
+      if (released) return
+      released = true
       stop()
       if (--this.subscribers === 0) {
         this.disconnect?.()

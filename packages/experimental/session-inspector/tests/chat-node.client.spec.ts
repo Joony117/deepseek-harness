@@ -14,6 +14,30 @@ function node(key: string, text = key, anchorSeq = 1): ChatConversationViewNode 
     location: { kind: 'session' }, visibility: 'visible', data: { text } }
 }
 
+function mockBinding(
+  snapshot: ReturnType<typeof createSnapshotStore<ConversationSnapshot>>,
+  activate: (target: string) => void = vi.fn(),
+  deactivate: (target: string) => void = vi.fn(),
+): ConversationBinding {
+  return {
+    snapshot,
+    openTurn: createSnapshotStore<number | undefined>(undefined),
+    activate,
+    deactivate,
+    target: target => ({
+      getSnapshot: () => snapshot.getSnapshot().views.get(target),
+      subscribe: (listener) => {
+        const stop = snapshot.subscribe(listener)
+        activate(target)
+        return () => {
+          stop()
+          deactivate(target)
+        }
+      },
+    }),
+  }
+}
+
 it('nests group members, includes hidden Nodes, and leaves row order unchanged on content updates', async () => {
   const builder = new ChatSnapshotBuilder()
   const first = node('first')
@@ -28,10 +52,7 @@ it('nests group members, includes hidden Nodes, and leaves row order unchanged o
     groups: { kind: 'replace', snapshots: [group([first.key])] } }, key => chat.nodes.get(key))
   const viewStore = { get: () => chat, grouped: () => groups } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views: viewStore, activeTargets: new Set(['chat']) })
-  const binding: ConversationBinding = {
-    snapshot, openTurn: createSnapshotStore<number | undefined>(undefined),
-    activate: vi.fn(), deactivate: vi.fn(), target: () => { throw new Error('unused') },
-  }
+  const binding = mockBinding(snapshot)
   const model = new ChatNodeModel(binding)
   const changed = vi.fn()
   onTestFinished(model.subscribe(changed))
@@ -85,8 +106,7 @@ it('places unlisted assistant steps by event anchor without inventing group memb
   ], groups: { kind: 'replace', snapshots: [{ key: groupKey, members, data: {} }] } }, key => chat.nodes.get(key))
   const views = { get: () => chat, grouped: () => groups } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views, activeTargets: new Set(['chat']) })
-  const model = new ChatNodeModel({ snapshot, openTurn: createSnapshotStore<number | undefined>(undefined),
-    activate: vi.fn(), deactivate: vi.fn(), target: () => { throw new Error('unused') } })
+  const model = new ChatNodeModel(mockBinding(snapshot))
   onTestFinished(model.subscribe(vi.fn()))
   expect(model.getSnapshot().map(row => row.key)).toEqual([
     'node:turn-start:1:', 'group:process', 'node:first-member:', 'node:second-member:',
@@ -112,8 +132,8 @@ it('shares activation while observed and retires groups and queued updates when 
   const views = { get: () => chat, grouped: () => groups } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views, activeTargets: new Set() })
   const activate = vi.fn(() => { chat = builder.replace({ nodes: [first, second], timeline }) })
-  const model = new ChatNodeModel({ snapshot, activate, deactivate: vi.fn(),
-    openTurn: createSnapshotStore<number | undefined>(undefined), target: () => { throw new Error('unused') } })
+  const deactivate = vi.fn()
+  const model = new ChatNodeModel(mockBinding(snapshot, activate, deactivate))
   expect(model.getSnapshot()).toEqual([])
   expect(model.pick({ nodeKey: 'missing' })).toBeUndefined()
   const releases: Array<() => void> = []
@@ -156,7 +176,13 @@ it('shares activation while observed and retires groups and queued updates when 
   update(['first'])
   snapshot.set({ views, activeTargets: new Set(['chat']) })
   update(['second'])
-  for (const release of releases.splice(0)) release()
+  expect(deactivate).not.toHaveBeenCalled()
+  for (const release of releases.splice(0)) {
+    release()
+    release()
+  }
+  expect(deactivate).toHaveBeenCalledOnce()
+  expect(deactivate).toHaveBeenCalledWith('chat')
   const hidden = model.getSnapshot()
   await Promise.resolve()
   expect(model.getSnapshot()).toBe(hidden)
@@ -174,8 +200,7 @@ it('keeps an unavailable group source empty and orders unlisted nodes with equal
   const grouped = { entries: [{ kind: 'group' as const, key }], groupSource: () => group }
   const views = { get: () => chat, grouped: () => grouped } as ConversationSnapshot['views']
   const snapshot = createSnapshotStore<ConversationSnapshot>({ views, activeTargets: new Set(['chat']) })
-  const model = new ChatNodeModel({ snapshot, activate: vi.fn(), deactivate: vi.fn(),
-    openTurn: createSnapshotStore<number | undefined>(undefined), target: () => { throw new Error('unused') } })
+  const model = new ChatNodeModel(mockBinding(snapshot))
   onTestFinished(model.subscribe(vi.fn()))
   expect(model.getSnapshot().map(row => row.key)).toEqual(['group:loading-group', 'node:a:', 'node:b:'])
   expect(model.row('group:loading-group')?.getSnapshot()).toBeUndefined()
