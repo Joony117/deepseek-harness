@@ -18,8 +18,9 @@ import type {
   RequestFinishAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, FinishReason, GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
+  EMPTY_RESPONSE_CODE,
   LlmError,
   createAssistantMessage,
   createDeveloperMessage,
@@ -105,6 +106,28 @@ function abortedCancelCause(signal: AbortSignal): AgentCancelCause | undefined {
     default:
       return assertNever(cause)
   }
+}
+
+/** A finish listener can retry an incomplete reply. Only a kept reply must assemble successfully. */
+function assembleForFinish(live: AssistantStreamAttempt): { blocks: ContentBlock[] } | { error: unknown } {
+  try {
+    return { blocks: live.blocks() }
+  } catch (error: unknown) {
+    return { error }
+  }
+}
+
+/** Require reasoning and allow only whitespace alongside it. */
+function isReasoningOnly(blocks: readonly ContentBlock[]): boolean {
+  let hasReasoning = false
+  for (const block of blocks) {
+    if (block.type === 'reasoning') {
+      hasReasoning = true
+    } else if (block.type !== 'text' || block.text.trim() !== '') {
+      return false
+    }
+  }
+  return hasReasoning
 }
 
 /** Drives one session through turn and step boundaries. */
@@ -332,6 +355,8 @@ export class ReactLoopAgent implements Agent {
     }
     phase.turn = turn
     let turnEnds: TurnEndReason | null = null
+    // A tool step can still owe another request after an earlier step hit its output cap.
+    let stepEnd: StepEndReason | null = null
     let target: InboxTarget = 'next-turn'
     try {
       while (true) {
@@ -342,7 +367,7 @@ export class ReactLoopAgent implements Agent {
           turnEnds = { kind: 'blocked' }
           return false
         }
-        if (turnEnds && decision.messages.length === 0) break
+        if (stepEnd && decision.messages.length === 0) break
         // A removed waking message or an enter decision rewritten to empty
         // still owns the initial turn boundary, but it spends no model call.
         if (phase.step === 0 && decision.messages.length === 0) {
@@ -357,11 +382,8 @@ export class ReactLoopAgent implements Agent {
           if (session === this.session) toolRecovery.observe(event)
         })
         try {
-          // max-tokens is sticky: once any step hits the ceiling, later steps
-          // that complete normally must not downgrade the turn outcome.
-          const stepEnd = await this.step(decision)
-          // max-tokens stays sticky: a later completed step must not
-          // downgrade the turn outcome.
+          stepEnd = await this.step(decision)
+          // Keep the truncation visible in turn/end even after a later step completes.
           if (turnEnds === null || turnEnds.kind !== 'max-tokens') turnEnds = stepEnd
         } catch (error: unknown) {
           try {
@@ -380,11 +402,11 @@ export class ReactLoopAgent implements Agent {
           this.session.append('step/end', { turn, step })
         }
         signal.throwIfAborted()
-        if (turnEnds && this.inbox.nextStep.length === 0) {
+        if (stepEnd && this.inbox.nextStep.length === 0) {
           await this.dispatch.serial('agent/turn-stopping', { turn, signal })
           signal.throwIfAborted()
         }
-        if (turnEnds && this.inbox.nextStep.length === 0) break
+        if (stepEnd && this.inbox.nextStep.length === 0) break
         target = 'next-step'
       }
     } catch (error: unknown) {
@@ -474,6 +496,8 @@ export class ReactLoopAgent implements Agent {
       )
       let started = false
       let action: RequestFinishAction
+      let finish: FinishReason
+      let assembled: ReturnType<typeof assembleForFinish> | undefined
       try {
         const startTime = Date.now()
         const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request)
@@ -486,7 +510,18 @@ export class ReactLoopAgent implements Agent {
         }
         const endTime = Math.max(startTime, Date.now())
         signal.throwIfAborted()
-        const finish = live.finish
+        finish = live.finish
+        if (finish.kind !== 'error' && finish.kind !== 'aborted' && finish.kind !== 'max-tokens'
+          && this.inbox.nextStep.length === 0) {
+          assembled = assembleForFinish(live)
+          if ('blocks' in assembled && isReasoningOnly(assembled.blocks)) {
+            // Keep the provider's finish in the stream while recovery sees the effective failure.
+            finish = {
+              kind: 'error',
+              failure: { code: EMPTY_RESPONSE_CODE, message: 'model stopped with reasoning but no visible text or tool call' },
+            }
+          }
+        }
         if (finish.kind === 'error' || finish.kind === 'aborted') {
           live.settle(
             'assistant/attempt',
@@ -564,11 +599,11 @@ export class ReactLoopAgent implements Agent {
           signal.throwIfAborted()
           continue
         }
-        const finish = live.finish
         if (finish.kind === 'error' || finish.kind === 'aborted') throw LlmError.fromFailure(finish.failure)
+        if (assembled !== undefined && 'error' in assembled) throw assembled.error
 
         const message = createAssistantMessage({
-          content: live.blocks(),
+          content: assembled?.blocks ?? live.blocks(),
           source: {
             provider: request.provider,
             model: request.model,

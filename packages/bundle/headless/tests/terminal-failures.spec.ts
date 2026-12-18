@@ -1,4 +1,4 @@
-/** Headless exit status after parent summaries fail outside a durable terminal. */
+/** Headless exit status and output for failed turns and parent summaries. */
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
@@ -6,7 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, EMPTY_RESPONSE_CODE, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { SessionId, SessionEvent } from '@deepseek-ai/dsh-session'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
@@ -189,5 +189,35 @@ describe('headless terminal failures', () => {
     test.ctx.provide('subagents', { waitForTreeWork } as never)
 
     await expect(test.run()).resolves.toEqual({ code: 0, out: 'waiting\n', err: '' })
+  })
+
+  it.each([false, true])('exits 1 with EMPTY_RESPONSE for a reasoning-only stop (json=%s)', async (json) => {
+    const usage = { inputTokens: 690, outputTokens: 31439, cacheReadTokens: 97701 }
+    const reasoningOnly: StreamChunk[] = [
+      { type: 'block-start', index: 0, blockType: 'reasoning' },
+      { type: 'reasoning-delta', index: 0, text: 'planning' },
+      { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'planning' } },
+      { type: 'usage', usage },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ]
+    const adapter = new MockAdapter([reasoningOnly])
+    const test = await harness(adapter)
+
+    const result = await test.run(json)
+
+    expect(adapter.requests).toHaveLength(1)
+    expect(result.code).toBe(1)
+    expect(result.err).toContain(EMPTY_RESPONSE_CODE)
+    if (json) {
+      const events = result.out.trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(events.filter(event => event.phase === 'step_end')).toMatchObject([{ type: 'status', usage }])
+      expect(events.at(-1)).toMatchObject({
+        type: 'final',
+        text: '',
+        reason: { kind: 'error', error: { code: EMPTY_RESPONSE_CODE } },
+      })
+    } else {
+      expect(result.out.trim()).toBe('')
+    }
   })
 })

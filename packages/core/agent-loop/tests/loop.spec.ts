@@ -1,5 +1,5 @@
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, { createUserMessage, type ToolCallId, LlmError, type ReasoningEffortId, StreamChunk, expandAssistantStream } from '@deepseek-ai/dsh-llm'
@@ -1526,6 +1526,53 @@ describe('agent loop', () => {
     // A max-token step is sticky: the later completed step must not
     // downgrade the turn outcome.
     expect(reasons).toEqual([{ kind: 'max-tokens' }])
+  })
+
+  it('sends tool results before offering another stop after a steered max-tokens step', async () => {
+    const adapter = new MockAdapter([
+      maxTokensResponse('cut'),
+      toolCallResponse('c1', 'echo', { text: 'ping' }),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    onTestFinished(() => ctx.fiber.dispose())
+    let executions = 0
+    ctx.tools.register(defineContentToolFixture({
+      name: 'echo',
+      description: 'Echo the input',
+      parameters: { text: { type: 'string' } },
+      async execute(args) {
+        executions += 1
+        return [{ type: 'text', text: `echo: ${args.text}` }]
+      },
+    }))
+    const agent = await createTestAgent(ctx, brandString<SessionId>('a1'), { provider: 'mock', model: 'mock' })
+    let steps = 0
+    const stopOffers: number[] = []
+    ctx.on('session/event', (_session, event) => {
+      if (event.type === 'step/end') steps += 1
+    })
+    ctx.on('agent/turn-stopping', ({ agent: subject }) => {
+      stopOffers.push(steps)
+      if (stopOffers.length === 1) {
+        subject.steer(createUserMessage({
+          content: [{ type: 'text', text: 'continue after truncation' }],
+          source: { kind: 'max-tokens-test' },
+        }))
+      }
+    })
+
+    send(agent, 'go')
+    await waitForIdle(ctx, agent)
+
+    expect(executions).toBe(1)
+    expect(adapter.requests).toHaveLength(3)
+    expect(adapter.requests[2]?.messages.find(message => message.role === 'tool')).toMatchObject({
+      toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'echo: ping' }],
+    })
+    expect(stopOffers).toEqual([1, 3])
+    expect(agent.session.snapshotEvents().flatMap(event =>
+      event.type === 'turn/end' ? [event.data.reason] : [])).toEqual([{ kind: 'max-tokens' }])
   })
 
   it('a completed step after no max-tokens keeps the turn completed (max-tokens does not leak across turns)', async () => {
