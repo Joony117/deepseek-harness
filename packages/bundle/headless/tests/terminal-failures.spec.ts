@@ -6,7 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, EMPTY_RESPONSE_CODE, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { MockAdapter, textResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import { apply } from '../src/index.ts'
@@ -22,13 +22,13 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-async function harness() {
+async function harness(adapter?: MockAdapter) {
   const context = new Context()
   ctx = context
   await mountAgentLoopTestDependencies(context)
   await context.plugin(AgentLoop, { agents: [] })
   await context.plugin(AgentDefaultModelConfig, { provider: 'mock', model: 'mock' })
-  context.llm.registerAdapter(['mock'], new MockAdapter([
+  context.llm.registerAdapter(['mock'], adapter ?? new MockAdapter([
     textResponse('waiting'), textResponse('summary'), textResponse('recovered'),
   ]))
   let out = ''
@@ -148,5 +148,31 @@ describe('headless terminal failures', () => {
     test.ctx.provide('subagents', { waitForTreeWork } as never)
 
     await expect(test.run()).resolves.toEqual({ code: 0, out: 'waiting\n', err: '' })
+  })
+
+  it.each([false, true])('exits 1 with EMPTY_RESPONSE when the model only emits reasoning (json=%s)', async (json) => {
+    const reasoningOnly: StreamChunk[] = [
+      { type: 'block-start', index: 0, blockType: 'reasoning' },
+      { type: 'reasoning-delta', index: 0, text: 'stuck thinking forever' },
+      { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'stuck thinking forever' } },
+      { type: 'usage', usage: { inputTokens: 690, outputTokens: 31439, cacheReadTokens: 97701 } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ]
+    const test = await harness(new MockAdapter([reasoningOnly]))
+
+    const result = await test.run(json)
+    expect(result.code).toBe(1)
+    expect(result.err).toContain(EMPTY_RESPONSE_CODE)
+    if (json) {
+      const events = result.out.trim().split('\n').map(line => JSON.parse(line) as { type: string; reason?: unknown })
+      expect(events.at(-1)).toMatchObject({
+        type: 'final',
+        text: '',
+        reason: {
+          kind: 'error',
+          error: { code: EMPTY_RESPONSE_CODE },
+        },
+      })
+    }
   })
 })

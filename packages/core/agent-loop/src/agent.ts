@@ -19,8 +19,9 @@ import type {
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
+  EMPTY_RESPONSE_CODE,
   LlmError,
   createAssistantMessage,
   createDeveloperMessage,
@@ -106,6 +107,21 @@ function abortedCancelCause(signal: AbortSignal): AgentCancelCause | undefined {
     default:
       return assertNever(cause)
   }
+}
+
+/** True when a completion has reasoning but no visible text or non-reasoning blocks. */
+function isReasoningOnly(blocks: readonly ContentBlock[]): boolean {
+  let hasReasoning = false
+  for (const block of blocks) {
+    if (block.type === 'reasoning') {
+      hasReasoning = true
+    } else if (block.type === 'text') {
+      if (block.text.trim().length > 0) return false
+    } else {
+      return false
+    }
+  }
+  return hasReasoning
 }
 
 /** Drives one session through turn and step boundaries. */
@@ -549,7 +565,14 @@ export class ReactLoopAgent implements Agent {
       }
       try {
         const finish = live.finish
-        if (finish.kind === 'error' || finish.kind === 'aborted') {
+        const failure = finish.kind === 'error' || finish.kind === 'aborted'
+          ? finish.failure
+          : finish.kind !== 'max-tokens'
+            && this.inbox.nextStep.length === 0
+            && isReasoningOnly(live.blocks())
+            ? { message: 'model stopped with reasoning but no visible text or tool call', code: EMPTY_RESPONSE_CODE }
+            : undefined
+        if (failure !== undefined) {
           live.settle(
             'assistant/attempt',
             () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
@@ -559,7 +582,7 @@ export class ReactLoopAgent implements Agent {
               turn,
               step,
               provider: request.provider,
-              failure: finish.failure,
+              failure,
               retryPolicy: preparedCall?.retryPolicy,
               signal,
             },
@@ -567,7 +590,7 @@ export class ReactLoopAgent implements Agent {
           )
           signal.throwIfAborted()
           if (action?.kind !== 'retry') {
-            throw LlmError.fromFailure(finish.failure)
+            throw LlmError.fromFailure(failure)
           }
           continue
         }
