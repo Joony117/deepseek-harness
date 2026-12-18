@@ -555,7 +555,7 @@ describe('Conversation registries', () => {
     rebuild.mockRestore()
   })
 
-  it('activates each target on explicit selection or first use and never deactivates it', async () => {
+  it('activates each target on explicit selection or first use and deactivates it when its last subscriber leaves', async () => {
     const { uiConversation, binding, views } = await bootRegistries()
     const chat = viewDefinition('chat')
     const trajectory = viewDefinition('trajectory')
@@ -582,12 +582,60 @@ describe('Conversation registries', () => {
     unsubscribeTrajectoryAgain()
     expect(createChat).toHaveBeenCalledOnce()
     expect(createTrajectory).toHaveBeenCalledOnce()
-    expect(trajectoryListener).toHaveBeenCalledOnce()
+    // chat's last unsubscribe deactivated it and published once; the trajectory pair stayed active and quiet.
+    expect(trajectoryListener).toHaveBeenCalledTimes(2)
 
     disposeTrajectory()
     await Promise.resolve()
     expect(trajectorySource.getSnapshot()).toBeUndefined()
     expect(trajectoryListener).toHaveBeenCalledTimes(2)
     unsubscribeTrajectory()
+  })
+
+  it('deactivates a hidden target, skips its streaming rebuilds, and catches it up on reactivation', async () => {
+    const { uiConversation, binding, events, views } = await bootRegistries()
+    const replace = vi.fn(() => null)
+    const apply = vi.fn(() => null)
+    const trajectory: ConversationViewDefinition<ConversationViewNode, null> = {
+      target: 'trajectory',
+      create: () => ({ empty: null, replace, apply }),
+    }
+    views.register(trajectory)
+    events.register({
+      kind: 'hidden-probe',
+      target: 'trajectory',
+      match: event => event.type === 'turn/start'
+        ? { id: String(event.data.turn), role: 'start' }
+        : null,
+      start: () => null,
+      update: context => context.state,
+      buildViewNode: context => ({
+        key: context.key,
+        kind: 'hidden-probe',
+        id: context.id,
+        target: 'trajectory',
+        data: context.state,
+      }),
+    })
+    await Promise.resolve()
+
+    const conversation = uiConversation.binding(binding)
+    const source = binding.eventSource as MutableSessionEventSource
+    conversation.activate('trajectory')
+    expect(replace).toHaveBeenCalledOnce()
+
+    source.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } } })
+    source.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(2), time: 2, data: { turn: 2 } } })
+    expect(apply).toHaveBeenCalledTimes(2)
+
+    conversation.deactivate('trajectory')
+    source.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(3), time: 3, data: { turn: 3 } } })
+    source.append({ type: 'event', event: { type: 'turn/start', seq: SessionSeq(4), time: 4, data: { turn: 4 } } })
+    expect(apply).toHaveBeenCalledTimes(2)
+    expect(replace).toHaveBeenCalledOnce()
+
+    conversation.activate('trajectory')
+    expect(replace).toHaveBeenCalledTimes(2)
+    expect(apply).toHaveBeenCalledTimes(2)
   })
 })

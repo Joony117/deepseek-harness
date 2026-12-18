@@ -2,11 +2,14 @@
  * Summarizes the files each top-level turn changed from git working-tree
  * snapshots taken at turn start and turn end, plus whole-file captures taken
  * around each file-tool edit for paths git does not cover, and serves each
- * listed file's before-and-after comparison on demand. Each summary is
- * announced by a `workspace/changes` Session event that carries only the turn
- * number; summaries and comparisons are served through the `workspaceChanges`
- * service until the Session is disposed. Outside a git repository, or without
- * git, the summary lists file-tool edits only.
+ * listed file's before-and-after comparison on demand. A turn that executed
+ * only read-only tools takes no end-of-turn snapshot and records nothing; once
+ * a non-read-only tool runs in the Session, the skip is disabled for every
+ * later turn. Each summary is announced by a `workspace/changes` Session event
+ * that carries only the turn number; summaries and comparisons are served
+ * through the
+ * `workspaceChanges` service until the Session is disposed. Outside a git
+ * repository, or without git, the summary lists file-tool edits only.
  */
 import { homedir, tmpdir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
@@ -148,7 +151,9 @@ export function apply(ctx: Context, config: Config): void {
       if (cwd !== undefined) recorderFor(session, cwd).start(event.data.turn)
       return
     }
-    if (event.type === 'tool/result') recorders.get(session)?.observe(event)
+    // Counting follows the logged event because ask-approved executions never reach tools/pre-execute.
+    if (event.type === 'tool/call') recorders.get(session)?.noteTool(event.data.name)
+    else if (event.type === 'tool/result') recorders.get(session)?.observe(event)
     else if (event.type === 'turn/end') recorders.get(session)?.end(event.data.turn)
   })
   ctx.on('session/disposed', (session) => { void forget(session) })

@@ -220,9 +220,18 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     }
     return tabs
   }
+  const activatedViews = new Map<SessionId, string>()
   const activateView = (sessionId: SessionId, preferred: string | null): void => {
     const active = resolveActiveView(viewTabs(), preferred)
-    if (active !== undefined) uiConversation.binding(sessionId).activate(active.id)
+    if (active === undefined) return
+    const binding = uiConversation.binding(sessionId)
+    const previous = activatedViews.get(sessionId)
+    // Switching Views deactivates the previously selected target when no
+    // subscriber remains: a hidden View must stop rebuilding on streaming
+    // flushes until the next activation, while mounted consumers keep updating.
+    if (previous !== undefined && previous !== active.id) binding.deactivate(previous)
+    activatedViews.set(sessionId, active.id)
+    binding.activate(active.id)
   }
   const restoreView = (sessionId: SessionId): void => {
     activateView(sessionId, readConversationViewPreference(sessionId))
@@ -239,7 +248,10 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     if (trackedBindings.has(binding)) return
     trackedBindings.add(binding)
     bindings.add(binding)
-    binding.ctx.effect(() => () => { bindings.delete(binding) }, 'ui-conversation: active Provider binding')
+    binding.ctx.effect(() => () => {
+      bindings.delete(binding)
+      activatedViews.delete(binding.sessionId)
+    }, 'ui-conversation: active Provider binding')
   }
   const refreshViews = (): void => {
     const current = conversationViews.getSnapshot()

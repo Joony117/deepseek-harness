@@ -6,8 +6,25 @@ import {
 } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { createSnapshotStore, type ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { apply, inject, type ViewTab } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import { SessionSeq } from '@deepseek-ai/dsh-session/types'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types'
+import { MutableSessionEventSource } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionLiveEventEntry } from '@deepseek-ai/dsh-api-session-controller/client'
+import { apply, inject, type UiConversation, type ViewTab } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type {
+  ConversationNodeDefinitionInput, ConversationViewDefinition, ConversationViewNode,
+} from '@deepseek-ai/dsh-client-ui-conversation/client'
+
+type ProbeSnapshot = readonly ConversationViewNode[]
+
+declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
+  interface ConversationViewSnapshotMap {
+    /** Sidebar probe target of the subscriber-gated deactivation tests. */
+    'probe-sidebar': ProbeSnapshot
+    /** Inspector probe target of the subscriber-gated deactivation tests. */
+    'probe-trajectory': ProbeSnapshot
+  }
+}
 
 usePinnedBrowserLanguages('zh-CN')
 
@@ -44,6 +61,51 @@ function entry(
   key: 'main.conversation' | 'conversation.session' | 'conversation.session.header',
 ) {
   return runtime.slots.entries(key)[0] as { store?: unknown } | undefined
+}
+
+function probeEvent(target: string): ConversationNodeDefinitionInput {
+  const kind = `probe-${target}`
+  return {
+    kind,
+    target,
+    match: (event) => {
+      const type = event.type as string
+      return type === 'probe/start'
+        ? { id: 'probe', role: 'start' }
+        : type === 'probe/update' ? { id: 'probe', role: 'update' } : null
+    },
+    start: () => ({ count: 1 }),
+    update: context => ({ count: (context.state as { count: number }).count + 1 }),
+    buildViewNode: context => ({
+      key: context.key,
+      kind,
+      id: 'probe',
+      target,
+      data: context.state,
+    }),
+  }
+}
+
+function probeView(target: string): ConversationViewDefinition<ConversationViewNode, ProbeSnapshot> {
+  return {
+    target,
+    create: () => {
+      let nodes: ConversationViewNode[] = []
+      return {
+        empty: [],
+        replace: ({ nodes: next }) => (nodes = [...next]),
+        apply: ({ upserts }) => {
+          const keys = new Set(upserts.map(node => node.key))
+          nodes = [...nodes.filter(node => !keys.has(node.key)), ...upserts]
+          return nodes
+        },
+      }
+    },
+  }
+}
+
+function probeEntry(seq: number, type: string): SessionLiveEventEntry {
+  return { type: 'event', event: { seq: SessionSeq(seq), time: seq, type, data: {} } as SessionEvent }
 }
 
 describe('target-neutral Conversation apply wiring', () => {
@@ -119,6 +181,165 @@ describe('target-neutral Conversation apply wiring', () => {
     expect(b.runtime.ctx.get('conversation')).toBeDefined()
     expect(b.runtime.ctx.get('uiConversation')).toBeDefined()
     expect(b.runtime.slots.entries('conversation.view')).toHaveLength(0)
+    await b.runtime.dispose()
+  })
+
+  it('deactivates the previously selected View target when the selection changes', async () => {
+    const b = await bench()
+    for (const id of ['chat', 'trajectory']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    await b.runtime.sessions.add({ id: SID })
+    using reference = b.runtime.sessions.retain(SID)
+    const conversation = (b.runtime.ctx.get('uiConversation') as UiConversation).binding(reference.binding)
+    const activate = vi.spyOn(conversation, 'activate')
+    const deactivate = vi.spyOn(conversation, 'deactivate')
+    const header = b.runtime.slots.entries('conversation.session.header')[0]!
+    const injected = (header.inject as (
+      sessionId: SessionId,
+      actions: unknown,
+    ) => { selectView: (view: string) => void })!(SID, { setView: vi.fn(), openView: vi.fn() })
+    injected.selectView('chat')
+    expect(deactivate).not.toHaveBeenCalled()
+    injected.selectView('trajectory')
+    expect(deactivate).toHaveBeenCalledOnce()
+    expect(deactivate).toHaveBeenCalledWith('chat')
+    expect(activate).toHaveBeenLastCalledWith('trajectory')
+    injected.selectView('chat')
+    expect(deactivate).toHaveBeenCalledTimes(2)
+    expect(deactivate).toHaveBeenLastCalledWith('trajectory')
+    expect(activate).toHaveBeenLastCalledWith('chat')
+    injected.selectView('chat')
+    expect(deactivate).toHaveBeenCalledTimes(2)
+    await b.runtime.dispose()
+  })
+
+  it('keeps a mounted subscriber rebuilding on the previous target when another View opens', async () => {
+    const b = await bench()
+    for (const id of ['probe-sidebar', 'probe-trajectory']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    await b.runtime.sessions.add({ id: SID })
+    using reference = b.runtime.sessions.retain(SID)
+    const ui = b.runtime.ctx.get('uiConversation') as UiConversation
+    ui.views.register(probeView('probe-sidebar'))
+    ui.events.register(probeEvent('probe-sidebar'))
+    await Promise.resolve()
+    const conversation = ui.binding(reference.binding)
+    const events = reference.binding.eventSource as MutableSessionEventSource
+    const source = conversation.target('probe-sidebar')
+    const seen: (ProbeSnapshot | undefined)[] = []
+    source.subscribe(() => { seen.push(source.getSnapshot()) })
+    events.append(probeEntry(1, 'probe/start'))
+    expect(seen.map(snapshot => snapshot?.[0]?.data)).toEqual([undefined, { count: 1 }])
+
+    const header = b.runtime.slots.entries('conversation.session.header')[0]!
+    const selectView = (header.inject as (
+      sessionId: SessionId,
+      actions: unknown,
+    ) => { selectView: (view: string) => void })!(SID, { setView: vi.fn(), openView: vi.fn() }).selectView
+    const session = b.runtime.slots.entries('conversation.session')[0]!
+    const openView = (session.inject as (
+      sessionId: SessionId,
+      actions: unknown,
+    ) => { openView: (view: string, focus: string) => void })!(SID, { openView: vi.fn() }).openView
+    selectView('probe-sidebar')
+    openView('probe-trajectory', 'call-1')
+    events.append(probeEntry(2, 'probe/update'))
+    events.append(probeEntry(3, 'probe/update'))
+    expect(seen.map(snapshot => snapshot?.[0]?.data)).toEqual([
+      undefined, { count: 1 }, { count: 2 }, { count: 3 },
+    ])
+    await b.runtime.dispose()
+  })
+
+  it('keeps a mounted subscriber snapshot defined across a late Definition registration', async () => {
+    const b = await bench()
+    for (const id of ['probe-sidebar', 'probe-trajectory']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    await b.runtime.sessions.add({ id: SID })
+    using reference = b.runtime.sessions.retain(SID)
+    const ui = b.runtime.ctx.get('uiConversation') as UiConversation
+    ui.views.register(probeView('probe-sidebar'))
+    ui.events.register(probeEvent('probe-sidebar'))
+    await Promise.resolve()
+    const conversation = ui.binding(reference.binding)
+    const events = reference.binding.eventSource as MutableSessionEventSource
+    const source = conversation.target('probe-sidebar')
+    source.subscribe(() => {})
+    events.append(probeEntry(1, 'probe/start'))
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 1 })
+
+    const header = b.runtime.slots.entries('conversation.session.header')[0]!
+    const selectView = (header.inject as (
+      sessionId: SessionId,
+      actions: unknown,
+    ) => { selectView: (view: string) => void })!(SID, { setView: vi.fn(), openView: vi.fn() }).selectView
+    selectView('probe-sidebar')
+    selectView('probe-trajectory')
+    // A late plugin registers its own Definitions while the inspector View is selected.
+    ui.views.register(probeView('probe-trajectory'))
+    ui.events.register(probeEvent('probe-trajectory'))
+    await Promise.resolve()
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 1 })
+    await b.runtime.dispose()
+  })
+
+  it('pauses an unsubscribed target while another View is selected and catches it up on reselection', async () => {
+    const b = await bench()
+    for (const id of ['probe-sidebar', 'probe-trajectory']) {
+      b.runtime.slots.register({ name: 'conversation.view', id, label: id }, (() => null) as never)
+    }
+    await b.runtime.sessions.add({ id: SID })
+    using reference = b.runtime.sessions.retain(SID)
+    const ui = b.runtime.ctx.get('uiConversation') as UiConversation
+    ui.views.register(probeView('probe-trajectory'))
+    ui.events.register(probeEvent('probe-trajectory'))
+    await Promise.resolve()
+    const conversation = ui.binding(reference.binding)
+    const events = reference.binding.eventSource as MutableSessionEventSource
+    const source = conversation.target('probe-trajectory')
+    const header = b.runtime.slots.entries('conversation.session.header')[0]!
+    const selectView = (header.inject as (
+      sessionId: SessionId,
+      actions: unknown,
+    ) => { selectView: (view: string) => void })!(SID, { setView: vi.fn(), openView: vi.fn() }).selectView
+    selectView('probe-trajectory')
+    events.append(probeEntry(1, 'probe/start'))
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 1 })
+    selectView('probe-sidebar')
+    events.append(probeEntry(2, 'probe/update'))
+    events.append(probeEntry(3, 'probe/update'))
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 1 })
+    selectView('probe-trajectory')
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 3 })
+    await b.runtime.dispose()
+  })
+
+  it('deactivates a target when its last subscriber leaves and reactivates it on the next subscription', async () => {
+    const b = await bench()
+    await b.runtime.sessions.add({ id: SID })
+    using reference = b.runtime.sessions.retain(SID)
+    const ui = b.runtime.ctx.get('uiConversation') as UiConversation
+    ui.views.register(probeView('probe-sidebar'))
+    ui.events.register(probeEvent('probe-sidebar'))
+    await Promise.resolve()
+    const conversation = ui.binding(reference.binding)
+    const events = reference.binding.eventSource as MutableSessionEventSource
+    const source = conversation.target('probe-sidebar')
+    const first = source.subscribe(() => {})
+    const second = source.subscribe(() => {})
+    first()
+    first()
+    events.append(probeEntry(1, 'probe/start'))
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 1 })
+    second()
+    events.append(probeEntry(2, 'probe/update'))
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 1 })
+    const third = source.subscribe(() => {})
+    expect(source.getSnapshot()?.[0]?.data).toEqual({ count: 2 })
+    third()
     await b.runtime.dispose()
   })
 

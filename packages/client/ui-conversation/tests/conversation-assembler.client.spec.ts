@@ -465,6 +465,110 @@ describe('ConversationNodeAssembler', () => {
     expect(trajectory.replace).toHaveBeenCalledOnce()
   })
 
+  it('hides a streaming target from rebuilds and catches it up exactly on reactivation', () => {
+    type State = { readonly updates: number }
+    const definition = (target: string): ConversationNodeDefinition<State> => ({
+      kind: `hidden-${target}`,
+      target,
+      match: (event) => {
+        const type = event.type as string
+        if (type === 'hidden/start') return { id: 'one', role: 'start' }
+        if (type === 'hidden/update') return { id: 'one', role: 'update' }
+        return null
+      },
+      start: () => ({ updates: 0 }),
+      update: context => ({ updates: context.state.updates + 1 }),
+      buildViewNode: context => ({
+        key: context.key,
+        kind: context.kind,
+        id: context.id,
+        target,
+        data: context.state,
+      }),
+    })
+    // A cumulative snapshot lets a reactivated replacement and a never-hidden
+    // view's incremental result be compared for exact equality.
+    const cumulativeView = (target: string) => {
+      const replace = vi.fn()
+      const apply = vi.fn()
+      const view: ConversationViewDefinition<ConversationViewNode, TestSnapshot> = {
+        target,
+        create: () => {
+          let current: TestSnapshot = { order: [], nodes: new Map() }
+          return {
+            empty: current,
+            replace: ({ nodes }) => {
+              replace()
+              current = { order: nodes.map(node => node.key), nodes: new Map(nodes.map(node => [node.key, node])) }
+              return current
+            },
+            apply: ({ upserts }) => {
+              apply()
+              const nodes = new Map(current.nodes)
+              const order = [...current.order]
+              for (const upsert of upserts) {
+                if (!nodes.has(upsert.key)) order.push(upsert.key)
+                nodes.set(upsert.key, upsert)
+              }
+              current = { order, nodes }
+              return current
+            },
+          }
+        },
+      }
+      return { view, replace, apply }
+    }
+    const buildSession = () => {
+      const chat = cumulativeView('chat')
+      const trajectory = cumulativeView('trajectory')
+      const assembler = new RuntimeConversationNodeAssembler(
+        new TestEventDefinitions([definition('chat'), definition('trajectory')]),
+        new TestViewDefinitions([chat.view, trajectory.view]),
+      )
+      return { assembler, chat, trajectory }
+    }
+    const hidden = buildSession()
+    const steady = buildSession()
+
+    hidden.assembler.replaceWindow([input(at(SessionSeq(1), 'hidden/start', {}))], false)
+    steady.assembler.replaceWindow([input(at(SessionSeq(1), 'hidden/start', {}))], false)
+    expect(hidden.assembler.activateTarget('chat')).toBe(true)
+    expect(hidden.assembler.activateTarget('trajectory')).toBe(true)
+    expect(steady.assembler.activateTarget('chat')).toBe(true)
+    expect(steady.assembler.activateTarget('trajectory')).toBe(true)
+
+    hidden.assembler.append(input(at(SessionSeq(2), 'hidden/update', {})))
+    steady.assembler.append(input(at(SessionSeq(2), 'hidden/update', {})))
+    expect(hidden.assembler.flush()).toBe(true)
+    expect(steady.assembler.flush()).toBe(true)
+    expect(hidden.trajectory.apply).toHaveBeenCalledOnce()
+    expect(steady.trajectory.apply).toHaveBeenCalledOnce()
+
+    // A hidden target receives no snapshot rebuilds while Contexts stream.
+    expect(hidden.assembler.deactivateTarget('trajectory')).toBe(true)
+    expect(hidden.assembler.deactivateTarget('trajectory')).toBe(false)
+    expect(hidden.assembler.deactivateTarget('never-active')).toBe(false)
+    hidden.assembler.append(input(at(SessionSeq(3), 'hidden/update', {})))
+    expect(hidden.assembler.flush()).toBe(true)
+    expect(hidden.chat.apply).toHaveBeenCalledTimes(2)
+    expect(hidden.trajectory.apply).toHaveBeenCalledOnce()
+    expect(hidden.trajectory.replace).toHaveBeenCalledOnce()
+
+    // Reactivation replaces from the exact current state, identical to a
+    // never-hidden target, and later streams rebuild it again.
+    steady.assembler.append(input(at(SessionSeq(3), 'hidden/update', {})))
+    steady.assembler.append(input(at(SessionSeq(4), 'hidden/update', {})))
+    expect(steady.assembler.flush()).toBe(true)
+    hidden.assembler.append(input(at(SessionSeq(4), 'hidden/update', {})))
+    expect(hidden.assembler.activateTarget('trajectory')).toBe(true)
+    expect(hidden.trajectory.replace).toHaveBeenCalledTimes(2)
+    expect(hidden.trajectory.apply).toHaveBeenCalledOnce()
+    expect(hidden.assembler.snapshot('trajectory')).toEqual(steady.assembler.snapshot('trajectory'))
+    hidden.assembler.append(input(at(SessionSeq(5), 'hidden/update', {})))
+    expect(hidden.assembler.flush()).toBe(true)
+    expect(hidden.trajectory.apply).toHaveBeenCalledTimes(2)
+  })
+
   it('appends through an exact business-id Context without replaying unrelated Contexts', () => {
     const starts = vi.fn((
       _context: ConversationNodeContext<{ callSeq: number; results: number }>,

@@ -1,4 +1,4 @@
-/** Microphone access belongs to the primary application frame and the operating system. */
+/** Audio microphone access and sanitized clipboard writes belong to the primary application frame; every other permission is denied. */
 import { systemPreferences, type Session, type WebContents } from 'electron'
 
 function applicationFrame(url: string): boolean {
@@ -9,21 +9,21 @@ function applicationFrame(url: string): boolean {
 }
 
 /**
- * Handle microphone requests from the owned application window; other permissions retain Electron's defaults.
+ * Grant the owned application frame audio microphone access and sanitized clipboard writes; deny every other permission for every frame.
  * @param session - application's browser session.
  * @param primary - current primary window contents, absent while no window is open.
  */
 export function installMicrophonePermissions(session: Pick<Session, 'setPermissionCheckHandler' | 'setPermissionRequestHandler'>, primary: () => WebContents | undefined): void {
   session.setPermissionCheckHandler((contents, permission, origin, details) => {
-    if (permission !== 'media') return true
-    return contents != null && contents === primary() && details.isMainFrame
-      && applicationFrame(origin) && details.mediaType === 'audio'
+    if (contents == null || contents !== primary() || !details.isMainFrame || !applicationFrame(origin)) return false
+    if (permission === 'media') return details.mediaType === 'audio'
       && (process.platform !== 'darwin' || systemPreferences.getMediaAccessStatus('microphone') === 'granted')
+    return permission === 'clipboard-sanitized-write'
   })
   session.setPermissionRequestHandler((contents, permission, callback, details) => {
-    if (permission !== 'media') { callback(true); return }
-    const allowed = contents === primary() && details.isMainFrame && applicationFrame(details.requestingUrl)
-      && 'mediaTypes' in details && details.mediaTypes.length === 1 && details.mediaTypes[0] === 'audio'
+    if (contents !== primary() || !details.isMainFrame || !applicationFrame(details.requestingUrl)) { callback(false); return }
+    if (permission !== 'media') { callback(permission === 'clipboard-sanitized-write'); return }
+    const allowed = 'mediaTypes' in details && details.mediaTypes.length === 1 && details.mediaTypes[0] === 'audio'
     if (!allowed) { callback(false); return }
     if (process.platform !== 'darwin') { callback(true); return }
     void systemPreferences.askForMediaAccess('microphone').then(callback, () => { callback(false) })

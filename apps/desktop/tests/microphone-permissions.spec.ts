@@ -1,4 +1,7 @@
-/** Desktop media permissions exclude external pages, subframes and camera requests. */
+/**
+ * Desktop permissions grant only owned-frame audio and sanitized clipboard writes;
+ * external pages, subframes, camera requests, and every other permission are denied.
+ */
 import type { Session, WebContents } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { installMicrophonePermissions } from '../src/microphone-permissions.ts'
@@ -24,6 +27,16 @@ it('allows only audio checks from the owned primary application frame', () => {
   expect(f.check(f.primary, 'media', 'dsh-app://app', { ...details, isMainFrame: false })).toBe(false)
   expect(f.check(f.primary, 'media', 'dsh-app://app', { ...details, mediaType: 'video' })).toBe(false)
   expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app', details)).toBe(true)
+})
+it('denies every permission outside owned-frame audio and sanitized clipboard writes', () => {
+  const f = fixture()
+  for (const permission of ['notifications', 'geolocation', 'usb', 'hid', 'serial', 'midi', 'openExternal'] as const) {
+    expect(f.check(f.primary, permission, 'dsh-app://app', { isMainFrame: true })).toBe(false)
+    expect(f.check(f.primary, permission, 'https://example.com', { isMainFrame: true })).toBe(false)
+    const done = vi.fn()
+    f.request(f.primary, permission, done, { isMainFrame: true, requestingUrl: 'dsh-app://app/' })
+    expect(done).toHaveBeenLastCalledWith(false)
+  }
 })
 it.each(['not-determined', 'granted', 'denied', 'restricted', 'unknown'] as const)(
   'reports existing macOS microphone authorization for %s', (status) => {

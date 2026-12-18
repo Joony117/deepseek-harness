@@ -77,6 +77,8 @@ interface TurnState {
   /** Content of each file-tool-mutated path before the turn's first mutation of it, by canonical absolute path. */
   readonly captures: Map<string, Capture>
   lastToolResultSeq: number
+  /** Tool executions logged as `tool/call` Session events; zero leaves the turn ambiguous and keeps its end-of-turn snapshot. */
+  toolsSeen: number
   /** Log length when the latest record attempt started; `end()` skips a turn already attempted after its last tool result. */
   attemptedAfterSeq: number
   /** Sequence of the latest appended event, or -1. */
@@ -84,7 +86,10 @@ interface TurnState {
 }
 
 function freshState(turn: number): TurnState {
-  return { turn, baseline: null, captures: new Map(), lastToolResultSeq: -1, attemptedAfterSeq: -1, recordedAfterSeq: -1 }
+  return {
+    turn, baseline: null, captures: new Map(), lastToolResultSeq: -1,
+    toolsSeen: 0, attemptedAfterSeq: -1, recordedAfterSeq: -1,
+  }
 }
 
 /** A listed file with the sources of its two sides. */
@@ -92,6 +97,14 @@ interface Listed { file: WorkspaceChangedFile; sources: FileSources }
 
 /** A snapshot side larger than the byte cap. */
 const OVERSIZED = Symbol('oversized')
+
+/**
+ * Built-in tools that cannot change the working tree. A turn whose tracked
+ * executions were all from this set, with no file-tool capture, ends at the
+ * snapshot it started from, so its end-of-turn snapshot is skipped. Unknown,
+ * external, and MCP tool names are never members.
+ */
+const READ_ONLY_TOOLS = new Set(['read', 'glob', 'grep', 'read_image', 'todo_write'])
 
 /**
  * Serializes one Session's recording work: the turn-start snapshot, the
@@ -102,12 +115,17 @@ const OVERSIZED = Symbol('oversized')
  * with the summaries. Tool execution waits for pending work so a snapshot or
  * capture never races a mutation. A working directory outside any repository,
  * or a Host without git, gets no snapshot; its summary lists the files the file
- * tools changed.
+ * tools changed. A turn whose tracked executions were all read-only tools and
+ * captured no file skips its end-of-turn snapshot and records nothing, unless a
+ * non-read-only tool already ran in the Session, which disables the skip for
+ * every later turn.
  */
 export class TurnRecorder {
   private chain: Promise<void> = Promise.resolve()
   /** The open turn; before the first `turn/start` it is an empty placeholder no event can match. */
   private state = freshState(0)
+  /** True once any tracked execution in this Session was a non-read-only tool; the read-only turn skip never fires again. */
+  private sawNonReadOnly = false
   /** Canonical paths, resolved by the first turn. */
   private paths: Paths | undefined
   /** The located repository, reused across turns once found; null keeps retrying each turn. */
@@ -171,6 +189,18 @@ export class TurnRecorder {
   observe(event: SessionEvent<'tool/result'>): void {
     const state = this.state
     if (event.data.turn === state.turn) state.lastToolResultSeq = event.seq
+  }
+
+  /**
+   * Track one tool execution logged for the open turn. A turn whose tracked
+   * executions were all read-only tools and captured no file skips its
+   * end-of-turn snapshot; a non-read-only name keeps that turn's snapshot and
+   * disables the skip for every later turn of the Session.
+   * @param name - the logged tool call's name.
+   */
+  noteTool(name: string): void {
+    this.state.toolsSeen += 1
+    if (!READ_ONLY_TOOLS.has(name)) this.sawNonReadOnly = true
   }
 
   /**
@@ -302,6 +332,9 @@ export class TurnRecorder {
     const { baseline } = state
     if (paths === undefined || baseline === 'failed' || state.lastToolResultSeq < 0) return
     state.attemptedAfterSeq = state.lastToolResultSeq
+    // A turn that tracked only read-only tools and captured no file ends at the
+    // baseline it started from; the redundant end-of-turn snapshot is skipped.
+    if (baseline !== null && state.toolsSeen > 0 && !this.sawNonReadOnly && state.captures.size === 0) return
     // Without a snapshot the working directory itself bounds the workspace.
     const root = baseline?.workspace.root ?? paths.cwd
     const listed = new Map<string, Listed>()

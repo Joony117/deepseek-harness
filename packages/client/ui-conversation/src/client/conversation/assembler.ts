@@ -467,7 +467,7 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
   }
 
   /**
-   * Add one target to the monotonic active set and materialize its current snapshot.
+   * Add one target to the active set and materialize its current snapshot.
    * Pending Context work is flushed before the first complete replacement. When that
    * flush throws, the target stays inactive and a later activation retries it.
    * @param target - registered or subsequently registered view target.
@@ -481,6 +481,20 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     if (view === undefined) return published
     this.replaceView(view)
     this.publishViews([view])
+    return true
+  }
+
+  /**
+   * Remove one target from the active set so a hidden view stops receiving snapshot
+   * rebuilds. The next activation flushes pending work and replaces the snapshot from
+   * every current Context, so the target catches up to the exact live state with no
+   * stale or missing entries. A target that is not active is left untouched.
+   * @param target - previously activated view target.
+   * @returns whether the target was active and is now inactive.
+   */
+  deactivateTarget(target: string): boolean {
+    if (!this.activeTargets.has(target)) return false
+    this.activeTargets.delete(target)
     return true
   }
 

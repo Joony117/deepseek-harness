@@ -31,7 +31,8 @@ export async function serveWebDocument(request: Request, root: string): Promise<
   const content = pathname === '/' || pathname === '/index.html'
     ? body.toString().replace('<head>', '<head>' + BOOT) : new Uint8Array(body)
   return new Response(request.method === 'HEAD' ? null : content, {
-    headers: { 'content-type': MIME[extname(target)] ?? 'application/octet-stream' },
+    headers: { 'content-type': MIME[extname(target)] ?? 'application/octet-stream',
+      'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' },
   })
 }
 

@@ -42,14 +42,24 @@ export interface ConversationBinding {
    */
   readonly openTurn: ObservableSnapshot<number | undefined>
   /**
-   * Add one selected target to the Session's monotonic active set.
+   * Add one selected target to the Session's active set.
    * @param target - registered or subsequently registered Conversation target.
    */
   activate(target: string): void
   /**
+   * Remove one target from the active set while its View is hidden; the target
+   * stops receiving snapshot rebuilds until a later activation replaces its
+   * snapshot from the exact current state. A target with remaining subscribers
+   * stays active so its mounted consumers keep receiving rebuilds.
+   * @param target - registered Conversation target.
+   */
+  deactivate(target: string): void
+  /**
    * Resolve one target-owned snapshot source.
    * The first subscriber activates the target unless shell selection already
-   * activated it; activation lasts for the remaining Session lifetime.
+   * activated it, and every subscriber keeps the target active; the last
+   * unsubscribe deactivates it. A shell deactivation of a hidden View freezes
+   * only an unsubscribed target until the next activation catches it up.
    * @param target - registered Conversation target.
    * @returns identity-stable source following the target.
    */
@@ -63,6 +73,7 @@ class BoundConversation implements ConversationBinding {
   readonly openTurn: SnapshotStore<number | undefined>
   private readonly viewStore: ConversationViewSnapshotStore
   private readonly targetSources = new Map<string, ObservableSnapshot<unknown>>()
+  private readonly targetSubscribers = new Map<string, { count: number }>()
   private revision = -1
   private timer: ReturnType<typeof setTimeout> | undefined
   private disposeFeed: () => void = () => {}
@@ -90,8 +101,25 @@ class BoundConversation implements ConversationBinding {
         getSnapshot: () => views.get(target),
         subscribe: (listener) => {
           const unsubscribe = this.snapshot.subscribe(listener)
+          let owned = this.targetSubscribers.get(target)
+          if (owned === undefined) {
+            owned = { count: 0 }
+            this.targetSubscribers.set(target, owned)
+          }
+          owned.count += 1
           this.activate(target)
-          return unsubscribe
+          let released = false
+          return () => {
+            if (released) return
+            released = true
+            unsubscribe()
+            owned.count -= 1
+            if (owned.count > 0) return
+            this.targetSubscribers.delete(target)
+            // Last listener left: stop rebuilding until a later subscription or
+            // selection reactivates the target, which catches it up exactly.
+            this.deactivate(target)
+          }
         },
       }
       this.targetSources.set(target, source)
@@ -101,6 +129,11 @@ class BoundConversation implements ConversationBinding {
 
   activate(target: string): void {
     this.publishing(() => this.assembler.activateTarget(target))
+  }
+
+  deactivate(target: string): void {
+    if ((this.targetSubscribers.get(target)?.count ?? 0) > 0) return
+    this.publishing(() => this.assembler.deactivateTarget(target))
   }
 
   rebuild(): void { this.publish(this.assembler.rebuildRegistry()) }
