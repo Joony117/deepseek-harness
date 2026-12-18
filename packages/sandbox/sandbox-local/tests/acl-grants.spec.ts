@@ -17,7 +17,7 @@ import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 /** Cross-file state shared with the vi.mock factory (hoisting contract). */
 const mockState = vi.hoisted(() => ({
   grants: [] as Array<{ writeSid: string; added: Array<{ path: string; standing: boolean }>; disposed: boolean }>,
-  addFailure: undefined as Error | undefined,
+  addFailure: undefined as unknown,
   /** Restrict an add failure to standing (workspace) or revocable (temp). */
   addFailureStanding: undefined as boolean | undefined,
   createTempFailure: undefined as Error | undefined,
@@ -270,6 +270,87 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
         cause: { errors: [mockState.addFailure, mockState.disposeFailure] },
       })
       expect(mockState.grants).toHaveLength(2)
+    } finally {
+      cleanup()
+    }
+  })
+
+  it('includes an actionable icacls remediation hint only when workspace grantWrite fails with SetNamedSecurityInfoW Win32 5', async () => {
+    try {
+      const { sandbox } = await setup()
+      const ws = workspaceRoot()
+      const spacedWs = realpathSync(mkdtempSync(join(tmpdir(), 'dsh acl ws ')))
+      scratch.push(ws, spacedWs)
+
+      const win32AccessDenied = Object.assign(
+        new Error(`SetNamedSecurityInfoW failed (Win32 5): grantWrite(${ws})`),
+        { name: 'Win32Error', code: 'WIN32_ERROR', api: 'SetNamedSecurityInfoW', win32Code: 5 },
+      )
+      mockState.addFailureStanding = true
+      mockState.addFailure = win32AccessDenied
+      const rejected = await sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-win32-5'),
+      }).catch((error: unknown) => error) as Error & { code?: string; cause?: unknown }
+      expect(rejected).toMatchObject({
+        name: 'SandboxPreparationError',
+        code: 'SANDBOX_PREPARATION_FAILED',
+        cause: win32AccessDenied,
+      })
+      expect(rejected.message).toContain(`icacls ${ws} /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`)
+      expect(rejected.message).not.toMatch(/[\r\n]/u)
+
+      // Workspaces containing spaces are quoted so the one-line command is copy-paste safe.
+      mockState.addFailure = Object.assign(
+        new Error(`SetNamedSecurityInfoW failed (Win32 5): grantWrite(${spacedWs})`),
+        { name: 'Win32Error', code: 'WIN32_ERROR', api: 'SetNamedSecurityInfoW', win32Code: 5 },
+      )
+      await expect(sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: spacedWs, sessionId: SessionId('acl-win32-5-spaced'),
+      })).rejects.toMatchObject({
+        code: 'SANDBOX_PREPARATION_FAILED',
+        message: expect.stringContaining(`icacls "${spacedWs}" /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`) as string,
+      })
+
+      // Plain Error fallback without Win32Error fields also matches SetNamedSecurityInfoW (Win32 5).
+      mockState.addFailure = new Error(`SetNamedSecurityInfoW failed (Win32 5): grantWrite(${ws})`)
+      await expect(sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-win32-5-plain'),
+      })).rejects.toMatchObject({
+        code: 'SANDBOX_PREPARATION_FAILED',
+        message: expect.stringContaining(`icacls ${ws} /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`) as string,
+      })
+
+      // Non-5 Win32 errors, other APIs, non-object throws, and objects without a string message omit the hint.
+      for (const nonMatching of [
+        Object.assign(
+          new Error(`SetNamedSecurityInfoW failed (Win32 2): grantWrite(${ws})`),
+          { name: 'Win32Error', code: 'WIN32_ERROR', api: 'SetNamedSecurityInfoW', win32Code: 2 },
+        ),
+        Object.assign(
+          new Error(`GetNamedSecurityInfoW failed (Win32 5): ${ws}`),
+          { name: 'Win32Error', code: 'WIN32_ERROR', api: 'GetNamedSecurityInfoW', win32Code: 5 },
+        ),
+        'plain-string-failure',
+        null,
+        {},
+      ]) {
+        mockState.addFailure = nonMatching
+        const error = await sandbox.confine(['true'], {
+          mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-other'),
+        }).catch((caught: unknown) => caught) as Error
+        expect(error.message).not.toContain('icacls ')
+      }
+
+      // Temp grant failures with SetNamedSecurityInfoW Win32 5 do not emit the workspace icacls hint.
+      mockState.addFailureStanding = false
+      mockState.addFailure = Object.assign(
+        new Error('SetNamedSecurityInfoW failed (Win32 5): grantWrite(temp)'),
+        { name: 'Win32Error', code: 'WIN32_ERROR', api: 'SetNamedSecurityInfoW', win32Code: 5 },
+      )
+      const tempError = await sandbox.confine(['true'], {
+        mode: 'workspace-write', workspaceRoot: ws, sessionId: SessionId('acl-temp-win32-5'),
+      }).catch((caught: unknown) => caught) as Error
+      expect(tempError.message).not.toContain('icacls ')
     } finally {
       cleanup()
     }

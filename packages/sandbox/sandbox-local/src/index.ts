@@ -41,19 +41,48 @@ import { AclWriteGrant, isTempRootInsideWorkspace, registerAclDiagnosisSkill, te
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { bwrapProfileArgs, landlockProfileArgs, seatbeltProfileArgs } from './profiles.ts'
 
+/** Win32 `ERROR_ACCESS_DENIED` returned when `SetNamedSecurityInfoW` lacks WRITE_DAC or WRITE_OWNER. */
+const WIN32_ERROR_ACCESS_DENIED = 5
+
+/** True when a workspace `grantWrite` failure came from `SetNamedSecurityInfoW` returning Win32 error 5. */
+function isWorkspaceGrantAccessDenied(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  if ('api' in error && 'win32Code' in error) {
+    return error.api === 'SetNamedSecurityInfoW' && error.win32Code === WIN32_ERROR_ACCESS_DENIED
+  }
+  return 'message' in error && typeof error.message === 'string'
+    && /^SetNamedSecurityInfoW failed \(Win32 5\)(?::\s*grantWrite\(|$)/u.test(error.message)
+}
+
+/** One-line `icacls` command granting Full Control on the workspace so `SetNamedSecurityInfoW` can label it. */
+function formatWorkspaceAclHint(workspaceRoot: string): string {
+  const target = /\s/u.test(workspaceRoot) ? `"${workspaceRoot}"` : workspaceRoot
+  return ` Grant Full Control on the workspace and retry: icacls ${target} /grant %USERDOMAIN%\\%USERNAME%:(OI)(CI)F /T /Q`
+}
+
 /**
  * Classify one failed Windows ACL preparation step; the platform failure, or an
  * `AggregateError` of it and its cleanup failures, becomes the `cause`.
  * @param step - the preparation step, as the message names it.
  * @param error - the step's own failure, typically a `Win32Error` or Node errno error.
  * @param cleanupFailures - rollback failures that followed it.
+ * @param workspaceRoot - workspace root when the failure occurred in workspace `grantWrite`.
  * @returns the coded preparation failure.
  */
-function aclPreparationFailure(step: string, error: unknown, cleanupFailures: readonly unknown[] = []): SandboxPreparationError {
+function aclPreparationFailure(
+  step: string,
+  error: unknown,
+  cleanupFailures: readonly unknown[] = [],
+  workspaceRoot?: string,
+): SandboxPreparationError {
   const failed = cleanupFailures.length === 0 ? `${step} failed` : `${step} failed and its cleanup also failed`
+  const hint = workspaceRoot !== undefined && isWorkspaceGrantAccessDenied(error)
+    ? formatWorkspaceAclHint(workspaceRoot)
+    : ''
   return new SandboxPreparationError(
     `sandbox-local: windows-acl ${failed}: ${String(error)}. The command did not run; `
-    + 'check that the current user can change permissions on the workspace and temp directories, or run with danger-full-access.',
+    + 'check that the current user can change permissions on the workspace and temp directories, or run with danger-full-access.'
+    + hint,
     'SANDBOX_PREPARATION_FAILED',
     { cause: cleanupFailures.length === 0 ? error : new AggregateError([error, ...cleanupFailures], `sandbox-local windows-acl ${failed}`) },
   )
@@ -455,9 +484,9 @@ export class LocalSandboxProvider extends SandboxProvider {
         try {
           grant.dispose()
         } catch (cleanupError) {
-          throw aclPreparationFailure('workspace grant', error, [cleanupError])
+          throw aclPreparationFailure('workspace grant', error, [cleanupError], workspaceRoot)
         }
-        throw aclPreparationFailure('workspace grant', error)
+        throw aclPreparationFailure('workspace grant', error, [], workspaceRoot)
       }
       this.workspaceGrants.set(workspaceRoot, grant)
     }
