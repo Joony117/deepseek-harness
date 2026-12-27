@@ -453,7 +453,7 @@ abstract stat(id: SessionId, options?: SessionPersistenceStatOptions): Promise<S
 
 /**
  * List every stored session visible to this process, in no promised order.
- * @param options - optional cancellation.
+ * @param options - optional cancellation and deletion preflight.
  * @returns one snapshot per stored session.
  */
 abstract list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]>
@@ -468,13 +468,16 @@ abstract capabilities(): SessionPersistenceCapabilities
  * Take and keep the session's cross-process write lock for deletion,
  * without waiting. A session that does not exist still yields a
  * reservation, which holds only this process's write claim.
+ * For verified deletion require both `delete` and `verifiedDelete` before
+ * calling. Providers must refuse unsupported verification without falling
+ * back to ordinary deletion.
  * @param id - the session to reserve.
- * @param options - optional cancellation.
+ * @param options - optional verification and cancellation.
  * @returns the held reservation; the caller must delete or release it.
  * @throws {SessionAlreadyOwnedError} when this process has an active writer
  *   for the session or another process holds its write lock.
  * @throws {HarnessError} with `SESSION_DELETE_UNSUPPORTED` when
- *   {@link capabilities} reports `delete: false`.
+ *   {@link capabilities} lacks the requested deletion support.
  */
 abstract reserveDeletion( id: SessionId, options?: SessionPersistenceReserveDeletionOptions, ): Promise<SessionDeletionReservation>
 ```

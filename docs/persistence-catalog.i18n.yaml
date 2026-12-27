@@ -9,8 +9,8 @@
   en: 1387c4505dde2faf
   zh: 48570fa1c13d6910
 /session-persistence-event-catalog/persistence-type-fingerprints:
-  en: e0ea4fce4bd200d3
-  zh: 0e9fe13c3c8106ae
+  en: 68732f42ec1210d3
+  zh: 1bbd85a1960bc53e
 /session-persistence-event-catalog/event-envelope:
   en: dca22aee6198fb9f
   zh: af68e3e4c44ee5c7
@@ -1446,17 +1446,17 @@
   en: d4d63e6e0832fd5b
   zh: 3af90f9fc14f48da
 /session-persistence-event-catalog/resolved-persistence-types/union-2-variants:
-  en: f692844b29923b2e
-  zh: 72f12bca08d63267
+  en: 8225cc342e931939
+  zh: 2e96aed6d7fb305b
 /session-persistence-event-catalog/resolved-persistence-types/union-2-variants~2:
+  en: 4ba2d1ce8480ce90
+  zh: adb30c18d143b80c
+/session-persistence-event-catalog/resolved-persistence-types/union-2-variants~3:
   en: 4a1acf31ea15d403
   zh: d1ebe94ffd308763
-/session-persistence-event-catalog/resolved-persistence-types/union-2-variants~3:
-  en: 280258b7c6df15f7
-  zh: 9917963d05ab3968
 /session-persistence-event-catalog/resolved-persistence-types/union-2-variants~4:
-  en: e27556bdf1b9e157
-  zh: 39cb8207472a85b4
+  en: c62fe033b12486fc
+  zh: 20d2abf3006d6991
 /session-persistence-event-catalog/resolved-persistence-types/union-3-variants:
   en: 748a60e67d76e2ee
   zh: f64d36ab4989fb20
@@ -1557,14 +1557,14 @@
   en: e9c766f8007247e5
   zh: 11b7dc0a1cbe4717
 /session-persistence-event-catalog/resolved-persistence-types/commandid-kind-sourceeventseq-text:
-  en: cd189c073c49b399
-  zh: cbfb1704c688b133
+  en: 66aaaf8f2184034c
+  zh: 777cf8e4d4bbaa3b
+/session-persistence-event-catalog/resolved-persistence-types/compactionid-contextonlyseqs-llmstreamcall-maxtokens:
+  en: f403e1acc2451f4e
+  zh: 69c1b48300c9109d
 /session-persistence-event-catalog/resolved-persistence-types/compactionid-error-sourcecommandid-turn:
-  en: 98b9a1a021f4eea0
-  zh: a47d828533dd1bd8
-/session-persistence-event-catalog/resolved-persistence-types/compactionid-llmstreamcall-maxtokens-model:
-  en: a81621f21157226a
-  zh: 13e67cb44e362201
+  en: 59d97ffd7dc33298
+  zh: 70629842423eb04a
 /session-persistence-event-catalog/resolved-persistence-types/compactionid-maxtokens-model-omittedseqs:
   en: dbaae306a41fadca
   zh: 6cb1b10b11e5d5ef
@@ -2220,11 +2220,11 @@
   en: 65d2a09449403f70
   zh: 7aa4063a4f997092
 /session-persistence-event-catalog/resolved-persistence-types/type-compaction-start:
-  en: 15f7a6e7c7ff5bdb
-  zh: 36b3bf2b62d32151
+  en: 9bd95864df2570f0
+  zh: 23bab67278f7ab03
 /session-persistence-event-catalog/resolved-persistence-types/type-compaction-summary:
-  en: db2422f4a801ff00
-  zh: dacd6a167bd18f7f
+  en: 14ffe843b0ab083a
+  zh: 012d8baf698d2107
 /session-persistence-event-catalog/resolved-persistence-types/type-deliverables-presented:
   en: a08631327c3a0463
   zh: 6d2c93c6b2b85ab9

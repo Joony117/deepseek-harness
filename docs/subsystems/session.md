@@ -1307,6 +1307,14 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
 @Remote('create') create(request: SessionCreateRequest): Promise<SessionCreateValue>
 
 /**
+ * Permanently remove one owner-selected Session without stopping work or deleting descendants.
+ * @param request - Session identity used for Gateway resource resolution.
+ * @param signal - cancellation before storage removal.
+ * @returns confirmed absence or a cleanup diagnostic if removal could not be reconciled.
+ */
+@Remote('delete') async delete(request: SessionDeleteRequest, signal: AbortSignal): Promise<SessionDeleteValue>
+
+/**
  * Select one Session-local model after explicitly resuming the Session; save the default in the background.
  * @param request - Session identity and requested model selection.
  * @returns the normalized selection installed for the Session, without waiting for default persistence.
@@ -1767,15 +1775,17 @@ Source: [`packages/api/session-controller/src/types.ts`](../../packages/api/sess
 
 #### `api-session/removed` — emit
 
-A Session left the live Host registry.
+A Session left the live Host registry or the Workspace registry confirmed its permanent deletion. An owner deletion reports only the latter.
 
 ```ts cordis-catalog
 /**
- * A Session left the live Host registry.
+ * A Session left the live Host registry or the Workspace registry confirmed
+ * its permanent deletion. An owner deletion reports only the latter.
  * @mode emit
  * @param sessionId - removed Session identity.
+ * @param reason - permanent removal confirmed by the registry, omitted for lifecycle disposal.
  */
-'api-session/removed'(sessionId: SessionId): void
+'api-session/removed'(sessionId: SessionId, reason?: 'deleted'): void
 ```
 
 Types: [SessionId](core.md)

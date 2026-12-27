@@ -62,7 +62,7 @@ Seatbelt、bwrap 和 Landlock 在 `workspace-write` 下包含策略显式指定�
 
 在 Windows 上，按会话准备沙箱时可能在命令启动前抛出 `SandboxPreparationError`。主机临时根目录位于工作区内时，错误码为 `SANDBOX_INVALID_TEMP_ROOT`。如果无法创建 SID、ACL 授权或私有临时目录，提供方会尝试清理并报告 `SANDBOX_PREPARATION_FAILED`，`cause` 保留原始的 `Win32Error` 或 Node 错误。若清理也失败，`cause` 为 `AggregateError`，其中第一项是原始错误。
 
-应用工作区常驻授权时，如果 `SetNamedSecurityInfoW` 返回拒绝访问（Win32 错误 5），提供方会显示 `icacls "<workspace>" /grant "<account>:(OI)(CI)F"` 供核对。提供方不会执行此命令。授予可继承的完全控制权限前，请核对解析后的路径、账户和所用 shell 的引号规则。如果无法确定用户名，提供方会显示 `cmd.exe` 占位符 `%USERDOMAIN%\%USERNAME%`。
+应用工作区常驻授权时，如果 `SetNamedSecurityInfoW` 返回拒绝访问（Win32 错误 5），当路径与账户均可安全按字面量加引号时，提供方会显示 `icacls "<workspace>" /grant "<account>:(OI)(CI)F"` 供核对。提供方不会执行此命令。授予可继承的完全控制权限前，请核对解析后的路径、账户和所用 shell 的引号规则。当任一值包含 shell 展开字符、引号或控制字符，或无法解析账户时，提供方会以独立字段显示这些值并给出手动核查权限的提示，而不输出可直接复制的命令行。
 
 -----
 

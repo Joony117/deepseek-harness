@@ -912,12 +912,25 @@ pinSession(sessionId: SessionId): Promise<void>
 unpinSession(sessionId: SessionId): Promise<void>
 
 /**
- * Permanently delete one Session together with its subagent and
- * side-conversation descendants, removing their stored history and every
- * registry reference. Deletions run one at a time, outside the queue of
- * other registry writes.
+ * Check activity and family membership before releasing an idle owner and again
+ * under a verified reservation. One direct child implies an unconfirmed subtree.
+ * @param sessionId - only Session covered by the confirmation.
+ * @param signal - optional cancellation while reading headers.
+ * @returns settlement when no activity or protected child was found.
+ */
+async checkSingleSessionDeletion(sessionId: SessionId, signal?: AbortSignal): Promise<void>
+
+/**
+ * Permanently delete Session history and registry references. Deletions
+ * run one at a time, outside the queue of other registry writes.
  *
- * Before anything is written the root must exist and must not be a
+ * The single scope requires verified deletion. It refuses attached Sessions,
+ * activity, subagent roots and roots with subagent or side descendants. It
+ * never stops work and announces only a fully reconciled absence. A verified
+ * clean absence can finish a previous deletion.
+ *
+ * Without options the registry deletes the root and its subagent and
+ * side-conversation descendants. The root must exist and must not be a
  * subagent whose creator still exists and session persistence must support
  * deletion. The registry dispatches `workspace/session-stop` for the whole
  * set, waits up to `deleteReleaseTimeoutMs`, and then takes each member's
@@ -933,15 +946,17 @@ unpinSession(sessionId: SessionId): Promise<void>
  * is not recovered. The deletion dispatches no `workspace/session-archived`
  * and asks no `workspace/session-activity` provider.
  * @param sessionId - The Session to delete.
+ * @param options - Select single-Session verification and optional cancellation before removal.
  * @returns the deleted Session ids, root first.
- * @throws {WorkspaceUnknownSessionError} when the root does not exist.
- * @throws {WorkspaceSessionDeleteOriginError} when the root is a subagent whose creator still exists.
+ * @throws {WorkspaceUnknownSessionError} when the default cascade cannot find the root.
+ * @throws {WorkspaceSessionDeleteOriginError} when the requested scope protects the subagent root.
+ * @throws {HarnessError} when single-Session checks, removal or reconciliation fail.
  * @throws {WorkspaceSessionDeleteUnsupportedError} when session persistence cannot delete.
  * @throws {WorkspaceSessionReleaseTimeoutError} when releasing the live holders does not finish in time.
  * @throws {SessionAlreadyOwnedError} when another process holds a member's write lock.
  * @throws {WorkspaceSessionDeleteFailedError} when removing stored history or registry references fails.
  */
-deleteSession(sessionId: SessionId): Promise<readonly SessionId[]>
+deleteSession( sessionId: SessionId, options?: { readonly scope: 'single', readonly signal?: AbortSignal }, ): Promise<readonly SessionId[]>
 
 /**
  * Find the workspace new Sessions in a directory belong to, without creating
@@ -982,16 +997,15 @@ Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/w
 
 #### `workspace/session-activity` — waterfall
 
-Ask the composed providers what still runs for a session before it is archived. A listener prepends its own SessionActivity entries to the result of `next()`; the registry's innermost callback returns an empty list, so a composition without providers archives freely. Any non-empty result refuses the archive without a write.
+Ask what still runs before archival or single-Session deletion. A listener prepends its own SessionActivity entries to the result of `next()`. The registry's innermost callback returns an empty list. Any non-empty result refuses the operation without writing.
 
 ```ts cordis-catalog
 /**
- * Ask the composed providers what still runs for a session before it is
- * archived. A listener prepends its own {@link SessionActivity} entries to
- * the result of `next()`; the registry's innermost callback returns an
- * empty list, so a composition without providers archives freely. Any
- * non-empty result refuses the archive without a write.
- * @param request - the session about to be archived.
+ * Ask what still runs before archival or single-Session deletion. A listener
+ * prepends its own {@link SessionActivity} entries to the result of `next()`.
+ * The registry's innermost callback returns an empty list. Any non-empty
+ * result refuses the operation without writing.
+ * @param request - the Session to check.
  * @param next - delegate to the remaining providers.
  * @mode waterfall
  */
@@ -1024,16 +1038,17 @@ Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/w
 
 #### `workspace/session-deleted` — parallel
 
-Announce the members of a permanent deletion that are gone from session persistence and from the registry, so owners remove their data about them. Dispatched once per deletion with that subset; not dispatched when no member is gone, including a deletion refused before removal. A deletion interrupted by a process exit announces nothing. The registry does not await listeners; a rejection is logged.
+Announce the members of a permanent deletion that are gone from session persistence and from the registry, so owners remove their data about them. A cascade reports its confirmed subset even on partial failure. Single-Session deletion requires complete cleanup and reconciliation. A refusal, an empty subset or a process exit before confirmation produces no announcement. The registry logs listener failures and continues without waiting for listeners.
 
 ```ts cordis-catalog
 /**
  * Announce the members of a permanent deletion that are gone from session
  * persistence and from the registry, so owners remove their data about
- * them. Dispatched once per deletion with that subset; not dispatched when
- * no member is gone, including a deletion refused before removal. A
- * deletion interrupted by a process exit announces nothing. The registry
- * does not await listeners; a rejection is logged.
+ * them. A cascade reports its confirmed subset even on partial failure.
+ * Single-Session deletion requires complete cleanup and reconciliation.
+ * A refusal, an empty subset or a process exit before confirmation
+ * produces no announcement. The registry logs listener failures and
+ * continues without waiting for listeners.
  * @param request - the deleted Sessions.
  * @mode parallel
  */
@@ -1046,14 +1061,14 @@ Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/w
 
 #### `workspace/session-stop` — parallel
 
-Stop the work of Sessions and release their holders. Dispatched for the Session that an archive with `stopActivity` made durable, and for every member of a permanent deletion before any write lock is taken; a listener handles both the same way. Each provider stops its own families: cancelling a turn, disposing subagent descendants, killing owned jobs, or removing active schedules. A holder of an Agent for a Session disposes it, which closes the write handle, and an owner that needs a Session's log for later clean-up reads it now. An archive logs a rejection without undoing the archive and does not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and fails when a holder is still open.
+Stop the work of Sessions and release their holders. Dispatched for the Session that an archive with `stopActivity` made durable, and for every member of a cascading deletion before any write lock is taken. Single-Session deletion never requests a stop. Each provider stops its own families: cancelling a turn, disposing subagent descendants, killing owned jobs, or removing active schedules. A holder of an Agent for a Session disposes it, which closes the write handle, and an owner that needs a Session's log for later clean-up reads it now. An archive logs a rejection without undoing the archive and does not bound the wait; a deletion waits up to `deleteReleaseTimeoutMs`, logs a rejection, and fails when a holder is still open.
 
 ```ts cordis-catalog
 /**
  * Stop the work of Sessions and release their holders. Dispatched for the
  * Session that an archive with `stopActivity` made durable, and for every
- * member of a permanent deletion before any write lock is taken; a
- * listener handles both the same way. Each provider stops its own
+ * member of a cascading deletion before any write lock is taken.
+ * Single-Session deletion never requests a stop. Each provider stops its own
  * families: cancelling a turn, disposing subagent descendants, killing
  * owned jobs, or removing active schedules. A holder of an Agent for a
  * Session disposes it, which closes the write handle, and an owner that

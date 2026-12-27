@@ -1,19 +1,20 @@
 {
   "formatVersion": 2,
   "roots": [
-    {"key":"event:compaction/summary","kind":"event","event":"compaction/summary","surface":false,"digest":"b6fd83752eddc724fdb73cba5fe05bdd10b254a5658bb3429803154073eceeb0"}
+    {"key":"event:compaction/summary","kind":"event","event":"compaction/summary","surface":false,"digest":"f22103a184ac59389a8e5c7fcc0485f053dda3332b0b22605266d9281eb42e09"}
   ],
   "types": [],
   "nodes": {
-    "05fa4d32e78c83a6": {"kind":"union","types":["12671bf5f7959d7c","f76c3c6d35436bd1"]},
     "0657d3ca5ac4e7bf": {"kind":"primitive","type":"number"},
     "0f46153645c29784": {"kind":"object","properties":[{"name":"height","type":"0657d3ca5ac4e7bf","optional":false},{"name":"width","type":"0657d3ca5ac4e7bf","optional":false}],"indices":[]},
     "12671bf5f7959d7c": {"kind":"object","properties":[{"name":"compactionId","type":"4cd48f3e5108bd6e","optional":false},{"name":"maxTokens","type":"0657d3ca5ac4e7bf","optional":true},{"name":"model","type":"4cd48f3e5108bd6e","optional":false},{"name":"omittedSeqs","type":"5d03ba38734809bc","optional":true},{"name":"provider","type":"4cd48f3e5108bd6e","optional":false},{"name":"rawOutput","type":"97b0c2a1e37628c5","optional":true},{"name":"shadowedRange","type":"9e41386b3a0c9572","optional":false},{"name":"shadowedSeqs","type":"5d03ba38734809bc","optional":false},{"name":"shadowedTokenCount","type":"0657d3ca5ac4e7bf","optional":false},{"name":"sourceCommandId","type":"4cd48f3e5108bd6e","optional":true},{"name":"summary","type":"97b0c2a1e37628c5","optional":false},{"name":"toolResultLimits","type":"9c13a815c433534f","optional":true},{"name":"usage","type":"fec5442b9ee4122e","optional":true}],"indices":[]},
     "1f0133217eeeffd8": {"kind":"literal","value":"tool-call"},
     "277b61f9c6f81704": {"kind":"literal","value":"file"},
+    "294b8ce58a485f69": {"kind":"union","types":["12671bf5f7959d7c","43d58ce54028100c"]},
     "2f1e6a7ebace43d7": {"kind":"union","types":["3f74ba74acd10644","58f94390b982f8a5","de30b1fa12c75f81","ebb768d85ec87fb6"]},
     "3c2535ca0a2062f1": {"kind":"literal","value":"reasoning"},
     "3f74ba74acd10644": {"kind":"literal","value":"image/jpeg"},
+    "43d58ce54028100c": {"kind":"object","properties":[{"name":"compactionId","type":"4cd48f3e5108bd6e","optional":false},{"name":"contextOnlySeqs","type":"5d03ba38734809bc","optional":true},{"name":"llmStreamCall","type":"dacf3d5f3e4ff619","optional":false},{"name":"maxTokens","type":"0657d3ca5ac4e7bf","optional":true},{"name":"model","type":"4cd48f3e5108bd6e","optional":false},{"name":"omittedSeqs","type":"5d03ba38734809bc","optional":true},{"name":"provider","type":"4cd48f3e5108bd6e","optional":false},{"name":"rawOutput","type":"97b0c2a1e37628c5","optional":false},{"name":"rejectedOutput","type":"97b0c2a1e37628c5","optional":true},{"name":"shadowedRange","type":"9e41386b3a0c9572","optional":false},{"name":"shadowedSeqs","type":"5d03ba38734809bc","optional":false},{"name":"shadowedTokenCount","type":"0657d3ca5ac4e7bf","optional":false},{"name":"sourceCommandId","type":"4cd48f3e5108bd6e","optional":true},{"name":"summary","type":"97b0c2a1e37628c5","optional":false},{"name":"toolResultLimits","type":"9c13a815c433534f","optional":true},{"name":"usage","type":"fec5442b9ee4122e","optional":true}],"indices":[]},
     "43e311235aa537df": {"kind":"object","properties":[{"name":"toolName","type":"4cd48f3e5108bd6e","optional":false},{"name":"type","type":"83d6916021eede8f","optional":false}],"indices":[]},
     "4cd48f3e5108bd6e": {"kind":"primitive","type":"string"},
     "4e44c9118152f682": {"kind":"literal","value":"text"},
@@ -29,7 +30,6 @@
     "97b0c2a1e37628c5": {"kind":"array","element":"92810278cd25e5c9"},
     "9c13a815c433534f": {"kind":"object","properties":[{"name":"headChars","type":"0657d3ca5ac4e7bf","optional":false},{"name":"tailChars","type":"0657d3ca5ac4e7bf","optional":false},{"name":"thresholdChars","type":"0657d3ca5ac4e7bf","optional":false}],"indices":[]},
     "9e41386b3a0c9572": {"kind":"object","properties":[{"name":"end","type":"0657d3ca5ac4e7bf","optional":false},{"name":"start","type":"0657d3ca5ac4e7bf","optional":false}],"indices":[]},
-    "b6fd83752eddc724": {"kind":"object","properties":[{"name":"data","type":"05fa4d32e78c83a6","optional":false},{"name":"ignorable","type":"dacf3d5f3e4ff619","optional":true},{"name":"seq","type":"0657d3ca5ac4e7bf","optional":false},{"name":"time","type":"0657d3ca5ac4e7bf","optional":false},{"name":"type","type":"ef4f00923b9edbae","optional":false}],"indices":[]},
     "c1f0f17b6493b85d": {"kind":"object","properties":[{"name":"arguments","type":"4cd48f3e5108bd6e","optional":false},{"name":"id","type":"4cd48f3e5108bd6e","optional":false},{"name":"name","type":"4cd48f3e5108bd6e","optional":false},{"name":"type","type":"1f0133217eeeffd8","optional":false}],"indices":[]},
     "d7996bb32396cd5c": {"kind":"object","properties":[{"name":"attachment","type":"7a8a7dba8220f377","optional":false},{"name":"offloaded","type":"dacf3d5f3e4ff619","optional":true},{"name":"type","type":"fb8b6a2e53cb9cf4","optional":false}],"indices":[]},
     "dacf3d5f3e4ff619": {"kind":"literal","value":true},
@@ -37,8 +37,8 @@
     "ebb768d85ec87fb6": {"kind":"literal","value":"image/webp"},
     "ef4f00923b9edbae": {"kind":"literal","value":"compaction/summary"},
     "f19bee84bf3d2090": {"kind":"object","properties":[{"name":"attachmentId","type":"4cd48f3e5108bd6e","optional":false},{"name":"bytes","type":"0657d3ca5ac4e7bf","optional":false},{"name":"name","type":"4cd48f3e5108bd6e","optional":false}],"indices":[]},
+    "f22103a184ac5938": {"kind":"object","properties":[{"name":"data","type":"294b8ce58a485f69","optional":false},{"name":"ignorable","type":"dacf3d5f3e4ff619","optional":true},{"name":"seq","type":"0657d3ca5ac4e7bf","optional":false},{"name":"time","type":"0657d3ca5ac4e7bf","optional":false},{"name":"type","type":"ef4f00923b9edbae","optional":false}],"indices":[]},
     "f2da0f27c1e6add5": {"kind":"object","properties":[{"name":"attachment","type":"f19bee84bf3d2090","optional":false},{"name":"type","type":"277b61f9c6f81704","optional":false}],"indices":[]},
-    "f76c3c6d35436bd1": {"kind":"object","properties":[{"name":"compactionId","type":"4cd48f3e5108bd6e","optional":false},{"name":"llmStreamCall","type":"dacf3d5f3e4ff619","optional":false},{"name":"maxTokens","type":"0657d3ca5ac4e7bf","optional":true},{"name":"model","type":"4cd48f3e5108bd6e","optional":false},{"name":"omittedSeqs","type":"5d03ba38734809bc","optional":true},{"name":"provider","type":"4cd48f3e5108bd6e","optional":false},{"name":"rawOutput","type":"97b0c2a1e37628c5","optional":false},{"name":"rejectedOutput","type":"97b0c2a1e37628c5","optional":true},{"name":"shadowedRange","type":"9e41386b3a0c9572","optional":false},{"name":"shadowedSeqs","type":"5d03ba38734809bc","optional":false},{"name":"shadowedTokenCount","type":"0657d3ca5ac4e7bf","optional":false},{"name":"sourceCommandId","type":"4cd48f3e5108bd6e","optional":true},{"name":"summary","type":"97b0c2a1e37628c5","optional":false},{"name":"toolResultLimits","type":"9c13a815c433534f","optional":true},{"name":"usage","type":"fec5442b9ee4122e","optional":true}],"indices":[]},
     "fb8b6a2e53cb9cf4": {"kind":"literal","value":"image"},
     "fcf427290c6213c2": {"kind":"primitive","type":"never"},
     "fec5442b9ee4122e": {"kind":"object","properties":[{"name":"cacheReadTokens","type":"0657d3ca5ac4e7bf","optional":true},{"name":"cacheWriteTokens","type":"0657d3ca5ac4e7bf","optional":true},{"name":"inputTokens","type":"0657d3ca5ac4e7bf","optional":false},{"name":"outputTokens","type":"0657d3ca5ac4e7bf","optional":false},{"name":"reasoningTokens","type":"0657d3ca5ac4e7bf","optional":true},{"name":"totalTokens","type":"0657d3ca5ac4e7bf","optional":true}],"indices":[]}

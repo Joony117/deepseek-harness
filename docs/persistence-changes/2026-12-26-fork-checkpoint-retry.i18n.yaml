@@ -1,0 +1,28 @@
+# Bilingual-pair consistency record for 2026-12-26-fork-checkpoint-retry.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write docs/persistence-changes/2026-12-26-fork-checkpoint-retry.md
+/:
+  en: 3d5a424ae7d7e46b
+  zh: c22a8e4a62d8cc1a
+/2026-12-26-fork-checkpoint-retry:
+  en: 13bcb4e6effb19f0
+  zh: 5072f9126c6fb12a
+/2026-12-26-fork-checkpoint-retry/summary:
+  en: 70218b865af20f0e
+  zh: 6eb16ab40d53ef27
+/2026-12-26-fork-checkpoint-retry/table-of-contents:
+  en: 6cf314a069ceb451
+  zh: 9adff678e9ecab3b
+/2026-12-26-fork-checkpoint-retry/declaration:
+  en: 6907136f28e48c90
+  zh: 02f8298485f3d8e7
+/2026-12-26-fork-checkpoint-retry/compatibility:
+  en: 65e12141c3699d24
+  zh: b3f6004119c83cb4
+/2026-12-26-fork-checkpoint-retry/verification:
+  en: 35be4b998445038c
+  zh: 3d3e3c161c3a3b79
+/2026-12-26-fork-checkpoint-retry/dev-note:
+  en: b75c8458928b72b9
+  zh: 003ba4e17b4b5269

@@ -62,7 +62,7 @@ Seatbelt, bwrap, and Landlock include the policy's explicit `additionalWritableR
 
 On Windows, per-session preparation can fail with `SandboxPreparationError` before the command starts. A host temp root inside the workspace triggers `SANDBOX_INVALID_TEMP_ROOT`. If the provider cannot create a SID, ACL grant, or private temp directory, it attempts cleanup and reports `SANDBOX_PREPARATION_FAILED` with the original `Win32Error` or Node error as `cause`. If cleanup also fails, `cause` is an `AggregateError` with the original error first.
 
-When `SetNamedSecurityInfoW` returns access denied (Win32 error 5) while applying the standing workspace grant, the provider displays `icacls "<workspace>" /grant "<account>:(OI)(CI)F"` for review. It never runs this command. Check the resolved path, account, and shell quoting before granting inheritable Full Control. If the provider cannot determine the username, it displays the `cmd.exe` placeholders `%USERDOMAIN%\%USERNAME%`.
+When `SetNamedSecurityInfoW` returns access denied (Win32 error 5) while applying the standing workspace grant, the provider displays `icacls "<workspace>" /grant "<account>:(OI)(CI)F"` for review when both values are safe to quote literally. It never runs this command. Check the resolved path, account, and shell quoting before granting inheritable Full Control. When either value contains shell-expansion characters, quotes, or control characters, or when the account cannot be resolved, the provider prints the values as separate display fields with manual permission-review guidance instead of a copyable command line.
 
 -----
 

@@ -109,7 +109,16 @@ export interface Config {
    * under the same per-directory trimmed-content dedup; empty disables the overlay.
    */
   localInstructionFileCandidates?: string[]
+  /**
+   * Discover nested files on successful reads, writes and edits. `always` allows
+   * discovery after compaction, `once` remembers admitted scopes for this live
+   * session and checkout, and `off` skips discovery. Visible files still reconcile.
+   */
+  nestedOnTouch?: NestedOnTouchPolicy
 }
+
+/** When successful file operations may introduce nested workspace instructions. */
+export type NestedOnTouchPolicy = 'always' | 'once' | 'off'
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-agent-instructions -->
 
@@ -1049,6 +1058,11 @@ export interface CompactionPolicyConfig {
   /** Tokens of the context window the pressure trigger keeps free. Non-negative integer; defaults to `32768`. */
   headroomTokens?: number
   /**
+   * Let step pressure extend the summary request through an already answered tail on the same model
+   * when the full prefix fits. Defaults to false. A route declaring an append-only cache also opts in.
+   */
+  appendOnly?: boolean
+  /**
    * `true` keeps the newest messages after the checkpoint; `false` records the newest messages and tool calls in
    * the checkpoint as text. Defaults to `false`.
    */
@@ -1098,8 +1112,9 @@ export interface CompactionPolicyConfig {
   summaryToolResultLimits?: Partial<ToolResultLimits>
   /**
    * Consecutive failed step-boundary compactions on one routed model before steps stop requesting summaries; one
-   * failure because the summary request does not fit the context window stops them at once. A committed compaction
-   * or a model change resumes them. Positive integer; defaults to `3`.
+   * failure because the summary request does not fit the context window stops them at once. A manual or overflow
+   * compaction that commits clears the pause. A switch probe leaves it in place for that route.
+   * Must be a positive integer and defaults to `3`.
    */
   maxPressureFailures?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
@@ -3068,7 +3083,7 @@ export interface Config {
 ## `@deepseek-ai/dsh-llm-pi-ai`
 
 - `inject`: `llm`
-- `refs`: `Api` (`@earendil-works/pi-ai`) · `CacheRetention` (`@earendil-works/pi-ai`) · `ChatTemplateKwargValue` (`@earendil-works/pi-ai`) · `GoogleCompat` (`@earendil-works/pi-ai`) · `Model` (`@earendil-works/pi-ai`) · `ModelThinkingLevel` (`@earendil-works/pi-ai`) · `OpenAICompletionsCompat` (`@earendil-works/pi-ai`) · [`RetryPolicyConfig`](../packages/llm/llm/src/index.ts) · `ThinkingBudgets` (`@earendil-works/pi-ai`) · `Transport` (`@earendil-works/pi-ai`) · `Volatile` (`@deepseek-ai/cordis`)
+- `refs`: `Api` (`@earendil-works/pi-ai`) · `CacheRetention` (`@earendil-works/pi-ai`) · `ChatTemplateKwargValue` (`@earendil-works/pi-ai`) · `GoogleCompat` (`@earendil-works/pi-ai`) · `Model` (`@earendil-works/pi-ai`) · `ModelThinkingLevel` (`@earendil-works/pi-ai`) · `OpenAICompletionsCompat` (`@earendil-works/pi-ai`) · [`PromptCacheReuse`](../packages/llm/llm/src/index.ts) · [`RetryPolicyConfig`](../packages/llm/llm/src/index.ts) · `ThinkingBudgets` (`@earendil-works/pi-ai`) · `Transport` (`@earendil-works/pi-ai`) · `Volatile` (`@deepseek-ai/cordis`)
 - `source`: [`packages/llm/llm-pi-ai/src/config.ts`](../packages/llm/llm-pi-ai/src/config.ts)
 
 ```ts config-catalog
@@ -3150,6 +3165,18 @@ export interface PiAiProviderProfile {
   thinkingBudgets?: ThinkingBudgets
   /** Prompt-cache retention preference. */
   cacheRetention?: CacheRetention
+  /**
+   * Declare prompt cache reuse for every model on this route. `append-only`
+   * requires an unchanged prompt prefix. Omission leaves the policy unknown.
+   * This metadata is independent of the SDK's `cacheRetention` preference.
+   */
+  promptCache?: PromptCacheReuse
+  /**
+   * Ask the endpoint to retain earlier thinking by sending top-level
+   * `preserve_thinking: true` on OpenAI Chat Completions requests only.
+   * False or omission leaves the request unchanged.
+   */
+  preserveThinking?: boolean
   /** Streaming transport preference. */
   transport?: Transport
   /** HTTP/provider SDK timeout in milliseconds. */
@@ -4950,7 +4977,7 @@ export interface Config {
 - `source`: [`packages/skill/skill-filesystem/src/index.ts`](../packages/skill/skill-filesystem/src/index.ts)
 
 ```ts config-catalog
-/** Local filesystem skill provider configuration. */
+/** Filesystem skill provider configuration for local and execution-host roots. */
 export interface Config {
   /** Unique provider name. Defaults to `filesystem`. */
   providerName?: string
@@ -4976,6 +5003,8 @@ export interface Config {
   watchFollowSymlinks?: boolean
   /** Bundled skill root; defaults to `$DSH_BUNDLED_SKILL_DIR` when default roots are included, otherwise mounts none. */
   bundledSkillDir?: string
+  /** Exact frontmatter names this provider omits from discovery and loading across all roots. Defaults to none. */
+  excludeSkills?: string[]
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-skill-filesystem -->
@@ -5411,10 +5440,16 @@ export interface Config {
 - `source`: [`packages/subagent/subagent-fork-in-process/src/index.ts`](../packages/subagent/subagent-fork-in-process/src/index.ts)
 
 ```ts config-catalog
-/** Config: the registry name to register the provider under. */
+/** Registry name and optional limits per claimed host or direct-parent message. */
 export interface Config {
   /** Provider name on `ctx.subagents` (default `fork`). */
   providerName: string
+  /** Maximum step entries per message. Omit for unlimited steps. */
+  maxSteps?: number
+  /** Running milliseconds per message, renewed on claim. Omit for no deadline. */
+  deadlineMs?: number
+  /** Running milliseconds without a new step proposal, including tool waits. Omit for no stall limit. */
+  stallMs?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-subagent-fork-in-process -->
@@ -5428,10 +5463,16 @@ export interface Config {
 - `source`: [`packages/subagent/subagent-spawn-in-process/src/index.ts`](../packages/subagent/subagent-spawn-in-process/src/index.ts)
 
 ```ts config-catalog
-/** Config: the registry name to register the provider under. */
+/** Registry name and optional limits per claimed host or direct-parent message. */
 export interface Config {
   /** Provider name on `ctx.subagents` (default `spawn`). */
   providerName: string
+  /** Maximum step entries per message. Omit for unlimited steps. */
+  maxSteps?: number
+  /** Running milliseconds per message, renewed on claim. Omit for no deadline. */
+  deadlineMs?: number
+  /** Running milliseconds without a new step proposal, including tool waits. Omit for no stall limit. */
+  stallMs?: number
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-subagent-spawn-in-process -->
@@ -6210,6 +6251,8 @@ export interface Config {
   catalogDescriptionMaxLength?: number
   /** Exact skill names omitted from this tool's catalog, named loads and user invocations. */
   excludedSkills?: string[]
+  /** With a token meter, shorten direct repeats while the same full skill remains visible. Defaults to false. */
+  dedupeVisibleSkills?: boolean
 }
 ```
 <!-- END GENERATED config-catalog:@deepseek-ai/dsh-tool-skill -->

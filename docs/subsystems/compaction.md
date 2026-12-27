@@ -236,18 +236,20 @@ measureContent(blocks: readonly ContentBlock[]): number
 pruneContent( blocks: readonly ContentBlock[], limits?: { thresholdChars: number; headChars: number; tailChars: number }, ): ContentBlock[] | null
 
 /**
- * Prune every over-budget tool result from one stable current-surface snapshot.
+ * Prune over-budget tool results followed by a request-visible assistant reply
+ * in one stable snapshot of the current surface.
  * Each replacement preserves the complete event data except for `content`,
  * cites the shadowed node so replay can recover the replacement input, and is
  * immediately preceded by a `compaction/prune` shadow-price event pricing the
  * shadowed node through the injected token meter, so pure consumers can
  * subtract it without per-node state.
  * @param session - session whose current surface is rewritten.
+ * @param mode - `context-overflow` also permits trimming unread results when the request cannot fit.
  * @returns landed replacements and aggregate Unicode-code-point savings.
  * @throws when the session rejects a replacement; replacements committed
  * earlier in the pass remain durable.
  */
-pruneSession(session: Session): PruneResult
+pruneSession(session: Session, mode: 'consumed' | 'context-overflow' = 'consumed'): PruneResult
 ```
 
 Types: [ContentBlock](llm-streaming.md) · [Session](session.md)
@@ -257,6 +259,28 @@ Source: [`packages/compaction/compaction-tool-result-pruner/src/index.ts`](../..
 <a id="compaction-events"></a>
 
 ### `compaction/*` events
+
+<a id="compactionsummary-context--waterfall"></a>
+
+#### `compaction/summary-context` — waterfall
+
+Supply the recorded context-only suffix for a replayed pressure summary. An empty list selects the region alone. Delegate for live policy or an explicit override without a recorded prefix. Reading does not advance replay.
+
+```ts cordis-catalog
+/**
+ * Supply the recorded context-only suffix for a replayed pressure summary.
+ * An empty list selects the region alone. Delegate for live policy or an
+ * explicit override without a recorded prefix. Reading does not advance replay.
+ * @param sessionId - session about to summarize a selected region.
+ * @param next - delegate to the next listener.
+ * @mode waterfall
+ */
+'compaction/summary-context'(sessionId: SessionId, next: () => readonly SessionSeq[] | undefined): readonly SessionSeq[] | undefined
+```
+
+Types: [SessionId](core.md) · [SessionSeq](session.md)
+
+Source: [`packages/compaction/compaction/src/index.ts`](../../packages/compaction/compaction/src/index.ts)
 
 <a id="compactionsummary-error--waterfall"></a>
 

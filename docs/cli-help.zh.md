@@ -49,6 +49,9 @@ Options:
                                  patches without mounting
   --dump-default-config          print the profile tree without its user layer
                                  or --patch overlays and exit
+  --explain                      with --dump-config, append layer order,
+                                 top-level row changes and skipped patches as
+                                 YAML comments
 
 Examples:
   dsh web                                   boot the web profile (same as: dsh --profile web)

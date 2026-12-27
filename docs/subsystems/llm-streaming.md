@@ -1231,7 +1231,7 @@ async isModelInCatalog(provider: string, model: string): Promise<boolean>
  * @param provider - registered provider route to inspect.
  * @param model - exact model id passed to the adapter.
  * @param signal - optional cancellation for adapter-owned asynchronous lookup.
- * @returns exact model identity plus available context and reasoning metadata.
+ * @returns exact model identity and declared capabilities, including prompt cache reuse when known.
  */
 async resolveModelInfo( provider: string, model: string, signal?: AbortSignal, ): Promise<LlmResolvedModelInfo>
 
@@ -1260,6 +1260,14 @@ async resolveCallConfig(config: LlmCallConfig, signal?: AbortSignal): Promise<Ll
  * @returns a prepared config and its registration-bound stream entry point.
  */
 async prepareCall( config: LlmCallConfig, signal?: AbortSignal, configure?: ConfigureCall, ): Promise<PreparedLlmCall>
+
+/**
+ * Price the same file handles, images, tool declarations and messages used at dispatch.
+ * @param options - request or prefix to price without changing the original messages.
+ * @param modelInfo - resolved capabilities of the target model.
+ * @returns estimated tokens before any output reservation.
+ */
+estimateInputTokens(options: GenerateOptions, modelInfo: LlmResolvedModelInfo): number
 
 /**
  * Stream one model call as raw chunks (token-level deltas). Replay state is
