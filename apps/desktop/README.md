@@ -55,7 +55,7 @@ Desktop Host Platform API requests and update-policy requests identify the insta
 
 A server-expired account credential returns to Welcome when no official API key is configured; an available API key keeps the workspace open. Explicit sign-out follows the same rule. Both Welcome and the workspace display the localized expiry notice.
 
-The default Electron session's permission handlers allow the primary window's `dsh-app://app` main frame to capture audio without video and write sanitized content to the clipboard. They deny all other permissions and all requests from other frames. macOS uses system microphone authorization, a packaged usage description, and `com.apple.security.device.audio-input` in the main application and Helper signatures.
+The default Electron session's permission handlers allow the primary window's `dsh-app://app` main frame to capture audio without video and write sanitized content to the clipboard. They reject URLs with a port or credentials, all other permissions, and all requests from other frames. macOS uses system microphone authorization, a packaged usage description, and `com.apple.security.device.audio-input` in the main application and Helper signatures.
 
 Desktop sets `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on successful GET and HEAD responses for locally served application and shell documents and assets.
 

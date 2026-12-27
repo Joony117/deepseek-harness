@@ -147,7 +147,7 @@ class BoundConversation implements ConversationBinding {
             this.deactivate(target)
           }
           try {
-            this.activate(target)
+            this.activate(target, release)
           } catch (error: unknown) {
             release()
             throw error
@@ -160,8 +160,8 @@ class BoundConversation implements ConversationBinding {
     return source as ObservableSnapshot<ConversationViewSnapshotMap[Target] | undefined>
   }
 
-  activate(target: string): void {
-    this.publishing(() => this.assembler.activateTarget(target))
+  activate(target: string, rollback?: () => void): void {
+    this.publishing(onFlushed => this.assembler.activateTarget(target, onFlushed), rollback)
   }
 
   deactivate(target: string): void {
@@ -201,10 +201,7 @@ class BoundConversation implements ConversationBinding {
       this.disposeFeed()
       this.disposeFeed = () => {}
       this.folded = false
-      this.publishing(() => {
-        this.assembler.rebuildRegistry([], false)
-        return this.assembler.flush()
-      })
+      this.publishing(() => this.assembler.releaseWindow())
       return
     }
     // A dispatch already in progress keeps a copy of its listeners, so the callback checks
@@ -300,13 +297,17 @@ class BoundConversation implements ConversationBinding {
     this.publishing(() => this.assembler.flush())
   }
 
-  /** Publish an assembler result, including a complete rebuild that the assembler finished before it reported a failure. */
-  private publishing(operation: () => boolean): void {
+  /** Publish a completed flush or recovery even when a later activation fails. */
+  private publishing(operation: (onFlushed: () => void) => boolean, rollback?: () => void): void {
+    let flushed = false
     let changed: boolean
     try {
-      changed = operation()
+      changed = operation(() => { flushed = true })
     } catch (error: unknown) {
-      if (error instanceof ConversationUpdateError && error.rebuilt) this.publishSnapshot(true)
+      if (flushed || (error instanceof ConversationUpdateError && error.rebuilt)) {
+        rollback?.()
+        this.publishSnapshot(true)
+      }
       throw error
     }
     this.publishSnapshot(changed)

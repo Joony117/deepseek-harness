@@ -48,7 +48,7 @@ All accepted Matches update State in order. Repeated updates to one Context are 
 
 Location lookup indexes Steps by Turn and Step number, so a non-boundary append does not scan the Turn's Step array. Each input's numeric coordinates and resolved Location share one private index record; published Location values remain immutable. Boundary updates, replacement, and prepend keep the indexes aligned with the current timeline.
 
-Selecting a View or subscribing to its target activates the target. Reading its source alone leaves it inactive. Switching Views pauses updates to the previous target unless it still has subscribers. Updates pause when the last subscriber leaves. While the Session retains the `conversation` facet, the assembler continues to fold events and rebuilds the target from current Contexts on reactivation.
+Selecting a View or subscribing to its target activates the target. Reading its source alone leaves it inactive. A successful switch pauses the previous target unless it still has subscribers. If activation fails, the previous View stays selected and the binding publishes any updates it already finished. Updates pause when the last subscriber leaves. While the Session retains the `conversation` facet, the assembler continues to fold events and rebuilds the target from current Contexts on reactivation. Releasing the facet clears inactive targets’ snapshots and groups.
 
 The first pending `animation-frame` update starts one timer per binding. The binding reads `streamFlushMs` at that point, with a default of 66 ms. Later updates share the same deadline. An immediate update or the absence of a frame clock triggers a synchronous flush. Losing retention, refolding the event window, or disposing the binding cancels the timer.
 

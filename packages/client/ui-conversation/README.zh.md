@@ -48,7 +48,7 @@ kind: "package-reference"
 
 Location 查询按 Turn 和 Step 编号索引 Step，因此非边界 append 不扫描 Turn 的 Step 数组。每个输入的数值坐标与解析出的 Location 共用一条私有索引记录；已发布的 Location 值保持不可变。边界更新、完整替换和向前补页使这些索引与当前时间线保持一致。
 
-选择 View 或订阅其 target 会激活该 target。仅读取 source 不会激活它。切换 View 时，若原 target 仍有订阅者，它会继续更新，否则暂停更新。最后一个订阅者取消订阅时，该 target 暂停更新。只要 Session 仍保留 `conversation` facet，assembler 就会继续处理事件，并在 target 重新激活时根据当前 Context 重建它。
+选择 View 或订阅其 target 会激活该 target。仅读取 source 不会激活它。成功切换 View 后，若原 target 仍有订阅者，它会继续更新，否则暂停更新。若激活失败，原 View 仍处于选中状态，binding 会发布已完成的更新。最后一个订阅者取消订阅时，该 target 暂停更新。只要 Session 仍保留 `conversation` facet，assembler 就会继续处理事件，并在 target 重新激活时根据当前 Context 重建它。释放该 facet 时，assembler 会清空未激活 target 的快照和分组。
 
 首个待发布的 `animation-frame` 更新会为当前 binding 启动一个定时器。binding 此时读取 `streamFlushMs`，默认值为 66 毫秒。后续更新共用同一截止时间。收到需要立即发布的更新或缺少帧时钟时，binding 会同步执行 flush。释放最后一个保留该 facet 的引用、重新折叠事件窗口或销毁 binding 时，都会取消定时器。
 

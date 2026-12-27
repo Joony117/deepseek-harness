@@ -1,10 +1,14 @@
 /** Electron permission policy for the primary application window. */
 import { systemPreferences, type Session, type WebContents } from 'electron'
 
+const APPLICATION_ORIGIN = 'dsh-app://app'
+
 function applicationFrame(url: string): boolean {
   try {
     const parsed = new URL(url)
-    return parsed.protocol === 'dsh-app:' && parsed.hostname === 'app'
+    // Node reports a null origin for custom schemes. Include the port in the authority check.
+    return `${parsed.protocol}//${parsed.host}` === APPLICATION_ORIGIN
+      && parsed.username === '' && parsed.password === ''
   } catch (_error) { return false }
 }
 
@@ -17,7 +21,7 @@ function applicationFrame(url: string): boolean {
  */
 export function installMicrophonePermissions(session: Pick<Session, 'setPermissionCheckHandler' | 'setPermissionRequestHandler'>, primary: () => WebContents | undefined): void {
   session.setPermissionCheckHandler((contents, permission, origin, details) => {
-    if (contents == null || contents !== primary() || !details.isMainFrame || !applicationFrame(origin)) return false
+    if (contents == null || contents !== primary() || !details.isMainFrame || origin !== APPLICATION_ORIGIN) return false
     if (permission !== 'media') return permission === 'clipboard-sanitized-write'
     return details.mediaType === 'audio'
       && (process.platform !== 'darwin' || systemPreferences.getMediaAccessStatus('microphone') === 'granted')

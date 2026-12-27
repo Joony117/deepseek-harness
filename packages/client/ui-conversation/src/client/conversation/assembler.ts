@@ -391,6 +391,16 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
   }
 
   /**
+   * Drop the retained window and invalidate groups that have no active builder to replace them.
+   * @returns whether the empty window changed any view or group snapshot.
+   */
+  releaseWindow(): boolean {
+    this.resetViewBuilders('release')
+    this.replaceWindow([], false)
+    return this.flush()
+  }
+
+  /**
    * Materialize dirty Contexts and advance every active view builder.
    * When an incremental update throws, the assembler replays the complete loaded
    * window into new Contexts and replaces every active view before it throws a
@@ -475,12 +485,14 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
    * Flush pending work and replace the target from every current Context.
    * A failed flush or replacement leaves the target inactive for a later retry.
    * @param target - registered or subsequently registered view target.
+   * @param onFlushed - called synchronously if existing views changed before replacement.
    * @returns whether any active target snapshot changed.
    */
-  activateTarget(target: string): boolean {
+  activateTarget(target: string, onFlushed?: () => void): boolean {
     const view = this.views.get(target)
     if (this.activeTargets.has(target)) return false
     const published = this.flush()
+    if (published) onFlushed?.()
     if (view !== undefined) this.replaceView(view)
     this.activeTargets.add(target)
     if (view === undefined) return published
@@ -1134,11 +1146,12 @@ export class ConversationNodeAssembler implements ConversationViewSnapshotStore 
     return changed
   }
 
-  private resetViewBuilders(): void {
+  private resetViewBuilders(mode: 'rebuild' | 'release' = 'rebuild'): void {
     const definitions = this.viewDefinitions.entries()
     const targets = new Set(definitions.map(definition => definition.target))
     for (const [target, group] of this.groups) {
-      if (!targets.has(target) || this.groupDefinitions.forTarget(target) !== group.definition) {
+      if ((mode === 'release' && !this.activeTargets.has(target))
+        || !targets.has(target) || this.groupDefinitions.forTarget(target) !== group.definition) {
         group.store.clear()
         this.pendingGroupStores.add(group.store)
         this.groups.delete(target)

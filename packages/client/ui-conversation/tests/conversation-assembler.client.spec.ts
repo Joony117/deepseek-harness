@@ -575,6 +575,15 @@ describe('ConversationNodeAssembler', () => {
     expect(assembler.grouped('chat')?.groupSource(key)).toBe(source)
     expect(source.getSnapshot()?.data).toBe(2)
     expect(changed).toHaveBeenCalledOnce()
+
+    assembler.deactivateTarget('chat')
+    const grouped = assembler.grouped('chat')!
+    expect(assembler.releaseWindow()).toBe(true)
+    expect(assembler.snapshot('chat')).toBeUndefined()
+    expect(assembler.grouped('chat')).toBeUndefined()
+    expect(grouped.entries).toEqual([])
+    expect(source.getSnapshot()).toBeUndefined()
+    expect(changed).toHaveBeenCalledTimes(2)
     release()
   })
 

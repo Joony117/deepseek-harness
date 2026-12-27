@@ -215,8 +215,8 @@ export function apply(ctx: Context, config: SyncedConfig<ConversationConfig>): v
     if (active === undefined) return
     const binding = uiConversation.binding(sessionId)
     const previous = selectedViews.get(binding)
-    if (previous !== undefined && previous !== active.id) binding.deactivate(previous)
     binding.activate(active.id)
+    if (previous !== undefined && previous !== active.id) binding.deactivate(previous)
     selectedViews.set(binding, active.id)
   }
   const restoreView = (sessionId: SessionId): void => {

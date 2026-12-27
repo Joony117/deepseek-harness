@@ -227,6 +227,26 @@ describe('target-neutral Conversation apply wiring', () => {
     expect(source.getSnapshot()?.[0]?.data).toBe(2)
   })
 
+  it('keeps the previous selection updating when the new View fails to activate', async () => {
+    const { ui, runtime, binding, source, start, advance, store, selectView } = await viewProbe()
+    const trajectory = probeView('probe-trajectory')
+    const builder = trajectory.create()
+    vi.spyOn(builder, 'replace').mockImplementationOnce(() => { throw new Error('replacement failed') })
+    ui.views.register({ ...trajectory, create: () => builder })
+    await runtime.flush()
+    selectView('probe-sidebar')
+    await start()
+    expect(() => selectView('probe-trajectory')).toThrow('replacement failed')
+    expect(store.getSnapshot().view).toBe('probe-sidebar')
+    expect(binding.snapshot.getSnapshot().activeTargets).toEqual(new Set(['probe-sidebar']))
+    await advance(1)
+    expect(source.getSnapshot()?.[0]?.data).toBe(2)
+    selectView('probe-trajectory')
+    expect(store.getSnapshot().view).toBe('probe-trajectory')
+    await advance(2)
+    expect(source.getSnapshot()?.[0]?.data).toBe(2)
+  })
+
   it('keeps the mounted sidebar current after a tool-call focus switches the selected View', async () => {
     const { ui, runtime, binding, source, start, advance, store, selectView, openView } = await viewProbe()
     ui.views.register({ ...probeView('probe-trajectory'), accepts: ['tool-call'] })

@@ -16,7 +16,7 @@ import {
   conversationPhase, ConversationEventRegistry, ConversationNodeAssembler, ConversationViewRegistry, UiConversation,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
-  ConversationNodeDefinition, ConversationViewDefinition, ConversationViewNode,
+  ConversationNodeDefinition, ConversationTimelineSnapshot, ConversationViewDefinition, ConversationViewNode, GroupKey,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { ConversationUpdateError } from '../src/client/conversation/assembler.ts'
 
@@ -24,6 +24,10 @@ declare module '@deepseek-ai/dsh-client-ui-conversation/client' {
   interface ConversationViewSnapshotMap {
     /** Node ids published by the incremental-failure recovery test view. */
     'recovery-probe': readonly string[]
+  }
+  interface ConversationGroupDataMap {
+    /** Number of turns in the retained view. */
+    'recovery-probe': number
   }
 }
 
@@ -176,7 +180,7 @@ function useStreamClock() {
   return requestFrame
 }
 
-async function bootChunkProbe() {
+async function bootChunkProbe(isActive: (snapshot: number) => boolean = () => false) {
   const { uiConversation, binding, retained, events, views } = await bootRegistries()
   events.register({
     kind: 'chunk-probe',
@@ -187,8 +191,8 @@ async function bootChunkProbe() {
     publication: () => 'animation-frame',
     buildViewNode: context => ({ key: context.key, kind: 'chunk-probe', id: context.id, target: 'chat', data: context.state }),
   } satisfies ConversationNodeDefinition<number>)
-  const apply = vi.fn(() => null)
-  views.register({ target: 'chat', create: () => ({ empty: null, replace: () => null, apply }) })
+  const apply = vi.fn(({ upserts }: { upserts: readonly ConversationViewNode[] }) => upserts.length)
+  views.register({ target: 'chat', isActive, create: () => ({ empty: 0, replace: ({ nodes }) => nodes.length, apply }) })
   await Promise.resolve()
   const conversation = uiConversation.binding(binding)
   conversation.activate('chat')
@@ -819,11 +823,20 @@ describe('Conversation registries', () => {
       target: 'recovery-probe',
       create: () => {
         let ids: string[] = []
-        const sorted = (next: string[]) => (ids = next.sort((a, b) => Number(a) - Number(b)))
+        let current: ConversationTimelineSnapshot
+        const sorted = (next: string[], timeline: ConversationTimelineSnapshot) => {
+          current = timeline
+          ids = next.sort((a, b) => Number(a) - Number(b))
+          return ids
+        }
         return {
           empty: [],
-          replace: ({ nodes }) => sorted(nodes.map(node => node.id)),
-          apply: ({ upserts }) => sorted([...ids, ...upserts.map(node => node.id)]),
+          replace: ({ nodes, timeline }) => sorted(nodes.map(node => node.id), timeline),
+          apply: ({ upserts, timeline }) => sorted([...ids, ...upserts.map(node => node.id)], timeline),
+          groupInput: () => ({
+            kind: 'replace', order: [], timeline: current,
+            readNode: () => undefined, readTurn: () => [], readPosition: () => undefined,
+          }),
         }
       },
     }
@@ -889,6 +902,49 @@ describe('Conversation registries', () => {
       release()
       source.append(row(5))
       expect(target.getSnapshot()).toEqual(['1', '2', '3', '4'])
+    })
+
+    it('clears inactive groups on facet release and reconstructs them from the resumed feed', async () => {
+      const { conversation, source, retained, uiConversation } = await bootFold()
+      const key = brandString<GroupKey>('turns')
+      uiConversation.groups.register({
+        target: 'recovery-probe', kind: 'turn-count',
+        create: () => 0,
+        update: (_context, input) => input.timeline.turnOrder.length,
+        buildGroups: ({ state }) => ({
+          entries: [{ kind: 'group', key }],
+          groups: { kind: 'replace', snapshots: [{ key, members: [], data: state }] },
+        }),
+      })
+      await Promise.resolve()
+      const target = conversation.target('recovery-probe')
+      const grouped = () => conversation.snapshot.getSnapshot().views.grouped('recovery-probe')
+      const release = target.subscribe(vi.fn())
+      source.replace([row(1), row(2)], false)
+      const previous = grouped()!
+      const count = previous.groupSource(key)
+      const changed = vi.fn()
+      onTestFinished(count.subscribe(changed))
+      release()
+      expect(count.getSnapshot()?.data).toBe(2)
+      retained.set(false)
+      expect(target.getSnapshot()).toBeUndefined()
+      expect(grouped()).toBeUndefined()
+      expect(previous.entries).toEqual([])
+      expect(count.getSnapshot()).toBeUndefined()
+      expect(changed).toHaveBeenCalledOnce()
+      source.replace([], false)
+      retained.set(true)
+      expect(grouped()).toBeUndefined()
+      source.append(row(3))
+      const releaseAgain = target.subscribe(vi.fn())
+      expect(target.getSnapshot()).toEqual(['3'])
+      const fresh = grouped()!.groupSource(key)
+      expect(fresh).not.toBe(count)
+      expect(fresh.getSnapshot()?.data).toBe(1)
+      expect(count.getSnapshot()).toBeUndefined()
+      expect(changed).toHaveBeenCalledOnce()
+      releaseAgain()
     })
 
     it('cuts only the window loaded when the fold is set', async () => {
@@ -1069,7 +1125,7 @@ describe('Conversation registries', () => {
     const abandoned = vi.fn()
     expect(() => source.subscribe(abandoned)).toThrow(ConversationUpdateError)
     expect(rebuilt).toHaveBeenCalledOnce()
-    abandoned.mockClear()
+    expect(abandoned).not.toHaveBeenCalled()
     const release = source.subscribe(vi.fn())
     const session = sessionSnapshot()
     expect(conversationPhase(session, conversation.snapshot.getSnapshot())).toBe('active')
@@ -1079,6 +1135,47 @@ describe('Conversation registries', () => {
     expect(hidden.activeTargets.has('trajectory')).toBe(false)
     expect(conversationPhase(session, hidden)).toBe('blank')
     expect(conversationPhase({ ...session, promptAttempted: true }, hidden)).toBe('engaging')
+    expect(abandoned).not.toHaveBeenCalled()
+  })
+
+  it('publishes a completed stream update once when another target fails to activate', async () => {
+    const { conversation, append, apply, views } = await bootChunkProbe(count => count > 0)
+    const failure = new Error('replacement failed')
+    const replace = vi.fn(() => null).mockImplementationOnce(() => { throw failure })
+    views.register({
+      target: 'trajectory', isActive: () => true,
+      create: () => ({ empty: null, replace, apply: () => null }),
+    })
+    await Promise.resolve()
+    useStreamClock()
+    const chat = conversation.target('chat')
+    const next = conversation.target('trajectory')
+    const changed = vi.fn(() => chat.getSnapshot())
+    const abandoned = vi.fn()
+    onTestFinished(chat.subscribe(changed))
+    expect(chat.getSnapshot()).toBe(0)
+    expect(conversation.snapshot.getSnapshot().activeTargets.size).toBe(0)
+    append(1)
+    expect(vi.getTimerCount()).toBe(1)
+    expect(() => next.subscribe(abandoned)).toThrow(failure)
+    expect(changed).toHaveBeenCalledOnce()
+    expect(changed).toHaveReturnedWith(1)
+    expect(conversation.snapshot.getSnapshot().activeTargets).toEqual(new Set(['chat']))
+    expect(next.getSnapshot()).toBeUndefined()
+    expect(abandoned).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1_000)
+    expect(apply).toHaveBeenCalledOnce()
+    expect(changed).toHaveBeenCalledOnce()
+
+    append(2)
+    const retry = vi.fn()
+    const release = next.subscribe(retry)
+    expect(replace).toHaveBeenCalledTimes(2)
+    expect(changed).toHaveBeenCalledTimes(2)
+    expect(retry).toHaveBeenCalledOnce()
+    expect(conversation.snapshot.getSnapshot().activeTargets).toEqual(new Set(['chat', 'trajectory']))
+    release()
+    expect(conversation.snapshot.getSnapshot().activeTargets).toEqual(new Set(['chat']))
     expect(abandoned).not.toHaveBeenCalled()
   })
 

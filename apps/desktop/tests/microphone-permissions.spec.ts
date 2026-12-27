@@ -29,6 +29,9 @@ it.each(['media', 'clipboard-sanitized-write'] as const)('denies %s outside the 
   denied(f.primary, 'https://example.com')
   denied(f.primary, 'https://app')
   denied(f.primary, 'dsh-app://shell/welcome.html')
+  denied(f.primary, 'dsh-app://app:8020')
+  denied(f.primary, 'dsh-app://user@app')
+  denied(f.primary, 'dsh-app://:password@app')
   denied(f.primary, 'invalid')
   f.current.mockReturnValue(undefined)
   denied(f.primary, 'dsh-app://app')
@@ -38,6 +41,7 @@ it.each(['media', 'clipboard-sanitized-write'] as const)('denies %s outside the 
 it('allows sanitized clipboard writes from the primary application frame without microphone authorization', () => {
   const f = fixture(), done = vi.fn()
   expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app', { isMainFrame: true })).toBe(true)
+  expect(f.check(f.primary, 'clipboard-sanitized-write', 'dsh-app://app/index.html', { isMainFrame: true })).toBe(false)
   f.request(f.primary, 'clipboard-sanitized-write', done, { isMainFrame: true, requestingUrl: 'dsh-app://app/index.html' })
   expect(done).toHaveBeenCalledExactlyOnceWith(true)
   expect(access.getMediaAccessStatus).not.toHaveBeenCalled()
