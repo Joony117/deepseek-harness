@@ -55,6 +55,8 @@ type ChildDeliveryOptions = {
   readonly delivery: SubagentDelivery
   readonly source: MessageSource
   readonly signal: AbortSignal
+  /** Original caller signal passed to model capability lookups before inbox admission. */
+  readonly callerSignal?: AbortSignal
   /** Recheck the original model caller at final inbox admission. */
   readonly authorize?: () => void
   /** Record successful inbox admission before another asynchronous operation can intervene. */
@@ -647,7 +649,7 @@ export class SubagentManager {
     const ancestors = target?.root === root ? target.ancestors : undefined
     return this.trackStartup({ root, ancestors, targetId }, options.signal, (signal, pending) =>
       this.deliverToMember(pending, targetId, [...message.content], {
-        signal, delivery: 'steer', source: message.source,
+        signal, callerSignal: options.signal, delivery: 'steer', source: message.source,
         authorize: () => { this.assertAdmitting(sender) },
         onAccepted: () => {
           if (activation?.kind === 'local' && activation.ancestors.at(-1) === targetId) {
@@ -732,7 +734,7 @@ export class SubagentManager {
   ): Promise<MessageId> {
     options.signal.throwIfAborted()
     return this.withTarget(childId, options.signal, (signal, pending) =>
-      this.deliverToMember(pending, childId, content, { ...options, signal }))
+      this.deliverToMember(pending, childId, content, { ...options, signal, callerSignal: options.signal }))
   }
 
   /**
@@ -1448,7 +1450,7 @@ export class SubagentManager {
       const result = await this.locks.run(childId, async () => {
         options.signal.throwIfAborted()
         if (childId === root.id) {
-          if (contentHasImage(content)) await this.assertImageCapable(root, options.signal)
+          if (contentHasImage(content)) await this.assertImageCapable(root, options.callerSignal ?? options.signal)
           options.signal.throwIfAborted()
           options.authorize?.()
           this.assertAdmitting(root)
@@ -1466,7 +1468,7 @@ export class SubagentManager {
         this.verifyTarget(pending, activation.ancestors, options.signal)
         requireLocalActivation(activation)
         if (activation.closing === undefined && contentHasImage(content)) {
-          await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.signal)
+          await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.callerSignal ?? options.signal)
         }
         if (activation.closing !== undefined) return { closing: activation.closing }
         const messageId = this.submitAdmitted(activation, content, options, root)
@@ -1582,11 +1584,11 @@ export class SubagentManager {
   ): Promise<MessageId> {
     try {
       if (contentHasImage(content)) {
-        await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.signal)
-        options.signal.throwIfAborted()
-        if (activation.closing !== undefined) {
+        await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.callerSignal ?? options.signal)
+        if (activation.closing !== undefined || this.draining || this.closingRoots.has(parent)) {
           throw new SubagentError(`subagent "${activation.childId}" is closing`, 'ACTIVATION_CLOSING')
         }
+        options.signal.throwIfAborted()
       }
       const messageId = this.submitAdmitted(activation, content, options, parent)
       commit?.()

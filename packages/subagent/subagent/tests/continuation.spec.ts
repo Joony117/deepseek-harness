@@ -5423,7 +5423,7 @@ describe('per-message limits', () => {
       const result = activationResults.captureLocalResult(activation)
       expect(result.output).toEqual(message('partial'))
       expect(result.stopReason).toBe('error')
-      expect(result.diagnostic).toMatch(/^界+\\n\\[diagnostic truncated\\]$/u)
+      expect(result.diagnostic).toMatch(/^界+\n\[diagnostic truncated\]$/u)
       expect(new TextEncoder().encode(result.diagnostic).length).toBeLessThanOrEqual(4_096)
     } finally {
       await started.dispose()

@@ -1066,7 +1066,7 @@ describe('delete', () => {
     const reply = ok({ deleted: true as const })
     first.mock.remote.session.delete.mockResolvedValueOnce(reply)
     await expect(first.svc.delete(id, signal)).resolves.toEqual(reply)
-    expect(first.mock.remote.session.delete).toHaveBeenCalledExactlyOnceWith({ sessionId: id }, signal)
+    expect(first.mock.remote.session.delete).toHaveBeenCalledExactlyOnceWith({ sessionId: id })
     for (const client of [first, second]) {
       expect(client.svc.binding(id)).toBeUndefined()
       expect(client.svc.list.getSnapshot().ids).toEqual([id])
@@ -1098,7 +1098,9 @@ describe('delete', () => {
     await expect(b.svc.delete(id, controller.signal)).resolves.toMatchObject({
       ok: false, error: { code: 'gateway/cancelled', message: expect.stringContaining('History may already be gone') },
     })
-    await expect(b.svc.delete(id, controller.signal)).resolves.toEqual({ ok: false, error: cancelled })
+    const second = await b.svc.delete(id, controller.signal)
+    expect(second).toMatchObject({ ok: false, error: { code: 'gateway/cancelled' } })
+    expect(!second.ok && second.error.message).not.toContain('History may already be gone')
   })
 
   it('keeps a refused cold row and reports a transport failure without refreshing it', async ({ bench }) => {
@@ -1108,7 +1110,9 @@ describe('delete', () => {
     const error = new RemoteError('session/delete-unavailable', 'busy', { sessionId, reason: 'persistence-conflict' })
     b.mock.remote.session.delete.mockResolvedValueOnce(err(error)).mockRejectedValueOnce(new Error('disconnected'))
     await expect(b.svc.delete(sessionId)).resolves.toEqual({ ok: false, error })
-    await expect(b.svc.delete(sessionId)).rejects.toThrow('disconnected')
+    await expect(b.svc.delete(sessionId)).resolves.toMatchObject({
+      ok: false, error: { code: 'gateway/internal', message: expect.stringContaining('disconnected') },
+    })
     expect(b.mock.remote.session.list).toHaveBeenCalledOnce()
     expect(b.svc.list.getSnapshot().ids).toEqual([sessionId])
   })

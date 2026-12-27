@@ -322,17 +322,18 @@ describe('target-neutral Conversation apply wiring', () => {
   })
 
   it('keeps selection ownership separate for a replacement binding with the same Session id', async () => {
-    const { runtime, ui, binding, reference, selectView } = await viewProbe()
-    selectView('probe-sidebar')
+    const { runtime, ui, binding, reference, store, selectView } = await viewProbe()
+    selectView('probe-trajectory')
+    store.clearPersisted()
     reference.release()
     using next = runtime.sessions.retain(SID, { source: 'mainView', facets: { conversation: true } })
     const replacement = ui.binding(await next.ready)
     expect(replacement).not.toBe(binding)
     const deactivate = vi.spyOn(replacement, 'deactivate')
-    selectView('probe-trajectory')
-    expect(deactivate).not.toHaveBeenCalled()
     selectView('probe-sidebar')
-    expect(deactivate).toHaveBeenCalledWith('probe-trajectory')
+    expect(deactivate).not.toHaveBeenCalled()
+    selectView('probe-trajectory')
+    expect(deactivate).toHaveBeenCalledWith('probe-sidebar')
   })
 
   it('leaves the last selection alone without a resolved View and switches to the Chat fallback when available', async () => {

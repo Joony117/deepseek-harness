@@ -356,12 +356,13 @@ describe('verified single-Session deletion', () => {
     await registry.archiveSession(root)
     events.length = 0
     const controller = new AbortController()
+    const reason = new Error('cancelled')
     const unsubscribe = ctx.on('workspace/session-activity', async (_request, next) => {
-      controller.abort()
+      controller.abort(reason)
       return next()
     })
     await expect(registry.deleteSession(root, { ...single, signal: controller.signal }))
-      .rejects.toBe(controller.signal.reason)
+      .rejects.toBe(reason)
     unsubscribe()
     persistence.heldElsewhere.add(root)
     await expect(registry.deleteSession(root, single)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)

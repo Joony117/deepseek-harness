@@ -303,6 +303,8 @@ describe('Session deletion refusals', () => {
   it('refuses a linked hot generation before disposing the owner', async (context) => {
     const b = await bench()
     const handle = await b.created()
+    handle.agent.session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'persist me' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    await b.ctx.sessions.flush(handle.agent.session)
     const location = (await b.ctx.sessionPersistence.stat(sessionId))?.location
     if (location?.kind !== 'jsonl') throw new Error('Expected a JSONL fixture')
     const outside = join(b.cwd, 'linked.jsonl')
