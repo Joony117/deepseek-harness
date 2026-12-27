@@ -15,6 +15,34 @@ import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
 import type { SessionDeleteRefusal, SessionSummary } from './types.ts'
 
+/** LIFO disposal scope tracking publication guards without requiring global `DisposableStack`. */
+export class PublicationScope implements Disposable {
+  private readonly disposables: Disposable[] = []
+
+  /** Register a disposable guard to release when this scope exits. */
+  use<T extends Disposable>(disposable: T): T {
+    this.disposables.push(disposable)
+    return disposable
+  }
+
+  /** Dispose all registered guards in reverse registration order. */
+  [Symbol.dispose](): void {
+    let firstError: unknown
+    let hasError = false
+    while (this.disposables.length > 0) {
+      try {
+        this.disposables.pop()?.[Symbol.dispose]()
+      } catch (error) {
+        if (!hasError) {
+          firstError = error
+          hasError = true
+        }
+      }
+    }
+    if (hasError) throw firstError
+  }
+}
+
 /** Cold Session identity absent from persistence. */
 export class ApiSessionNotFound extends Error {}
 
@@ -407,7 +435,7 @@ export class ApiSessionAgentController {
    * or `agent-preset/not-found` or `agent-preset/invalid` for an unavailable preset.
    * @throws ApiSessionPresetConflict when no roster is composed and the request names a preset for a reused Session.
    */
-  async createSession(request: ApiSessionCreateRequest, publication?: DisposableStack): Promise<ApiSessionCreated> {
+  async createSession(request: ApiSessionCreateRequest, publication?: PublicationScope): Promise<ApiSessionCreated> {
     const named = request.sessionId
     if (named === undefined) {
       return this.created(await this.createMinted(request.cwd, await this.composeAgent(request.agentPreset), publication))
@@ -514,7 +542,7 @@ export class ApiSessionAgentController {
   }
 
   /** @returns the reused Session, a new Session under `sessionId` when none is stored, or a new Session under a minted identity. */
-  private async claim(sessionId: SessionId, request: ApiSessionCreateRequest, publication?: DisposableStack): Promise<Agent> {
+  private async claim(sessionId: SessionId, request: ApiSessionCreateRequest, publication?: PublicationScope): Promise<Agent> {
     const attached = this.ctx.sessions.get(sessionId)
     const live = this.ctx.agents.get(sessionId)
     if (attached !== undefined && hasApiSessionSubagentOwner(attached)) {
@@ -614,7 +642,7 @@ export class ApiSessionAgentController {
     return { agent, agentPreset: this.presetForSession(agent.session) }
   }
 
-  private createMinted(cwd: string, composition: ApiSessionComposition, publication?: DisposableStack): Promise<Agent> {
+  private createMinted(cwd: string, composition: ApiSessionComposition, publication?: PublicationScope): Promise<Agent> {
     const id = brandString<SessionId>(`session-${randomUUID()}`)
     this.assertAdmission(id)
     publication?.use(this.publishing(id))

@@ -35,6 +35,7 @@ import {
   ApiSessionCwdConflict,
   ApiSessionPresetConflict,
   ApiSessionSubagentOwnership,
+  PublicationScope,
   apiSessionSubagentOwnershipError,
   deleteUnavailable,
   hasApiSessionSubagentOwner,
@@ -169,7 +170,7 @@ export class SessionCommandController {
     }
     let cwd = request.cwd ?? this.defaultCwd
     if (workspace !== undefined) cwd = this.ctx.workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)
-    using publication = new DisposableStack()
+    using publication = new PublicationScope()
     let created: ApiSessionCreated
     try {
       created = await this.agents.createSession({
@@ -338,7 +339,7 @@ export class SessionCommandController {
    *   `session/workspace-attach-failed`, carrying the child id, once the child is published.
    */
   async forkSession(sessionId: SessionId, plan: ForkPlanner, allowMigration?: boolean): Promise<SessionForkValue> {
-    using publication = new DisposableStack()
+    using publication = new PublicationScope()
     publication.use(this.agents.publishing(sessionId))
     if (allowMigration === false && this.ctx.sessions.get(sessionId) === undefined) {
       const stored = await this.ctx.get('sessionPersistence')?.stat(sessionId)
