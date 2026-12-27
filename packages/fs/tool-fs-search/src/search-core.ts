@@ -57,9 +57,9 @@ export const SEARCH_META_MAX_BYTES = 65_536
  * Stable, machine-routable codes for search failures. Package-owned (not
  * `FsErrorCode`) because these tools are spawn-backed discovery, not `ctx.fs`
  * provider operations: `SEARCH_INVALID_PATTERN` — ripgrep rejected the regex or
- * glob; `SEARCH_FAILED` — the search could not run, could not be classified, or
- * produced nothing to keep (a failed `rg` launch, an error on a target that left
- * no results, signal kill, malformed `--json`); `SEARCH_RAW_OUTPUT_OVERFLOW` —
+ * glob; `SEARCH_FAILED` — the search could not run or its results were unusable
+ * (a failed `rg` launch, a fatal exit or diagnostic, signal kill, malformed
+ * `--json`); `SEARCH_RAW_OUTPUT_OVERFLOW` —
  * raw `rg` output exceeded `rawOutputMaxBytes` or stayed truncated after that
  * requested stdout budget; `SEARCH_ABORTED` — the cooperative tool timeout or
  * caller cancellation cut the search short.
@@ -130,28 +130,46 @@ function classifyRunFailure(toolName: string, exitCode: number, stderr: string):
   return new SearchError(`${toolName} search failed (exit ${exitCode})${stderr.length > 0 ? `: ${stderr}` : ''}`, 'SEARCH_FAILED')
 }
 
+/** An error on the requested path itself or a path I/O error mixed with another diagnostic. */
+function hasFatalDiagnostic(stderr: string, targetPath: string | undefined): boolean {
+  let hasPathError = false
+  let hasOtherDiagnostic = false
+  for (const raw of stderr.split('\n')) {
+    const line = raw.trim()
+    if (line.length === 0) continue
+    if (targetPath !== undefined && line.startsWith(`rg: ${targetPath}: `)) return true
+
+    // A retained tail can begin inside an I/O report and end with the truncation marker.
+    // A fragment alone cannot establish that ripgrep reported a path error.
+    if (/\(os error \d+\)(?: \[stderr truncated\])?$/.test(line)) {
+      if (/^rg: .+: /.test(line)) hasPathError = true
+    } else {
+      hasOtherDiagnostic = true
+    }
+  }
+  return hasPathError && hasOtherDiagnostic
+}
+
 /**
  * Classify one finished run against the results the caller parsed from its
  * stdout.
  *
- * Exit 2 reports an error for part of the search — an unreadable directory or
- * file, a target the process may not open — while ripgrep still searches and
- * prints everything it could reach. Those results stand, and the run becomes a
- * partial search whose diagnostics say what could not be searched. Without any
- * result the run is a failure, because an empty result would otherwise read as
- * a complete search of a target that does not exist or of an unsearchable tree.
- * A rejected pattern or glob is a failure in every case, and any other exit
- * code is unclassified and therefore fatal.
+ * Exit 2 keeps results with the retained diagnostics, even when stderr is empty.
+ * It fails if there are no results, ripgrep rejected the pattern, or the retained
+ * diagnostics name the explicit target itself or mix path I/O errors with other
+ * diagnostics. Exit codes outside 0, 1 and 2 are fatal.
  *
  * @param toolName - `glob` or `grep`, used in error messages.
  * @param run - the finished run.
  * @param found - how many results the caller parsed from `run.stdout`.
+ * @param targetPath - the explicit `path` as passed to ripgrep, or `undefined` to skip the target check.
  * @returns the fatal error, the partial-search diagnostics, or neither.
  */
-export function classifySearchRun(toolName: string, run: RipgrepRun, found: number): SearchRunOutcome {
+export function classifySearchRun(toolName: string, run: RipgrepRun, found: number, targetPath?: string): SearchRunOutcome {
   if (run.exitCode === 0 || run.exitCode === 1) return { error: undefined, incomplete: undefined }
   const error = classifyRunFailure(toolName, run.exitCode, run.stderr)
-  if (run.exitCode !== 2 || found === 0 || error.code === 'SEARCH_INVALID_PATTERN') {
+  if (run.exitCode !== 2 || found === 0 || error.code === 'SEARCH_INVALID_PATTERN'
+    || hasFatalDiagnostic(run.stderr, targetPath)) {
     return { error, incomplete: undefined }
   }
   return { error: undefined, incomplete: run.stderr }

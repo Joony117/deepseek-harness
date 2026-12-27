@@ -82,7 +82,11 @@ Node 部署在受支持的 macOS、Linux 与 Windows 目标上获得 `@vscode/ri
 
 ### 失败与恢复
 
-搜索失败携带本包定义的错误码：`SEARCH_INVALID_PATTERN`（ripgrep 拒绝正则或 glob）、`SEARCH_FAILED`（启动失败、目标不可访问且未留下结果、信号终止或 `--json` 输出格式错误）、`SEARCH_RAW_OUTPUT_OVERFLOW`（原始输出超过上限）与 `SEARCH_ABORTED`（协作式超时或调用方取消）。目标为执行主机的调用在未加载执行主机服务时以 `HOST_UNAVAILABLE` 失败，在执行主机无法运行搜索时以该服务的 `EXEC_HOST_*` 错误码失败。退出 0 表示成功且有结果，退出 1 表示成功的空搜索。退出 2 表示部分搜索：ripgrep 对搜索的一部分报告了错误，因此仍会返回它找到的结果，并附上 ripgrep 自身对无法搜索部分的诊断；退出 2 但没有找到结果的运行是 `SEARCH_FAILED`，否则空结果会被读作对一个不存在或无法搜索的目标的完整搜索。模型参数错误抛出 `ToolArgsError`，错误码为 `INVALID_ARGS`。
+退出码 0 表示搜索成功并返回结果，退出码 1 表示搜索成功但结果为空。退出码为 2 时，正则表达式或 glob 解析错误优先，工具返回 `SEARCH_INVALID_PATTERN`。两个工具报告 `SEARCH_FAILED` 的情况包括 ripgrep 未找到任何结果、诊断中原样列出了显式指定的 `path`（`rg: <path>: …`），以及 stderr 中同时出现了针对单个路径的 I/O 错误和其他类型的诊断。
+
+退出码为 2 的其他情况下，工具保留在可读路径中找到的结果，并将 `incomplete` 设为保留的 stderr 摘录。即使摘录为空，结果也会包含 `incomplete: ''`，并在末尾提示结果不完整。工具只能检查保留的 stderr 尾部，截断可能会隐藏较早的错误。
+
+启动失败、进程被信号终止或 `--json` 输出格式错误也会返回 `SEARCH_FAILED`。原始输出超过上限时返回 `SEARCH_RAW_OUTPUT_OVERFLOW`。协作式超时或调用方取消时返回 `SEARCH_ABORTED`。目标为执行主机的调用在未加载执行主机服务时以 `HOST_UNAVAILABLE` 失败，在执行主机无法运行搜索时以该服务的 `EXEC_HOST_*` 错误码失败。模型参数错误抛出 `ToolArgsError`，错误码为 `INVALID_ARGS`。
 
 -----
 

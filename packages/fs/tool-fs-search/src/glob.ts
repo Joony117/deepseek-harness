@@ -381,7 +381,7 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
         const displayPath = toWorkdirRelative(line, run.workdir)
         all.push(displayPath)
       }
-      const outcome = classifySearchRun('glob', run, all.length)
+      const outcome = classifySearchRun('glob', run, all.length, input.path)
       if (outcome.error !== undefined) throw outcome.error
       return { root, paths: all, ...outcome.incomplete !== undefined ? { incomplete: outcome.incomplete } : {} }
     },

@@ -16,7 +16,7 @@ import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, rm, rmdir, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -28,6 +28,7 @@ import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import * as ToolFsSearch from '@deepseek-ai/dsh-tool-fs-search'
 
 const testToolSignal = new AbortController().signal
+const PARTIAL_NOTE = '(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)'
 
 let dir: string
 let ctx: Context
@@ -259,9 +260,33 @@ describe('search tools over the real subprocess service + the packaged rg', () =
     })
 
     it('classifies a missing target as SEARCH_FAILED', async () => {
-      const result = await call('grep', { pattern: 'x', path: 'no-such-dir' })
+      const result = await call('grep', { pattern: 'x', path: 'no-such-dir' }, agent())
       expect(result.isError).toBe(true)
-      expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
+      expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_FAILED' } })
+      expect(text(result)).toContain('no-such-dir')
+    })
+
+    it.runIf(process.platform === 'win32')('keeps matches and identifies a broken junction in the search tree', async () => {
+      const target = join(dir, 'real-target')
+      const link = join(dir, 'broken-link')
+      await mkdir(target)
+      await symlink(target, link, 'junction')
+      try {
+        await rmdir(target)
+        const result = await call('grep', { pattern: 'alpha' }, agent())
+        expect(result.isError).toBe(false)
+        expect(result.value).toHaveProperty('incomplete', expect.stringContaining('broken-link'))
+        const output = text(result)
+        expect(output).toContain('Found 3 matches')
+        expect(output).toContain(join('src', 'alpha.ts'))
+        expect(output).toContain('notes.md')
+        expect(output).toContain('broken-link')
+        expect(output.endsWith(PARTIAL_NOTE)).toBe(true)
+        expect(output.split(PARTIAL_NOTE)).toHaveLength(2)
+      } finally {
+        // A broken junction can survive rm() with force. Remove the reparse point itself.
+        await rmdir(link)
+      }
     })
 
     it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
@@ -278,7 +303,7 @@ describe('search tools over the real subprocess service + the packaged rg', () =
           expect(result.value).toMatchObject({ matches: [{ path: 'readable.txt', lineNumber: 1 }] })
           const output = text(result)
           expect(output).toContain('readable.txt\nLine 1: needle in the readable file')
-          expect(output.endsWith('(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)')).toBe(true)
+          expect(output.endsWith(PARTIAL_NOTE)).toBe(true)
           expect(output).toContain('Permission denied')
         } finally {
           await chmod(unreadable, 0o644)

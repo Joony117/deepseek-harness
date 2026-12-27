@@ -82,7 +82,11 @@ Node deployments receive the `@vscode/ripgrep` platform package on supported mac
 
 ### Failures and recovery
 
-Search failures carry the package-owned codes `SEARCH_INVALID_PATTERN` (ripgrep rejected the regex or glob), `SEARCH_FAILED` (a failed launch, an inaccessible target that left no results, a signal kill, or malformed `--json` output), `SEARCH_RAW_OUTPUT_OVERFLOW` (raw output over the cap), and `SEARCH_ABORTED` (cooperative timeout or caller cancellation). A call targeting an execution host fails with `HOST_UNAVAILABLE` when no exec-host service is loaded, and with the service's `EXEC_HOST_*` code when the exec host cannot run the search. Exit 0 is success with results and exit 1 is a successful empty search. Exit 2 is a partial search: ripgrep reported an error for part of the search, so the results it still found are returned with its diagnostics for what it could not search; an exit 2 run that found no results is `SEARCH_FAILED`, because an empty result would otherwise read as a complete search of a target that does not exist or cannot be searched. Model argument mistakes throw `ToolArgsError` with `INVALID_ARGS`.
+Exit 0 returns results and exit 1 is a successful empty search. On exit 2, regex and glob parse errors take precedence and return `SEARCH_INVALID_PATTERN`. Both tools report `SEARCH_FAILED` if ripgrep found nothing, if a diagnostic names the explicit `path` verbatim (`rg: <path>: …`), or if stderr mixes per-path I/O errors with other diagnostics.
+
+Otherwise, exit 2 keeps the results found in readable paths and sets `incomplete` to the retained stderr excerpt. An empty excerpt gives `incomplete: ''` and the result still ends with the incomplete-result note. The tools can check only the retained tail of stderr, so truncation can hide earlier errors.
+
+A failed launch, a signal kill or malformed `--json` output also gives `SEARCH_FAILED`. Raw output over the cap gives `SEARCH_RAW_OUTPUT_OVERFLOW`. A cooperative timeout or caller cancellation gives `SEARCH_ABORTED`. A call targeting an execution host fails with `HOST_UNAVAILABLE` when no exec-host service is loaded, and with the service's `EXEC_HOST_*` code when the exec host cannot run the search. Model argument mistakes throw `ToolArgsError` with `INVALID_ARGS`.
 
 -----
 

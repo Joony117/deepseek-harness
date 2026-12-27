@@ -588,6 +588,8 @@ describe('workdir derivation and signal forwarding', () => {
 })
 
 describe('exit semantics and failure classification', () => {
+  const childError = 'rg: tree\\broken-link: The system cannot find the path specified. (os error 3)'
+
   it('exit 1 is a successful empty search', async () => {
     const { ctx, subprocess } = await setup()
     subprocess.handler = () => runResult('', { exitCode: 1 })
@@ -620,6 +622,39 @@ describe('exit semantics and failure classification', () => {
     const result = await call(ctx, 'grep', { pattern: 'x', path: 'missing.dir' })
     expect(result.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
     expect(text(result)).toContain('IO error')
+  })
+
+  describe.each([
+    { tool: 'grep', pattern: 'needle', stdout: `${matchLine('tree\\a.ts', 1, 'needle')}\n` },
+    { tool: 'glob', pattern: '*.ts', stdout: 'tree\\a.ts\n' },
+  ])('$tool with results on exit 2', ({ tool, pattern, stdout }) => {
+    it.each([
+      ['an unreadable explicit target', 'rg: tree: Access is denied. (os error 5)'],
+      ['a target error after a child error', `${childError}\r\nrg: tree: Access is denied. (os error 5)`],
+      ['a fatal error before a child error', `rg: unexpected argument '--bad' found\n${childError}`],
+      ['a syntax error after a child error', `${childError}\nrg: the literal "\\n" is not allowed in a regex`],
+    ] as const)('rejects %s', async (_reason, stderr) => {
+      const { ctx, subprocess } = await setup()
+      subprocess.handler = () => runResult(stdout, { exitCode: 2, stderr: { text: stderr } })
+      const result = await call(ctx, tool, { pattern, path: 'tree' })
+      expect(result.isError).toBe(true)
+      expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_FAILED' } })
+      expect(text(result)).toContain(stderr)
+      expect(text(result)).not.toContain(PARTIAL_NOTE)
+    })
+
+    it('retains a truncated tail of child I/O errors and ends with one note', async () => {
+      const { ctx, subprocess } = await setup()
+      const stderr = `denied. (os error 5)\r\n${childError}\r\n`
+      subprocess.handler = () => runResult(stdout, { exitCode: 2, stderr: { text: stderr, lossy: true } })
+      const result = await call(ctx, tool, { pattern, path: 'tree' })
+      expect(result.isError).toBe(false)
+      const incomplete = `${stderr.trim()} [stderr truncated]`
+      expect(result.value).toMatchObject({ incomplete })
+      const output = text(result)
+      expect(output.endsWith(`${incomplete}\n\n${PARTIAL_NOTE}`)).toBe(true)
+      expect(output.split(PARTIAL_NOTE)).toHaveLength(2)
+    })
   })
 
   it('keeps grep matches when ripgrep exits 2 for paths it could not search', async () => {
@@ -684,19 +719,19 @@ describe('exit semantics and failure classification', () => {
     expect(output).toContain('rg: ./locked: Permission denied (os error 13)')
   })
 
-  it('keeps the partial-result note when a glob result is capped and spilled', async () => {
-    const { ctx, subprocess } = await setup({ config: { globMaxResults: 1 }, spill: true })
-    subprocess.handler = () => runResult('a.ts\nsub/b.ts\n', {
-      exitCode: 2,
-      stderr: { text: 'rg: ./locked: Permission denied (os error 13)' },
-    })
-    const result = await call(ctx, 'glob', { pattern: '*.ts' }, { agent: agent('/w') })
+  it('keeps Windows child errors when a glob result is capped and spilled', async () => {
+    const { ctx, subprocess, spill } = await setup({ config: { globMaxResults: 1 }, spill: true })
+    const paths = ['tree\\a.ts', 'tree\\sub\\b.ts']
+    const incomplete = `${childError}\r\nrg: tree\\locked: Access is denied. (os error 5)`
+    subprocess.handler = () => runResult(paths.join('\n'), { exitCode: 2, stderr: { text: incomplete } })
+    const result = await call(ctx, 'glob', { pattern: '*.ts', path: 'tree' }, { agent: agent('/w') })
     expect(result.isError).toBe(false)
-    expect(result.value).toEqual({ root: '.', paths: ['a.ts', 'sub/b.ts'], incomplete: 'rg: ./locked: Permission denied (os error 13)' })
+    expect(result.value).toEqual({ root: 'tree', paths, incomplete })
+    expect(spill?.saves[0]?.content).toBe(paths.join('\n'))
     const output = text(result)
     expect(output).toContain('Full sorted result stored at:')
-    expect(output).toContain('rg: ./locked: Permission denied (os error 13)')
-    expect(output.endsWith(PARTIAL_NOTE)).toBe(true)
+    expect(output.endsWith(`${incomplete}\n\n${PARTIAL_NOTE}`)).toBe(true)
+    expect(output.split(PARTIAL_NOTE)).toHaveLength(2)
   })
 
   it('keeps an exit 2 search with no results a failure instead of reporting no matches', async () => {
@@ -742,7 +777,7 @@ describe('exit semantics and failure classification', () => {
     const { ctx, subprocess } = await setup()
     subprocess.handler = () => runResult(`${matchLine('a.ts', 1, 'one')}\n`, {
       exitCode: 2,
-      stderr: { text: 'rg: regex parse error:\n    (\nerror: unclosed group' },
+      stderr: { text: `${childError}\nrg: regex parse error:\n    (\nerror: unclosed group` },
     })
     const result = await call(ctx, 'grep', { pattern: '(' })
     expect(result.isError).toBe(true)

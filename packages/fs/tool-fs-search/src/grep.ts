@@ -347,7 +347,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
         }
         all.push(match)
       }
-      const outcome = classifySearchRun('grep', run, all.length)
+      const outcome = classifySearchRun('grep', run, all.length, input.path)
       if (outcome.error !== undefined) throw outcome.error
       return { matches: all, ...outcome.incomplete !== undefined ? { incomplete: outcome.incomplete } : {} }
     },
