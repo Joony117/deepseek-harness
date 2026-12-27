@@ -66,7 +66,7 @@ const DEFAULT_WATCH_MAX_PROJECTS = 128
 export const name = 'skill-filesystem'
 export const inject = ['skills']
 
-/** Local filesystem skill provider configuration. */
+/** Filesystem skill provider configuration for local and execution-host roots. */
 export interface Config {
   /** Unique provider name. Defaults to `filesystem`. */
   providerName?: string
@@ -92,8 +92,11 @@ export interface Config {
   watchFollowSymlinks?: boolean
   /** Bundled skill root; defaults to `$DSH_BUNDLED_SKILL_DIR` when default roots are included, otherwise mounts none. */
   bundledSkillDir?: string
+  /** Exact frontmatter names this provider omits from discovery and loading across all roots. Defaults to none. */
+  excludeSkills?: string[]
 }
 
+/** Validate filesystem skill provider settings and apply their defaults. */
 export const Config: Schema<Config> = z.object({
   providerName: z.string().min(1).default('filesystem'),
   includeDefaultRoots: z.boolean().default(true),
@@ -107,6 +110,7 @@ export const Config: Schema<Config> = z.object({
   watchMaxProjects: z.number().default(DEFAULT_WATCH_MAX_PROJECTS),
   watchFollowSymlinks: z.boolean().default(true),
   bundledSkillDir: z.string(),
+  excludeSkills: z.array(z.string().min(1).required()).default([]),
 })
 
 interface SkillRoot {
@@ -170,6 +174,7 @@ export class FileSystemSkillProvider implements SkillProvider {
   private readonly dshHome: string
   private readonly agentsHome: string
   private readonly customSkillDirs: string[]
+  private readonly excludeSkills: ReadonlySet<string>
   private readonly watchManager: SkillWatchManager
   private readonly bundledSkillDir: string | undefined
   private readonly localFiles: SkillDiscoveryFiles = createLocalDiscoveryFiles()
@@ -190,6 +195,7 @@ export class FileSystemSkillProvider implements SkillProvider {
     this.dshHome = resolveDshHome(config.dshHome)
     this.agentsHome = resolveAgentsHome(config.agentsHome)
     this.customSkillDirs = (config.customSkillDirs ?? []).map(root => resolve(root))
+    this.excludeSkills = new Set(config.excludeSkills ?? [])
     this.watchManager = new SkillWatchManager(ctx, control.invalidate, resolveWatchConfig(config))
     control.signal.addEventListener('abort', () => { void this.dispose() }, { once: true })
     // The environment bundled root is a default root: an isolated provider
@@ -210,7 +216,7 @@ export class FileSystemSkillProvider implements SkillProvider {
   }
 
   /**
-   * Discover local skill summaries for a cwd-sensitive workspace.
+   * Discover skill summaries across the selected roots, omitting excluded frontmatter names.
    * @param options - lookup options; `cwd` selects the project roots to scan, in `host` when it names one.
    * @returns candidates from readable roots with stable ranks. Failed roots are
    *   logged and omitted; root or watcher failures make the observation incomplete.
@@ -244,7 +250,7 @@ export class FileSystemSkillProvider implements SkillProvider {
       options.signal?.throwIfAborted()
       const scanned = await scanSkillRoots({ roots: group }, this.hostDiscoveryHost(trustedHost, options.signal))
       options.signal?.throwIfAborted()
-      const collected = collectDiscoveredCandidates(scanned.roots, undefined, this.ctx, this.name)
+      const collected = collectDiscoveredCandidates(scanned.roots, undefined, this.ctx, this.name, this.excludeSkills)
       if (!collected.complete) complete = false
       candidates.push(...collected.candidates)
     }
@@ -252,16 +258,18 @@ export class FileSystemSkillProvider implements SkillProvider {
   }
 
   /**
-   * Load a complete local skill body from the candidate's file locator.
+   * Load a complete skill body from the candidate's file locator.
    * @param candidate - the winning candidate returned by this provider.
    * @param options - lookup options whose signal cancels filesystem reads.
-   * @returns the full local skill, or `undefined` if the file disappeared.
+   * @returns the full skill, or `undefined` if the file is missing or invalid, or either the candidate name
+   *   or the current frontmatter name is excluded.
    */
   async get(candidate: SkillCandidate, options: SkillLookupOptions): Promise<SkillDefinition | undefined> {
+    if (this.excludeSkills.has(candidate.name)) return undefined
     const locator = candidate.locator as LocalLocator
     const files = this.files(candidate.source === 'bundled', locator.host)
     const parsed = await parseSkillFile(locator.path, this.ctx, files, options.signal)
-    if (parsed === undefined) return undefined
+    if (parsed === undefined || this.excludeSkills.has(parsed.name)) return undefined
     return {
       name: parsed.name,
       description: parsed.description,
@@ -341,7 +349,7 @@ export class FileSystemSkillProvider implements SkillProvider {
       return { candidates: [], complete: false }
     }
     signal?.throwIfAborted()
-    return collectDiscoveredCandidates(result.roots, host, this.ctx, this.name)
+    return collectDiscoveredCandidates(result.roots, host, this.ctx, this.name, this.excludeSkills)
   }
 
   private logSkippedExecHostFallbackRoots(cwd: string, host: string, message: string): void {
@@ -891,6 +899,7 @@ function collectDiscoveredCandidates(
   host: string | undefined,
   ctx: Context,
   provider: string,
+  excludeSkills: ReadonlySet<string>,
 ): { candidates: SkillCandidate[]; complete: boolean } {
   let complete = true
   const candidates: SkillCandidate[] = []
@@ -908,7 +917,7 @@ function collectDiscoveredCandidates(
         continue
       }
       const parsed = parseSkillContent({ path: entry.resolvedPath, content: entry.content }, entry.locatorPath, ctx)
-      if (parsed === undefined) continue
+      if (parsed === undefined || excludeSkills.has(parsed.name)) continue
       candidates.push(buildSkillCandidate(
         parsed,
         { path: entry.locatorPath, directory: entry.directory, ...place },

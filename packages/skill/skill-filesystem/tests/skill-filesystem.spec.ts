@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { PassThrough } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
+import ExecHostRegistry from '@deepseek-ai/dsh-exec-host'
+import { serveConnection } from '@deepseek-ai/dsh-exec-host/src/daemon.ts'
 import SkillRegistry from '@deepseek-ai/dsh-skill'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { FileSystem, FsError, type FsVersion, type FsDirEntry, type FsEditOutcome, type FsEditRequest, type FsInfo, type FsPathInfo, type FsTarget, type FsWriteOutcome } from '@deepseek-ai/dsh-fs'
@@ -183,6 +186,17 @@ describe('dsh-skill-filesystem plugin exports', () => {
     expect(SkillFileSystem.name).toBe('skill-filesystem')
     expect(SkillFileSystem.inject).toEqual(['skills'])
   })
+
+  it('defaults excludeSkills to an empty list and requires nonempty string entries', async () => {
+    expect(SkillFileSystem.Config({}).excludeSkills).toEqual([])
+    expect(SkillFileSystem.Config({ excludeSkills: [] }).excludeSkills).toEqual([])
+    const names = ['private-skill', 'private-skill', 'OTHER']
+    expect(SkillFileSystem.Config({ excludeSkills: names }).excludeSkills).toEqual(names)
+    for (const excludeSkills of ['private-skill', ['valid', ''], [42], [null]]) {
+      const result = await SkillFileSystem.Config['~standard'].validate({ excludeSkills })
+      expect(result.issues).toBeDefined()
+    }
+  })
 })
 
 describe('FileSystemSkillProvider', () => {
@@ -222,6 +236,141 @@ describe('FileSystemSkillProvider', () => {
     await writeSkill(join(noGit, '.dsh/skills'), 'fallback-root', 'Fallback root')
     expect((await ctx.skills.list({ cwd: noGit })).map(skill => skill.name)).toContain('fallback-root')
   })
+
+  it('excludes every local copy by exact frontmatter name while preserving priority and other providers', async () => {
+    const home = await tempDir('skill-exclusions')
+    const cwd = join(home, 'project')
+    const project = join(cwd, '.dsh/skills')
+    const custom = join(home, 'custom')
+    const bundled = join(home, 'bundled')
+    await mkdir(join(cwd, '.git'), { recursive: true })
+    const roots = [
+      project, join(cwd, '.agents/skills'), custom, join(home, '.dsh/skills'), join(home, '.agents/skills'), bundled,
+    ]
+    for (const root of roots) await writeSkill(root, 'hidden', 'Excluded copy')
+    await rename(join(custom, 'hidden'), join(custom, 'alias'))
+    await writeFlatSkill(custom, 'visible', 'Allowed despite the filename')
+    await rename(join(custom, 'visible.md'), join(custom, 'hidden.md'))
+    await writeFlatSkill(project, 'hidden-flat', 'Excluded flat file')
+    await rename(join(project, 'hidden-flat.md'), join(project, 'other.md'))
+    await writeSkill(project, 'shared', 'Project wins')
+    await writeSkill(bundled, 'shared', 'Bundled copy')
+    await writeSkill(bundled, 'bundled-only', 'Bundled skill')
+
+    const ctx = await setupLocal(home, {
+      customSkillDirs: [custom, custom],
+      bundledSkillDir: bundled,
+      excludeSkills: ['hidden', 'hidden-flat', 'hidden', 'VISIBLE', 'vis*', ' visible '],
+    })
+    onTestFinished(() => ctx.fiber.dispose())
+    expect(await ctx.skills.snapshot({ cwd })).toMatchObject({
+      complete: true,
+      skills: [
+        { name: 'bundled-only', source: 'bundled' },
+        { name: 'shared', source: 'project-dsh' },
+        { name: 'visible', source: 'custom' },
+      ],
+    })
+    expect((await ctx.skills.get('visible', { cwd }))?.content).toBe('Flat body.')
+    expect(await ctx.skills.get('hidden', { cwd })).toBeUndefined()
+    expect(await ctx.skills.get('hidden-flat', { cwd })).toBeUndefined()
+    ctx.skills.register({ name: 'hidden', description: 'Runtime skill', source: 'runtime', content: 'Runtime body.' })
+    expect((await ctx.skills.get('hidden', { cwd }))?.content).toBe('Runtime body.')
+  })
+
+  it('rejects excluded candidates before file access and checks the current name on a stale locator', async () => {
+    const root = await tempDir('skill-stale-locator')
+    await writeSkill(root, 'visible', 'Initially visible')
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(TestFileSystem)
+    const invalidate = vi.fn()
+    const provider = new SkillFileSystem.FileSystemSkillProvider(ctx, {
+      invalidate, signal: new AbortController().signal,
+    }, { includeDefaultRoots: false, customSkillDirs: [root], watch: false, excludeSkills: ['hidden'] })
+    onTestFinished(() => provider.dispose())
+    const listed = await provider.list({})
+    expect(listed).toMatchObject([{ name: 'visible' }])
+    const candidate = (Array.isArray(listed) ? listed : listed.candidates)[0]!
+    const resolve = vi.spyOn(ctx.fs, 'resolve')
+    onTestFinished(() => { resolve.mockRestore() })
+    expect(await provider.get({ ...candidate, name: 'hidden' }, {})).toBeUndefined()
+    expect(resolve).toHaveBeenCalledTimes(0)
+    expect((await provider.get(candidate, {}))?.content).toBe('Use the skill.')
+    expect(resolve).toHaveBeenCalledTimes(1)
+
+    const path = join(root, 'visible/SKILL.md')
+    await writeFile(path, '---\nname: hidden\ndescription: Renamed skill\n---\n\nHidden body.\n')
+    expect(await provider.get(candidate, {})).toBeUndefined()
+    provider.observeHostMutation(path)
+    expect(invalidate).toHaveBeenCalledOnce()
+    expect(await provider.list({})).toEqual([])
+  })
+
+  it('filters execution-host project and home roots and rechecks edits on the selected host', async () => {
+    const home = await tempDir('skill-host-exclusions')
+    const cwd = join(home, 'project')
+    const remoteHome = join(home, 'remote-home')
+    const custom = join(home, 'custom')
+    const bundled = join(home, 'bundled')
+    await mkdir(join(cwd, '.git'), { recursive: true })
+    for (const base of [cwd, remoteHome]) {
+      await writeSkill(join(base, '.dsh/skills'), 'hidden', 'Excluded directory skill')
+      await writeFlatSkill(join(base, '.agents/skills'), 'hidden', 'Excluded flat skill')
+    }
+    await writeSkill(join(cwd, '.agents/skills'), 'remote', 'Remote project skill')
+    await writeSkill(join(remoteHome, '.dsh/skills'), 'installed', 'Remote home skill')
+    for (const root of [custom, bundled]) await writeSkill(root, 'hidden', 'Excluded local copy')
+    await writeSkill(custom, 'local', 'Local custom skill')
+    await writeSkill(bundled, 'bundled', 'Local bundled skill')
+
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(ExecHostRegistry, {
+      maxFrameBytes: 64 * 1024, maxMessageBytes: 1024 * 1024, maxPending: 8,
+      cancelGraceMs: 2000, killGraceMs: 500, connectTimeoutMs: 10_000,
+    })
+    const registry = ctx.get('execHosts')!
+    ctx.effect(() => registry.register({ handle: registry.handle('build'), displayName: 'Build host' }, {
+      async open() {
+        const toDaemon = new PassThrough()
+        const toHost = new PassThrough()
+        const ended = serveConnection({ input: toDaemon, output: toHost, mechanisms: ['transport'], authTimeoutMs: 5000 })
+        return { input: toHost, output: toDaemon, security: { kind: 'authenticated-transport' }, ended, close: () => { toDaemon.end() } }
+      },
+    }))
+    const capabilities = registry.capabilities.bind(registry)
+    const handshake = vi.spyOn(registry, 'capabilities').mockImplementation(async (handle, options) => ({
+      ...await capabilities(handle, options), home: remoteHome,
+    }))
+    onTestFinished(() => { handshake.mockRestore() })
+    const provider = new SkillFileSystem.FileSystemSkillProvider(ctx, {
+      invalidate: vi.fn(), signal: new AbortController().signal,
+    }, {
+      dshHome: join(home, '.dsh'), agentsHome: join(home, '.agents'), watch: false,
+      customSkillDirs: [custom], bundledSkillDir: bundled, excludeSkills: ['hidden'],
+    })
+    onTestFinished(() => provider.dispose())
+
+    const lookup = { cwd, host: 'build' }
+    expect(await provider.list(lookup)).toMatchObject([
+      { name: 'remote', rank: 200, resourceBase: { host: 'build' } },
+      { name: 'local', rank: 300 },
+      { name: 'bundled', rank: 600 },
+    ])
+    const onlyHost = { ...lookup, hostIsOnlyMachine: true }
+    const listed = await provider.list(onlyHost)
+    expect(listed).toMatchObject([
+      { name: 'remote', rank: 200, resourceBase: { host: 'build' } },
+      { name: 'installed', rank: 400, resourceBase: { host: 'build' } },
+    ])
+    const candidate = (Array.isArray(listed) ? listed : listed.candidates)[0]!
+    expect((await provider.get(candidate, onlyHost))?.content).toBe('Use the skill.')
+    const path = join(cwd, '.agents/skills/remote/SKILL.md')
+    await writeFile(path, '---\nname: hidden\ndescription: Renamed skill\n---\n\nHidden body.\n')
+    expect(await provider.get(candidate, onlyHost)).toBeUndefined()
+    expect(await provider.list(onlyHost)).toMatchObject([{ name: 'installed' }])
+  }, 30_000)
 
   it('reports an unreadable trusted-host skill file as SKILL_READ_FAILED', async () => {
     const home = await tempDir('skill-unreadable-home')
