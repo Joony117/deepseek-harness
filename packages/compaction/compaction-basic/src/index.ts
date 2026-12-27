@@ -26,6 +26,7 @@ import type {} from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import { answeredRouteProjectionDefinition } from './answered-route.ts'
 import type { AnsweredRoute } from './answered-route.ts'
 import {
+  routeKey,
   resolveCompactSpec,
   resolveConfig,
   resolveQuoteTokens,
@@ -33,6 +34,7 @@ import {
   TargetPressureConfigError,
 } from './config.ts'
 import {
+  advanceCompactionLock,
   assertNoActiveCompaction,
   compactSurfaceRegion,
   selectCompactableRange,
@@ -69,15 +71,12 @@ const automaticState = {
       case 'turn/end':
         return { ...state, turn: null }
       case 'session/end-seed':
-        return { ...state, active: null, overlap: false }
       case 'compaction/start':
-        // Overlapping starts violate the single-owner lock. Only the next seed can release it safely.
-        return { ...state, active: event.data.compactionId, overlap: state.active !== null }
       case 'compaction/end':
         return {
           ...state,
-          active: !state.overlap && event.data.compactionId === state.active ? null : state.active,
-          lastFailure: event.data.error === undefined ? state.lastFailure : event.seq,
+          ...advanceCompactionLock(state, event),
+          lastFailure: event.type === 'compaction/end' && event.data.error !== undefined ? event.seq : state.lastFailure,
         }
       default:
         // Other session events do not affect turn ownership or compaction markers.
@@ -158,6 +157,8 @@ function conversationTarget(
 interface AppendOnlyPressure {
   readonly spec: ResolvedCompactSpec
   readonly measurement: TokenMeasurement
+  readonly contextOnlySeqs: readonly SessionSeq[]
+  readonly replay: boolean
 }
 
 /** Only the opening marker may have been appended since the pressure measurement. */
@@ -165,7 +166,7 @@ function appendOnlyInput(
   input: SummarizationInput,
   session: Session,
   target: SummaryRoute,
-  { spec, measurement }: AppendOnlyPressure,
+  { spec, measurement, contextOnlySeqs }: AppendOnlyPressure,
 ): SummarizationInput {
   if (session.seq !== measurement.logRevision + 1
     || target.provider !== spec.target.provider || target.model !== spec.target.model
@@ -176,8 +177,18 @@ function appendOnlyInput(
   if (answered === null || answered.end !== session.surface.nodes.at(-1)) return input
   const surface = session.deriveMessages()
   const retained = surface.length - input.messages.length
-  if (retained <= 0 || surface.at(-1)?.role !== 'assistant'
+  if (retained <= 0 || retained !== contextOnlySeqs.length || surface.at(-1)?.role !== 'assistant'
     || input.messages.some((message, index) => message !== surface[index])) return input
+
+  // A dropped developer update, suppressed reply, merged user run or split tool
+  // image would make the last-N instruction point into the replacement range.
+  const boundary = input.messages.length - 1
+  for (let index = boundary; index < surface.length; index++) {
+    const message = surface[index]
+    const expected = (index - boundary) % 2 === 0 ? 'assistant' : 'user'
+    if (message?.role !== expected || !message.content.some(block => block.type === 'text' && block.text.trim())
+      || message.content.some(block => block.type !== 'text')) return input
+  }
 
   // The suffix is exactly the messages after the shadowed range at compaction/start.
   // The directive joins this user turn, leaving every original message intact.
@@ -193,7 +204,7 @@ function appendOnlyInput(
   const inputTokens = Math.max(measurement.totalTokens, surfaceTokens) + estimateContent(scope.content) + ROLE_OVERHEAD
   const cap = fittedOutputCap(spec.maxTokens, spec.contextWindow, inputTokens + summaryReservationTokens())
   if (cap < spec.minSummaryTokens) return input
-  return { ...input, messages: [...surface, scope], inputTokens }
+  return { ...input, messages: [...surface, scope], inputTokens, contextOnlySeqs }
 }
 
 /** Schemas of the policy fields shared by the default policy and exact model overrides. */
@@ -382,11 +393,25 @@ export class BasicCompactionEngine extends CompactionEngine {
         && reason.failure.code === CONTEXT_WINDOW_EXCEEDED_CODE
       if ((!cut && !overflowed) || signal.aborted) return next()
       this.overflowAgents.set(agent.session, agent)
-      const target = routedTarget(agent.session)
-      if (target === undefined) return next()
-      const policy = resolveTargetPolicy(this.config, target)
       const retries = this.overflowRetries.get(agent) ?? 0
-      if (retries >= policy.maxOverflowRetries) return next()
+      const preflight = agent.session.seq
+      let eligible: boolean
+      try {
+        const target = routedTarget(agent.session)
+        eligible = target !== undefined && retries < resolveTargetPolicy(this.config, target).maxOverflowRetries
+        if (eligible && cut) {
+          const measurement = this.ctx.tokenMeter.measure(agent.session)
+          eligible = selectCompactableRange(agent.session, measurement, 0, false) !== null
+        }
+      } catch (error: unknown) {
+        await this.recordAutomaticFailure(agent.session, preflight, 'context overflow recovery', error, signal)
+        if (!cancelled(error, signal)) {
+          this.report('warn', `context-overflow preflight failed: ${errorChain(error)}; preserving the original finish`)
+        }
+        return next()
+      }
+
+      if (!eligible || signal.aborted) return next()
 
       // Resolves whether the compaction replaced the surface the retry is built from.
       const recover = async (): Promise<boolean> => {
@@ -422,9 +447,6 @@ export class BasicCompactionEngine extends CompactionEngine {
       }
 
       if (cut) {
-        if (selectCompactableRange(agent.session, this.ctx.tokenMeter.measure(agent.session), 0, false) === null) {
-          return next()
-        }
         // A reply cut at a lowered output cap is sent again once, whether or not the compaction succeeds.
         this.overflowRetries.set(agent, retries + 1)
         return { kind: 'retry', beforeResend: async () => { await recover() } }
@@ -436,9 +458,9 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /**
-   * Summarize the replayed conversation region through a direct one-shot
-   * `ctx.llm.stream()` call whose prefix reuses the conversation's own system
-   * prompt, tools, and messages so the provider's KV cache is not invalidated.
+   * Summarize with the conversation's system prompt, tools and selected messages.
+   * All routes and input revisions share one retry for a visible checkpoint.
+   * An expanded request rejected for size or images can retry the region alone.
    * Without a configured summary target the call goes to the route recorded
    * on the latest assistant message, then the latest request header, then the
    * agent options. When that route fails for a reason other than the request's
@@ -464,13 +486,16 @@ export class BasicCompactionEngine extends CompactionEngine {
     try {
       if (pressure !== undefined && target !== undefined) {
         const expanded = appendOnlyInput(input, agent.session, target, pressure)
+        if (pressure.replay && expanded === input) {
+          throw new LlmError('Recorded compaction context no longer matches the eligible messages', 'INVALID_REPLAY_STATE')
+        }
         if (expanded !== input) {
           try {
             return await summarizeWithLlm(this.ctx, config, expanded, agent, target, signal)
           } catch (error: unknown) {
             signal?.throwIfAborted()
             // A concurrent edit must pass the region's stability check before any more calls.
-            if (agent.session.seq !== pressure.measurement.logRevision + 1) throw error
+            if (pressure.replay || agent.session.seq !== pressure.measurement.logRevision + 1) throw error
             // Retry the selected region before asking it to omit, shorten or offload any input.
             const offload = error instanceof LlmError && error.code === IMAGE_OFFLOAD_REQUIRED_CODE
             if (!isSummarySizeFailure(error) && !offload) throw error
@@ -479,7 +504,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       }
       return await summarizeWithLlm(this.ctx, config, input, agent, target, signal)
     } catch (error: unknown) {
-      if (cancelled(error, signal) || target === undefined
+      if (pressure?.replay || cancelled(error, signal) || target === undefined
         || config.summarizationProvider.length > 0 || isSummaryInputFailure(error)) throw error
       const selected = completeRoute(agent.model.current())
       if (selected === undefined
@@ -541,7 +566,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     header: EpochHeader,
     signal: AbortSignal,
   ): Promise<CompactionResult | null> {
-    const target = `${header.config.provider}/${header.config.model}`
+    const target = routeKey(header.config)
     const recorded = this.pressureFailures.get(agent)
     const failures = recorded?.target === target ? recorded.count : 0
     const maxFailures = resolveTargetPolicy(this.config, header.config).maxPressureFailures
@@ -583,11 +608,10 @@ export class BasicCompactionEngine extends CompactionEngine {
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
     signal.throwIfAborted()
     assertNoActiveCompaction(agent.session, 'automatic pressure compaction')
-    const targetKey = `${target.provider}/${target.model}`
     if (info.context === undefined) {
       throw new TargetPressureConfigError(
-        targetKey,
-        `compaction-basic: no context capacity for ${targetKey}; `
+        routeKey(target),
+        `compaction-basic: no context capacity for ${target.provider}/${target.model}; `
         + 'configure contextWindow on that adapter model',
       )
     }
@@ -606,9 +630,22 @@ export class BasicCompactionEngine extends CompactionEngine {
         + `(${measurement.totalTokens} estimated tokens >= threshold ${spec.thresholdTokens})`,
       )
     }
-    const expand = !requireBelowThreshold && spec.retainTokens > 0 && (spec.appendOnly || info.promptCache === 'append-only')
+    let pressure: AppendOnlyPressure | undefined
+    if (!requireBelowThreshold) {
+      const recorded = this.ctx.waterfall('compaction/summary-context', agent.session.id, () => undefined)
+      const eligible = spec.retainTokens > 0 && (spec.appendOnly || info.promptCache === 'append-only')
+      if (recorded === undefined ? eligible : recorded.length > 0) {
+        const nodes = agent.session.surface.nodes
+        const contextOnlySeqs = nodes.slice(nodes.indexOf(range.end) + 1)
+        if (recorded !== undefined && (recorded.length !== contextOnlySeqs.length
+          || recorded.some((seq, index) => seq !== contextOnlySeqs[index]))) {
+          throw new LlmError('Recorded compaction context differs from the retained suffix', 'INVALID_REPLAY_STATE')
+        }
+        pressure = { spec, measurement, contextOnlySeqs, replay: recorded !== undefined }
+      }
+    }
     const result = await compactSurfaceRegion(
-      this.regionDependencies(expand ? { spec, measurement } : undefined),
+      this.regionDependencies(pressure),
       agent.session,
       range.start,
       range.end,

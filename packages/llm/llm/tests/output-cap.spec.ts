@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import LlmRuntime, { createMessage, createSystemMessage, createUserMessage, LlmAdapter } from '../src/index.ts'
-import type { FinishReason, GenerateOptions, LlmResolvedModelInfo, StreamChunk } from '../src/index.ts'
+import LlmRuntime, { CONTEXT_WINDOW_EXCEEDED_CODE, createMessage, createSystemMessage, createUserMessage, LlmAdapter } from '../src/index.ts'
+import type { FinishReason, GenerateOptions, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '../src/index.ts'
 import { estimateRequestInputTokens, fitOutputCap, fittedRequestCap } from '../src/output-cap.ts'
 
 describe('fittedRequestCap', () => {
@@ -13,8 +13,8 @@ describe('fittedRequestCap', () => {
     { name: 'keeps the configured cap when room minus margin fits', maxTokens: 256_000, contextWindow: 1_000_000, inputTokens: 600_000, cap: 256_000 },
     { name: 'holds back the 32,768-token margin ceiling for large rooms', maxTokens: 256_000, contextWindow: 1_000_000, inputTokens: 800_000, cap: 167_232 },
     { name: 'holds back a quarter of smaller rooms', maxTokens: 64_000, contextWindow: 100_000, inputTokens: 80_000, cap: 15_000 },
-    { name: 'floors at 1,024 tokens when room is tight or negative', maxTokens: 64_000, contextWindow: 100_000, inputTokens: 105_000, cap: 1_024 },
-    { name: 'keeps a configured cap below 1,024 unchanged', maxTokens: 512, contextWindow: 100_000, inputTokens: 99_900, cap: 512 },
+    { name: 'uses the floor when it fits exactly', maxTokens: 64_000, contextWindow: 100_000, inputTokens: 98_976, cap: 1_024 },
+    { name: 'keeps a configured cap below 1,024 when it fits', maxTokens: 512, contextWindow: 100_000, inputTokens: 99_488, cap: 512 },
   ])('$name', ({ maxTokens, contextWindow, inputTokens, cap }) => {
     expect(fittedRequestCap(maxTokens, contextWindow, inputTokens)).toBe(cap)
   })
@@ -67,6 +67,29 @@ describe('estimateRequestInputTokens', () => {
       .toBe(Math.ceil(JSON.stringify({ type: 'image', attachment }).length / 4) + 4 + 4)
   })
 
+  it('counts repeated images and offloaded handles in request order', () => {
+    const attachment = {
+      attachmentId: brandString<AttachmentId>(`sha256:${'a'.repeat(64)}`),
+      mediaType: 'image/png', bytes: 75_000, width: 1_024, height: 768,
+    } as const
+    const image = { type: 'image', attachment } as const
+    const content = [image, { ...image, offloaded: true as const }, image]
+    const messages = [createUserMessage({ content, source: { kind: 'user' } })]
+    const input = estimateRequestInputTokens({ messages }, {
+      priceImages(images) {
+        expect(images).toEqual(content)
+        return images.map(block => ({ text: 'name', visualTokens: block.offloaded ? 0 : 1_372 }))
+      },
+    })
+    expect(input).toBe(4 + 3 * 5 + 2 * 1_372)
+    expect(() => estimateRequestInputTokens({ messages }, { priceImages: () => [] })).toThrow(/3 image prices/)
+    for (const visualTokens of [-1, Number.NaN]) {
+      expect(() => estimateRequestInputTokens({ messages }, {
+        priceImages: images => images.map(() => ({ visualTokens, text: '' })),
+      })).toThrow(/Invalid image price/)
+    }
+  })
+
   it('prices a block outside text, reasoning, tool calls, and images by its JSON length', () => {
     const block = { type: 'tool-removal', toolName: 'read' } as const
     const json = Math.ceil(JSON.stringify(block).length / 4)
@@ -77,16 +100,16 @@ describe('estimateRequestInputTokens', () => {
   })
 })
 
-/** Finishes every reply with one reason on a route with a 10,000-token context window. */
+/** Finishes every dispatched reply with the supplied reason. */
 class FinishingAdapter extends LlmAdapter {
   readonly sentCaps: (number | undefined)[] = []
 
-  constructor(private readonly reason: FinishReason) {
+  constructor(private readonly reason: FinishReason, private readonly contextWindow: number) {
     super()
   }
 
   override resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: 10_000 } })
+    return Promise.resolve({ provider, id: model, name: model, context: { contextWindow: this.contextWindow } })
   }
 
   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
@@ -100,15 +123,17 @@ describe('LlmRuntime output cap', () => {
   async function finish(
     reason: FinishReason,
     inputTokens: number,
+    contextWindow = 10_000,
+    maxTokens = 4_000,
   ): Promise<{ adapter: FinishingAdapter; reason: FinishReason | undefined }> {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
-    const adapter = new FinishingAdapter(reason)
+    const adapter = new FinishingAdapter(reason, contextWindow)
     ctx.llm.registerAdapter(['fitted'], adapter)
     try {
       let finished: FinishReason | undefined
       const messages = [createUserMessage({ content: [{ type: 'text', text: 'a'.repeat(inputTokens * 4) }], source: { kind: 'user' } })]
-      for await (const chunk of ctx.llm.stream({ provider: 'fitted', model: 'fitted', messages, maxTokens: 4_000 })) {
+      for await (const chunk of ctx.llm.stream({ provider: 'fitted', model: 'fitted', messages, maxTokens })) {
         if (chunk.type === 'finish') finished = chunk.reason
       }
       return { adapter, reason: finished }
@@ -116,6 +141,60 @@ describe('LlmRuntime output cap', () => {
       await ctx.fiber.dispose()
     }
   }
+
+  it.each([204_800, 262_144])('rejects an unfittable minimum before dispatch in a %i-token window', async (window) => {
+    for (const [room, configured] of [[-1, 49_152], [0, 49_152], [512, 49_152], [1_023, 49_152], [511, 512]] as const) {
+      const { adapter, reason } = await finish({ kind: 'stop' }, window - room - 8, window, configured)
+      expect(adapter.sentCaps).toEqual([])
+      expect(reason).toMatchObject({ kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE } })
+    }
+    for (const [room, configured] of [[1_024, 49_152], [512, 512]] as const) {
+      const { adapter, reason } = await finish({ kind: 'stop' }, window - room - 8, window, configured)
+      expect(adapter.sentCaps).toEqual([room])
+      expect(reason).toEqual({ kind: 'stop' })
+    }
+  })
+
+  it('uses the image price captured with a prepared route at the final dispatch boundary', async () => {
+    class PricedAdapter extends FinishingAdapter {
+      visualTokens = 1_372
+
+      override async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {
+        const visualTokens = this.visualTokens
+        return {
+          ...await super.prepareCall(provider, model),
+          imageRequestPricing: () => ({ priceImages: images => images.map(() => ({ visualTokens, text: 'name' })) }),
+        }
+      }
+    }
+
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    // One role, the handle and the image leave exactly 512 tokens.
+    const adapter = new PricedAdapter({ kind: 'stop' }, 4 + 5 + 1_372 + 512)
+    ctx.llm.registerAdapter(['fitted'], adapter)
+    try {
+      const call = await ctx.llm.prepareCall({ provider: 'fitted', model: 'vision', maxTokens: 1_500 })
+      adapter.visualTokens = 0
+      const messages = [createUserMessage({
+        source: { kind: 'user' },
+        content: [{
+          type: 'image', attachment: {
+            attachmentId: brandString<AttachmentId>(`sha256:${'a'.repeat(64)}`),
+            mediaType: 'image/png', bytes: 75_000, width: 1_024, height: 768,
+          },
+        }],
+      })]
+      const chunks: StreamChunk[] = []
+      for await (const chunk of call.stream({ ...call.config, messages })) chunks.push(chunk)
+      expect(chunks).toMatchObject([{ type: 'finish', reason: {
+        kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE },
+      } }])
+      expect(adapter.sentCaps).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 
   it('reports the lowered cap on a reply cut at it', async () => {
     const { adapter, reason } = await finish({ kind: 'max-tokens' }, 8_000)

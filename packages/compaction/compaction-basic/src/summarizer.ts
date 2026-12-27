@@ -13,7 +13,8 @@ import type {
   ContentBlock, GenerateOptions, RequestMessage, RequestUserInput, TokenUsage, ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { estimateContent, estimateSystemMessage, estimateToolsTokens, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
+import type { SessionSeq } from '@deepseek-ai/dsh-session'
+import { estimateContent, ROLE_OVERHEAD } from '@deepseek-ai/dsh-token-meter/estimate'
 import { fittedOutputCap, inputBudget } from './output-cap.ts'
 
 interface SummaryConfig {
@@ -27,9 +28,10 @@ interface SummaryConfig {
 export class SummaryTooLargeError extends HarnessError {
   /**
    * @param message - names the estimated input, the minimum output, and the summary route.
-   * @param inputBudgetTokens - largest input estimate the same route accepts.
+   * @param inputBudgetTokens - largest prefix estimate the same route accepts.
+   * @param inputTokens - target-priced prefix to compare with the region meter during recovery.
    */
-  constructor(message: string, readonly inputBudgetTokens: number) {
+  constructor(message: string, readonly inputBudgetTokens: number, readonly inputTokens?: number) {
     super(message, 'COMPACTION_SUMMARY_TOO_LARGE')
     this.name = 'SummaryTooLargeError'
   }
@@ -72,7 +74,8 @@ const RECENT_CLOSE_TAG = '</recent-messages>'
 
 const FIRST_SECTION_HEADING = '## Primary Request and Intent'
 const FIRST_SECTION_HEADING_RE = new RegExp(`^${FIRST_SECTION_HEADING}\\b`, 'm')
-const REASONING_BLOCK_RE = /<(think|reasoning|thought|analysis)\b[^>]*>[\s\S]*?<\/\1>/gi
+const SCRATCHPAD_OR_CODE_RE = /```[\s\S]*?```|`[^`\n]*`|<(\/?)(think|reasoning|thought|analysis)\b[^>]*>/gi
+const LEADING_WRAPPER_RE = /^(?:<(?:summary|compacted-summary)>\s*)+/i
 const TRAILING_WRAPPER_CLOSE_RE = /(?:\s*<\/(?:summary|compacted-summary)>)+$/i
 
 const COMPACTION_INSTRUCTION = [
@@ -168,6 +171,8 @@ export interface SummarizationInput {
   readonly messages: readonly RequestMessage[]
   /** Estimated tokens of `tools` and `messages` in one request. */
   readonly inputTokens: number
+  /** Retained suffix sent only for context on this request, in surface order. */
+  readonly contextOnlySeqs?: readonly SessionSeq[]
   /** One allowance shared by all routes and input revisions of a region transaction. */
   readonly contentRetry?: { used: boolean }
 }
@@ -186,6 +191,8 @@ export type SummaryResult = {
     rawOutput: ContentBlock[]
     /** First reply discarded before this call on the same route, when present. */
     rejectedOutput?: ContentBlock[]
+    /** Context-only suffix of this accepted request, if expanded. */
+    contextOnlySeqs?: readonly SessionSeq[]
     /** Local `ctx.llm.stream()` calls, rejected output first when present. */
     llmStreamCall: true
   }
@@ -229,18 +236,25 @@ export async function summarizeWithLlm(
   }
 
   const info = await ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+  const prefix: GenerateOptions = {
+    ...target,
+    messages: [...input.messages],
+    toolHistory: agent.session.toolHistory(),
+    ...input.tools === undefined ? {} : { tools: [...input.tools] },
+  }
   let maxTokens = config.maxTokens
   if (info.context !== undefined) {
     const { contextWindow } = info.context
     const reservation = summaryReservationTokens()
-    // An expanded prefix can cost more than the selected region's estimate.
-    const prefixTokens = Math.max(input.inputTokens, estimatePrefix(input, target))
+    // The region meter includes calibration but may have priced a different route.
+    const prefixTokens = Math.max(input.inputTokens, ctx.llm.estimateInputTokens(prefix, info))
     maxTokens = fittedOutputCap(config.maxTokens, contextWindow, prefixTokens + reservation)
     if (maxTokens < config.minSummaryTokens) {
       throw new SummaryTooLargeError(
         `summarization input of about ${prefixTokens} tokens leaves fewer than ${config.minSummaryTokens} output tokens `
         + `in the ${contextWindow}-token context window of ${target.provider}/${target.model}`,
         inputBudget(config.minSummaryTokens, contextWindow) - reservation,
+        prefixTokens,
       )
     }
   }
@@ -250,11 +264,8 @@ export async function summarizeWithLlm(
   const requestedEffort = sameRoute ? routed.reasoningEffort : 'off'
   const reasoningEffort = info.reasoning?.efforts.find(effort => effort.id === requestedEffort)?.id
   const options: GenerateOptions = {
-    provider: target.provider,
-    model: target.model,
+    ...prefix,
     messages: appendDirective(input.messages, INSTRUCTION),
-    toolHistory: agent.session.toolHistory(),
-    ...input.tools === undefined ? {} : { tools: [...input.tools] },
     maxTokens,
     ...reasoningEffort === undefined ? {} : { reasoningEffort },
     sessionId: agent.session.id,
@@ -286,21 +297,12 @@ export async function summarizeWithLlm(
     rawOutput: call.rawOutput,
     llmStreamCall: true,
     ...rejectedOutput === undefined ? {} : { rejectedOutput },
+    ...input.contextOnlySeqs === undefined ? {} : { contextOnlySeqs: input.contextOnlySeqs },
     provider: options.provider,
     model: options.model,
     maxTokens,
     ...call.usage === undefined ? {} : { usage: call.usage },
   }
-}
-
-/** Price the actual replay prefix independently of the route-scaled region measurement. */
-function estimatePrefix(input: SummarizationInput, target: SummaryRoute): number {
-  let tokens = input.tools === undefined ? 0 : estimateToolsTokens({ config: target, tools: [...input.tools] })
-  for (const message of input.messages) {
-    if (message.role === 'system') tokens += estimateSystemMessage(message)
-    else tokens += estimateContent(message.content) + ROLE_OVERHEAD
-  }
-  return tokens
 }
 
 /** Extend the final user turn without mutating history or sending a rejected assistant reply. */
@@ -325,18 +327,21 @@ async function streamSummary(ctx: Context, options: GenerateOptions, retryUsed: 
     if (retryUsed) throw new RejectedSummaryError(message, 'UNSUPPORTED_CONTENT')
     throw new LlmError(message, 'UNSUPPORTED_CONTENT')
   }
-  const summary = summaryText(rawOutput)
+  // Join across block boundaries before matching split tags and headings.
+  const rawText = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('')
+  const text = normalizeSummaryText(rawText)
+  const summary = text.length === 0 ? [] : [{ type: 'text' as const, text }]
   const truncated = finish.kind === 'max-tokens'
   const retry = truncated
     ? summary.length === 0 && rawOutput.some(block => block.type === 'reasoning' && block.text.trim().length > 0)
-    : needsVisibleAnswer(rawOutput, summary)
+    : needsVisibleAnswer(rawOutput, rawText, text)
   return { rawOutput, summary, retry, truncated, usage: assembler.usage }
 }
 
-function needsVisibleAnswer(blocks: readonly ContentBlock[], summary: readonly { text: string }[]): boolean {
-  if (summary.length === 0 && blocks.some(block => block.type === 'tool-call')) return true
-  return blocks.some(block => block.type === 'reasoning' && FIRST_SECTION_HEADING_RE.test(block.text))
-    && !summary.some(block => FIRST_SECTION_HEADING_RE.test(block.text))
+function needsVisibleAnswer(blocks: readonly ContentBlock[], rawText: string, visible: string): boolean {
+  if (!visible && (FIRST_SECTION_HEADING_RE.test(rawText) || blocks.some(block => block.type === 'tool-call'))) return true
+  return !FIRST_SECTION_HEADING_RE.test(visible)
+    && blocks.some(block => block.type === 'reasoning' && FIRST_SECTION_HEADING_RE.test(block.text))
 }
 
 /**
@@ -368,17 +373,21 @@ export function frameSummary(
   ]
 }
 
-/** Remove closed scratchpads before looking for the first visible checkpoint heading. */
+/** Keep code examples literal and hide nested or unfinished scratchpads across text blocks. */
 function normalizeSummaryText(raw: string): string {
-  const visible = raw.replace(REASONING_BLOCK_RE, '')
+  const stack: string[] = []
+  const parts: string[] = []
+  let start = 0
+  for (const match of raw.matchAll(SCRATCHPAD_OR_CODE_RE)) {
+    const tag = match[2]?.toLowerCase()
+    if (tag === undefined) continue
+    if (stack.length === 0) parts.push(raw.slice(start, match.index))
+    if (match[1] === '') stack.push(tag)
+    else if (stack.at(-1) === tag) stack.pop()
+    start = match.index + match[0].length
+  }
+  if (stack.length === 0) parts.push(raw.slice(start))
+  const visible = parts.join('')
   const heading = FIRST_SECTION_HEADING_RE.exec(visible)
-  return visible.slice(heading?.index ?? 0).trim().replace(TRAILING_WRAPPER_CLOSE_RE, '').trim()
-}
-
-/** Join text across block boundaries before matching tags and headings. */
-function summaryText(
-  blocks: readonly ContentBlock[],
-): Array<Extract<ContentBlock, { type: 'text' }>> {
-  const text = normalizeSummaryText(blocks.filter(block => block.type === 'text').map(block => block.text).join(''))
-  return text.length === 0 ? [] : [{ type: 'text', text }]
+  return visible.slice(heading?.index ?? 0).trim().replace(LEADING_WRAPPER_RE, '').replace(TRAILING_WRAPPER_CLOSE_RE, '').trim()
 }

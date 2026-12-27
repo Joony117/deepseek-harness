@@ -132,10 +132,45 @@ export interface PiAiAuthInjection {
   authContext: AuthContext
 }
 
-/** Return a new Chat Completions body. An undefined result keeps pi-ai's original payload. */
-function preserveThinking(payload: unknown, model: Model<Api>): unknown {
+type ChatUser = { role: 'user'; content: string | readonly unknown[] }
+
+function isChatUser(message: unknown): message is ChatUser {
+  return typeof message === 'object' && message !== null && 'role' in message && message.role === 'user'
+    && 'content' in message && (typeof message.content === 'string' || Array.isArray(message.content))
+}
+
+/** pi-ai may suppress an assistant or split tool images into a synthetic user turn. */
+function mergeChatUsers(messages: readonly unknown[]): readonly unknown[] {
+  const merged: unknown[] = []
+  let run: unknown[] | undefined
+  for (const message of messages) {
+    const previous = merged.at(-1)
+    if (!isChatUser(previous) || !isChatUser(message)) {
+      merged.push(message)
+      run = undefined
+      continue
+    }
+    if (run === undefined) {
+      run = typeof previous.content === 'string' ? [{ type: 'text', text: previous.content }] : [...previous.content]
+      merged[merged.length - 1] = { ...previous, content: run }
+    }
+    if (typeof message.content === 'string') run.push({ type: 'text', text: message.content })
+    else for (const block of message.content) run.push(block)
+  }
+  return merged.length === messages.length ? messages : merged
+}
+
+/** Adjust only the final Chat Completions body, preserving other protocols and the original history. */
+function chatPayload(payload: unknown, model: Model<Api>, preserveThinking?: boolean): unknown {
   if (model.api !== 'openai-completions' || typeof payload !== 'object' || payload === null) return undefined
-  return { ...payload, preserve_thinking: true }
+  const original: unknown = 'messages' in payload ? payload.messages : undefined
+  const messages = Array.isArray(original) ? mergeChatUsers(original) : original
+  if (messages === original && !preserveThinking) return undefined
+  return {
+    ...payload,
+    ...messages === original ? {} : { messages },
+    ...preserveThinking ? { preserve_thinking: true } : {},
+  }
 }
 
 /** Copy profile stream knobs into pi-ai's common option vocabulary. */
@@ -143,6 +178,7 @@ function profileOptions(
   profile: ResolvedPiAiProviderProfile,
   reasoning: ModelThinkingLevel | undefined,
   apiKey: string | undefined,
+  api: Api,
 ): SimpleStreamOptions {
   const enabledReasoning: ThinkingLevel | undefined = reasoning === 'off' ? undefined : reasoning
   return {
@@ -150,7 +186,9 @@ function profileOptions(
     ...enabledReasoning === undefined ? {} : { reasoning: enabledReasoning },
     ...profile.thinkingBudgets === undefined ? {} : { thinkingBudgets: profile.thinkingBudgets },
     ...profile.cacheRetention === undefined ? {} : { cacheRetention: profile.cacheRetention },
-    ...profile.preserveThinking === true ? { onPayload: preserveThinking } : {},
+    ...api === 'openai-completions' ? {
+      onPayload: (payload, model) => chatPayload(payload, model, profile.preserveThinking),
+    } : {},
     ...profile.transport === undefined ? {} : { transport: profile.transport },
     ...profile.timeoutMs === undefined ? {} : { timeoutMs: profile.timeoutMs },
     ...profile.websocketConnectTimeoutMs === undefined ? {} : { websocketConnectTimeoutMs: profile.websocketConnectTimeoutMs },
@@ -279,7 +317,10 @@ export class PiAiAdapter extends LlmAdapter {
   }
 
   override imageRequestPricing(provider: string, model: string): LlmImageRequestPricing | undefined {
-    const snapshot = this.current()
+    return this.pricingFor(this.current(), provider, model)
+  }
+
+  private pricingFor(snapshot: PiAiSnapshot, provider: string, model: string): LlmImageRequestPricing | undefined {
     const selected = snapshot.models.getModel(provider, model)
     if (selected === undefined) return undefined
     if (!selected.input.includes('image')) {
@@ -416,6 +457,7 @@ export class PiAiAdapter extends LlmAdapter {
     const snapshot = this.current()
     return Promise.resolve({
       model: this.modelInfo(snapshot, provider, model),
+      imageRequestPricing: () => this.pricingFor(snapshot, provider, model),
       stream: options => this.streamWithSnapshot(options, snapshot),
     })
   }
@@ -493,7 +535,7 @@ export class PiAiAdapter extends LlmAdapter {
       // resends ends on the response to the request it sent last.
       let lastResponse: ProviderResponse | undefined
       const events = snapshot.models.streamSimple(model, context, {
-        ...profileOptions(profile, reasoning, apiKey),
+        ...profileOptions(profile, reasoning, apiKey, model.api),
         onResponse: (response) => { lastResponse = response },
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },

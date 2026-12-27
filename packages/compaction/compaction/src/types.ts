@@ -73,6 +73,8 @@ declare module '@deepseek-ai/dsh-session/types' {
         rawOutput: ContentBlock[]
         /** Complete first reply discarded before the accepted retry on this route, when present. */
         rejectedOutput?: ContentBlock[]
+        /** Ordered retained nodes included only for context. Absent when the request used the selected region alone. */
+        contextOnlySeqs?: SessionSeq[]
         /** Identifies local `ctx.llm.stream()` calls in order, rejected output first when present. */
         llmStreamCall: true
       }

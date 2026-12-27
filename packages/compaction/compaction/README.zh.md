@@ -96,6 +96,8 @@ kind: "package-reference"
 
 带有 `llmStreamCall: true` 标记的本地摘要用 `rawOutput` 保存被采纳的完整回复。同一请求需要重试才能得到可见答案时，`rejectedOutput` 保存第一次回复。两者都可能包含推理或工具参数。替换消息使用投影后的 `summary`，`usage` 只描述被采纳的调用。无标记的摘要不指示任何本地流式调用。
 
+被采纳的请求若包含仅用作上下文的额外消息，`contextOnlySeqs` 会按 `compaction/start` 时的表层顺序列出这些消息的序号。这些消息不计入 `shadowedSeqs` 及其 token 数。仅使用所选区域即成功的请求会省略此字段。
+
 替换位于锁的起止范围**内**，因此 `compaction/start` 与 `compaction/end` 之间崩溃会留下可检测的遗留锁，而不是虚假声称成功的 `compaction/end`。`deriveMessages()` 在选区位置将摘要渲染为 user 角色消息；已遮蔽事件仍保留在原始日志中，因此回放具有确定性。每个事件的具体 payload 见[压缩子系统参考](../../../docs/subsystems/compaction.zh.md)。
 
 ### 源码地图

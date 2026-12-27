@@ -10,8 +10,8 @@ import { fittedOutputCap } from '@deepseek-ai/dsh-compaction-basic/src/output-ca
 import { summaryReservationTokens } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import ToolResultPruner, { PRUNE_MARKER } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import LlmRuntime, {
-  CONTEXT_WINDOW_EXCEEDED_CODE, createMessage, createSystemMessage, createToolResultMessage, createUserMessage,
-  LlmAdapter, type GenerateOptions, type LlmResolvedModelInfo, type StreamChunk, type ToolCallId,
+  CONTEXT_WINDOW_EXCEEDED_CODE, createDeveloperMessage, createMessage, createSystemMessage, createToolResultMessage, createUserMessage,
+  LlmAdapter, type GenerateOptions, type ImageBlock, type LlmResolvedModelInfo, type StreamChunk, type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -63,7 +63,7 @@ class Adapter extends LlmAdapter {
   }
 }
 
-function appendRead(session: Session, turn: number): void {
+function appendRead(session: Session, turn: number, image = false): void {
   const callId = brandString<ToolCallId>(`read-${turn}`)
   session.append('assistant/message', {
     turn, step: 1, stream: [],
@@ -76,12 +76,22 @@ function appendRead(session: Session, turn: number): void {
   session.append('tool/result', {
     turn, step: 1,
     message: createToolResultMessage({
-      callId, isError: false, content: [{ type: 'text', text: `${'a'.repeat(500)}MIDDLE-${turn}${'b'.repeat(500)}` }],
+      callId, isError: false,
+      content: image ? [{
+        type: 'image', attachment: {
+          attachmentId: brandString<ImageBlock['attachment']['attachmentId']>(`sha256:${'b'.repeat(64)}`),
+          mediaType: 'image/png', bytes: 12, width: 5, height: 5,
+        },
+      }] : [{ type: 'text', text: `${'a'.repeat(500)}MIDDLE-${turn}${'b'.repeat(500)}` }],
     }),
   }, { surfaceOp: 'append' })
 }
 
-async function fixture(config: BasicCompactionConfig = {}, declared = false) {
+async function fixture(
+  config: BasicCompactionConfig = {},
+  declared = false,
+  tail: 'text' | 'developer' | 'reasoning' | 'tool-image' | 'adjacent' = 'text',
+) {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   await ctx.plugin(MemorySessionDataService)
@@ -103,19 +113,36 @@ async function fixture(config: BasicCompactionConfig = {}, declared = false) {
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text }], source: { kind: 'user' },
     }), { surfaceOp: 'append' })
+    if (turn === 4 && tail === 'adjacent') {
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'Retained follow-up.' }], source: { kind: 'user' },
+      }), { surfaceOp: 'append' })
+    }
     session.append('step/start', { turn, step: 1 })
     if (turn === 1) session.append('request/header', { header: { config: route, tools }, reason: 'initial' })
-    if (turn === 2) {
-      appendRead(session, turn)
+    if (turn === 4 && tail === 'developer') {
+      const added = { name: 'inspect', description: 'Inspect', parameters: { type: 'object' } }
+      const header = session.append('request/header', { header: { config: route, tools: [...tools, added] }, reason: 'change' })
+      session.append('developer/message', {
+        turn, step: 1, headerSeq: header.seq,
+        message: createDeveloperMessage({
+          source: { kind: 'tool-registry' }, content: [{ type: 'tool-addition', toolName: added.name }],
+        }),
+      }, { surfaceOp: 'append' })
+    }
+    const reads = turn === 2 || (turn === 4 && tail === 'tool-image')
+    if (reads) {
+      appendRead(session, turn, turn === 4)
       session.append('step/end', { turn, step: 1 })
       session.append('step/start', { turn, step: 2 })
     }
-    const step = turn === 2 ? 2 : 1
+    const step = reads ? 2 : 1
     session.append('assistant/message', {
       turn, step, stream: [],
       message: createMessage({
         role: 'assistant', source: { kind: 'model', ...route },
-        content: [{ type: 'text', text: turn === 4 ? 'Retained answer. '.repeat(50) : `Answer ${turn}.` }],
+        content: [{ type: turn === 4 && tail === 'reasoning' ? 'reasoning' : 'text',
+          text: turn === 4 ? 'Retained answer. '.repeat(50) : `Answer ${turn}.` }],
       }),
     }, { surfaceOp: 'append' })
     session.append('step/end', { turn, step })
@@ -172,6 +199,45 @@ describe('step pressure on an append-only route', () => {
     expect(prune).not.toHaveBeenCalled()
   })
 
+  it.each(['developer', 'reasoning', 'tool-image', 'adjacent'] as const)(
+    'keeps a %s tail out of an ambiguous scope without losing the replaced answer', async (tail) => {
+      const retainTokens = tail === 'tool-image' ? 250 : 1
+      const { adapter, pressure, original, nodes, session } = await fixture({ appendOnly: true, retainTokens }, false, tail)
+      adapter.replies.push('tool', 'ok')
+      const result = await pressure()
+      const end = original.findIndex(message => message.content.some(block => block.type === 'text' && block.text === 'Answer 3.'))
+      expect(end).toBeGreaterThan(0)
+      expect(result?.shadowedSeqs).toEqual(nodes.slice(1, end + 1))
+      expect(adapter.calls).toHaveLength(2)
+      for (const call of adapter.calls) {
+        expect(call.messages.slice(0, -1)).toEqual(original.slice(0, end + 1))
+        expect(JSON.stringify(call.messages)).not.toContain('will remain verbatim')
+      }
+      expect(session.deriveMessages().slice(2)).toEqual(original.slice(end + 1))
+      const summary = (await session.readEvents()).find(event => event.type === 'compaction/summary')
+      expect(summary?.data).not.toHaveProperty('contextOnlySeqs')
+    },
+  )
+
+  it.each([true, false])('rebuilds the accepted pressure prompt with expansion %s regardless of live cache policy', async (expanded) => {
+    const live = await fixture({}, true)
+    if (!expanded) live.adapter.replies.push('size')
+    live.adapter.replies.push('tool', 'ok')
+    const result = await live.pressure()
+    const summary = (await live.session.readEvents()).find(event => event.type === 'compaction/summary')
+    if (summary?.data.llmStreamCall !== true) throw new Error('expected the accepted stream')
+    expect(summary.data.contextOnlySeqs).toEqual(expanded ? live.nodes.slice(-2) : undefined)
+    expect(result?.shadowedSeqs).toEqual(live.nodes.slice(1, -2))
+    const replay = await fixture({ appendOnly: !expanded })
+    const recorded = summary.data.contextOnlySeqs ?? []
+    replay.ctx.on('compaction/summary-context', () => recorded)
+    replay.adapter.replies.push('tool', 'ok')
+    const restored = await replay.pressure()
+    expect(restored?.shadowedSeqs).toEqual(result?.shadowedSeqs)
+    const prompts = (calls: GenerateOptions[]) => calls.map(call => call.messages.map(({ role, content }) => ({ role, content })))
+    expect(prompts(replay.adapter.calls)).toEqual(prompts(live.adapter.calls.slice(-2)))
+  })
+
   it('reserves the scope, instruction and retry nudge once at the exact output floor', async () => {
     const sample = await fixture({ appendOnly: true })
     await sample.pressure()
@@ -210,6 +276,7 @@ describe('step pressure on an append-only route', () => {
     for (const prefix of prefixes.slice(1)) expect(JSON.stringify(prefix)).not.toContain('Retained question')
     const summary = (await session.readEvents()).find(event => event.type === 'compaction/summary')
     expect(summary?.data.omittedSeqs?.length).toBeGreaterThan(0)
+    expect(summary?.data).not.toHaveProperty('contextOnlySeqs')
     expect(result?.shadowedSeqs).toEqual(nodes.slice(1, -2))
     expect(session.deriveMessages().slice(-2)).toEqual(original.slice(-2))
   })

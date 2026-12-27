@@ -84,6 +84,15 @@ const MODEL_POLICY_KEYS: ReadonlySet<string> = new Set([
   ...POLICY_CONFIG_KEYS,
 ])
 
+/**
+ * Keep route identities distinct even when a component contains a separator.
+ * @param target - resolved provider and model.
+ * @returns a key for policy lookup, pause and warning state.
+ */
+export function routeKey(target: Pick<LlmCallConfig, 'provider' | 'model'>): string {
+  return JSON.stringify([target.provider, target.model])
+}
+
 /** Target-specific pressure configuration failure eligible for warning suppression. */
 export class TargetPressureConfigError extends Error {
   /**
@@ -228,7 +237,8 @@ export function resolveCompactSpec(
   contextWindow: number,
   reservedCompletionTokens: number,
 ): ResolvedCompactSpec {
-  const targetKey = `${policy.target.provider}/${policy.target.model}`
+  const targetKey = routeKey(policy.target)
+  const label = `${policy.target.provider}/${policy.target.model}`
   if (!Number.isInteger(contextWindow) || contextWindow <= 0) {
     throw new TargetPressureConfigError(
       targetKey,
@@ -246,7 +256,7 @@ export function resolveCompactSpec(
   if (pressureBudgetTokens <= 0) {
     throw new TargetPressureConfigError(
       targetKey,
-      `compaction-basic: ${targetKey} keeps ${policy.headroomTokens} headroom tokens free `
+      `compaction-basic: ${label} keeps ${policy.headroomTokens} headroom tokens free `
       + `of its ${contextWindow}-token context window, leaving no pressure budget; reduce `
       + 'compaction headroomTokens or configure a larger adapter model contextWindow',
     )
@@ -260,7 +270,7 @@ export function resolveCompactSpec(
     if (summaryTokens < policy.minSummaryTokens) {
       throw new TargetPressureConfigError(
         targetKey,
-        `compaction-basic: ${targetKey} compacts at ${thresholdTokens} tokens of its `
+        `compaction-basic: ${label} compacts at ${thresholdTokens} tokens of its `
         + `${contextWindow}-token context window, which leaves a summary at most ${summaryTokens} `
         + `output tokens, fewer than minSummaryTokens (${policy.minSummaryTokens}); raise `
         + 'compaction headroomTokens, lower thresholdRatio, or lower minSummaryTokens',
@@ -274,7 +284,7 @@ export function resolveCompactSpec(
       if (messageBudgetTokens <= 0) {
         throw new TargetPressureConfigError(
           targetKey,
-          `compaction-basic: ${targetKey} reserves ${reservedCompletionTokens} completion tokens `
+          `compaction-basic: ${label} reserves ${reservedCompletionTokens} completion tokens `
           + `of its ${contextWindow}-token context window, leaving no message budget for retainRatio; `
           + "configure the adapter model's contextWindow above the effective request maxTokens, "
           + 'or set retainTokens',
@@ -287,7 +297,7 @@ export function resolveCompactSpec(
     if (retainTokens >= thresholdTokens) {
       throw new TargetPressureConfigError(
         targetKey,
-        `BasicCompactionConfig: ${policy.target.provider}/${policy.target.model} retainTokens `
+        `BasicCompactionConfig: ${label} retainTokens `
         + `(${retainTokens}) must be less than threshold tokens ${thresholdTokens}`,
       )
     }
@@ -373,7 +383,7 @@ function resolveModelPolicies(configured: unknown): ModelCompactPolicyConfig[] {
   return configured.map((source: unknown, index) => {
     const name = `BasicCompactionConfig: modelPolicies[${index}]`
     assertModelPolicy(source, name)
-    const key = `${source.provider}\u0000${source.model}`
+    const key = routeKey(source)
     if (seen.has(key)) {
       throw new Error(
         `BasicCompactionConfig: duplicate model policy for ${source.provider}/${source.model}`,

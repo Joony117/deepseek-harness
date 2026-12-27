@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { type AttachmentId, AttachmentStore, type ImageVariantId } from '@deepseek-ai/dsh-attachment'
@@ -9,7 +10,7 @@ import type {
   SaveImageAttachment,
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
-import LlmRuntime, { createToolResultMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, offloadedImageText, type ReasoningEffortId, requestImageHandleText, textOnlyImageText, userAgent } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createAssistantMessage, type RequestMessage, type ToolCallId, createToolResultMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, offloadedImageText, type ReasoningEffortId, requestImageHandleText, textOnlyImageText, userAgent } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import * as ProviderRow from '@deepseek-ai/dsh-llm-pi-ai/provider'
@@ -214,6 +215,74 @@ describe('PiAiAdapter provider routing', () => {
     expect(server.paths).toEqual(['/v1/chat/completions', '/v1/chat/completions'])
     expect(server.headers[0]?.['x-opencode-session']).toBe('opencode-session')
     expect(server.headers[1]).not.toHaveProperty('x-opencode-session')
+  })
+
+  it('serializes the pending-tool request and runtime context as one user turn on both summary attempts', async () => {
+    const file = new URL('../../../../snapshots/session/compaction-pending-tool-result/session.v4.jsonl', import.meta.url)
+    const users = readFileSync(file, 'utf8').trim().split(/\r?\n/)
+      .map(line => JSON.parse(line) as { type: string; data: RequestMessage })
+      .filter(event => event.type === 'user/message').slice(0, 2).map(event => event.data)
+    const [question, context] = users
+    if (question?.role !== 'user' || context?.role !== 'user') throw new Error('Missing pending-tool user messages')
+    const history = structuredClone(users)
+    const server = await mockServer([{ events: textEvents }, { events: textEvents }, { events: textEvents }])
+    const ctx = await harness(server.url)
+    onTestFinished(() => ctx.fiber.dispose())
+    const model = 'deepseek-flash'
+    await assemble(ctx, { model, messages: users })
+    const instruction = { type: 'text', text: 'Write a checkpoint.' } as const
+    const reminder = { type: 'text', text: 'Write a visible answer.' } as const
+    for (const [index, extra] of [[instruction], [instruction, reminder]].entries()) {
+      await assemble(ctx, {
+        model, purpose: 'compaction',
+        messages: [question, { role: 'user', content: [...context.content, ...extra] }],
+      })
+      expect(server.requests[index + 1]).toMatchObject({
+        messages: [{ role: 'user', content: [...question.content, ...context.content, ...extra] }],
+      })
+    }
+    expect(server.requests[0]).toMatchObject({ messages: [{ role: 'user', content: [...question.content, ...context.content] }] })
+    expect(users).toEqual(history)
+  })
+
+  it('merges user turns exposed by suppressed thinking and tool images without crossing tool results', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(RequestImageStore)
+    const route = { provider: 'gateway', model: 'vision' }
+    await ctx.plugin(LlmPiAi, {
+      providers: { gateway: {
+        api: 'openai-completions', apiKeyEnv: 'PI_TEST_KEY', baseURL: server.url, preserveThinking: true,
+        models: [{ id: route.model, input: ['text', 'image'] }],
+      } },
+    })
+    const callId = brandString<ToolCallId>('read-1')
+    const user = (text: string): RequestMessage => ({ role: 'user', content: [{ type: 'text', text }] })
+    const messages: RequestMessage[] = [
+      user('question'),
+      createAssistantMessage({ source: route, content: [{ type: 'reasoning', text: 'draft' }] }),
+      user('context'),
+      createAssistantMessage({ source: route, content: [{ type: 'tool-call', id: callId, name: 'read', arguments: '{}' }] }),
+      createToolResultMessage({ callId, isError: false, content: [{ type: 'image', attachment: IMAGE_REF }] }),
+      user('checkpoint'),
+    ]
+    const before = structuredClone(messages)
+    const result = await assemble(ctx, { ...route, messages, purpose: 'compaction' })
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({
+      preserve_thinking: true,
+      messages: [
+        { role: 'user', content: [{ text: 'question' }, { text: 'context' }] },
+        { role: 'assistant' },
+        { role: 'tool', tool_call_id: callId },
+        { role: 'user', content: [
+          { type: 'text' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AQ==' } }, { text: 'checkpoint' },
+        ] },
+      ],
+    })
+    expect(messages).toEqual(before)
   })
 
   it('adds retained thinking to a copy of the Chat Completions payload without changing the requested effort', async () => {

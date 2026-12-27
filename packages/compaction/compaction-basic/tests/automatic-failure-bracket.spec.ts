@@ -129,7 +129,7 @@ describe('automatic compaction failure bracket', () => {
   })
 
   it('never opens a diagnostic over an unmatched start behind another close', async () => {
-    const { step, session, info } = await fixture()
+    const { ctx, step, session, info, engine } = await fixture()
     const first = { turn: 2, compactionId: brandString<CompactionId>('first') }
     const second = { turn: 2, compactionId: brandString<CompactionId>('second') }
     session.append('compaction/start', first)
@@ -137,7 +137,17 @@ describe('automatic compaction failure bracket', () => {
     session.append('compaction/end', first)
     info.mockRejectedValueOnce(new Error('lookup failed'))
     await step()
+    await step()
     expect(await markers(session)).toHaveLength(3)
+    expect(session.surface.replaceGeneration).toBe(0)
+    const [start, end] = session.surface.nodes
+    if (start === undefined || end === undefined) throw new Error('expected the first turn')
+    await expect(engine.compactRegion(start, end, ownerOf(session))).rejects.toMatchObject({ code: 'busy' })
+    const restored = await createUnpublishedSession(ctx, {
+      id: brandString<SessionId>('overlap-restored'), seed: await session.readEvents(),
+    })
+    await step(route, signal, ownerOf(restored))
+    expect(restored.surface.replaceGeneration).toBeGreaterThan(0)
   })
 
   it('respects a rejected close until a constructor seed releases its lock', async () => {
@@ -236,6 +246,46 @@ describe('automatic compaction failure bracket', () => {
     await step(switched)
     expect(info).toHaveBeenCalledTimes(5)
     expect(engine.config.maxPressureFailures).toBe(1)
+  })
+
+  it('separates pause and warning state when slash-joined route labels coincide', async () => {
+    const { session, step, info, warnings } = await fixture({ maxPressureFailures: 1 })
+    const left = { provider: 'a/b', model: 'c' }
+    const right = { provider: 'a', model: 'b/c' }
+    for (const target of [left, right]) {
+      session.append('request/header', { header: { config: target }, reason: 'change' })
+      info.mockResolvedValueOnce({ provider: target.provider, id: target.model, name: target.model })
+      await step(target)
+    }
+    expect(warnings).toHaveBeenCalledTimes(2)
+    session.append('request/header', { header: { config: left }, reason: 'change' })
+    info.mockRejectedValueOnce(new Error('offline'))
+    await step(left)
+    await step(left)
+    expect(info).toHaveBeenCalledTimes(3)
+    session.append('request/header', { header: { config: right }, reason: 'change' })
+    await step(right)
+    expect(info).toHaveBeenCalledTimes(4)
+    expect(session.surface.replaceGeneration).toBe(1)
+  })
+
+  it.each(['meter', 'range', 'abort'])('delegates a failed lowered-cap %s preflight without spending a retry', async (failure) => {
+    const { ctx, session, finish, delegate, warnings } = await fixture({ maxOverflowRetries: 1 })
+    const controller = new AbortController()
+    const measured = ctx.tokenMeter.measure(session)
+    vi.spyOn(ctx.tokenMeter, 'measure').mockImplementationOnce(() => {
+      if (failure === 'range') return { ...measured, nodes: measured.nodes.slice(1) }
+      if (failure === 'abort') controller.abort()
+      throw new Error('meter unavailable')
+    })
+    const cut: FinishReason = { kind: 'max-tokens', maxTokens: 1_024 }
+    await expect(finish(cut, controller.signal)).resolves.toBeUndefined()
+    expect(delegate).toHaveBeenCalledTimes(1)
+    expect(await markers(session)).toHaveLength(failure === 'abort' ? 0 : 2)
+    expect(warnings).toHaveBeenCalledTimes(failure === 'abort' ? 0 : 1)
+    expect((await finish(cut))?.kind).toBe('retry')
+    await expect(finish(cut)).resolves.toBeUndefined()
+    expect(delegate).toHaveBeenCalledTimes(2)
   })
 
   it('delegates unsuccessful overflow once and defers a lowered-cap failure to beforeResend', async () => {

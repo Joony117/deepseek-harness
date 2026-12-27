@@ -2757,6 +2757,26 @@ describe('default checkpoint summarizer', () => {
     expect(adapter.calls).toHaveLength(1)
   })
 
+  it.each([
+    ['split nested tags', ['<think>hidden <thi', 'nk>nested</think> private tail</think>']],
+    ['unfinished scratchpad', [`<analysis>draft\n${heading}\nprivate`]],
+    ['empty wrapper', ['<summary>  </summary>']],
+  ] satisfies Array<[string, string[]]>)('discards %s before checking a tool reply for visible content', async (_name, texts) => {
+    const { compact, ctx, adapter } = await summarizerHarness([visible])
+    const rejected: ContentBlock[] = [...texts.map(text => ({ type: 'text' as const, text })), tool]
+    adapter.replies.push({ blocks: rejected })
+    const result = await compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL))
+    expect(adapter.calls).toHaveLength(2)
+    expect(result).toMatchObject({ summary: [visible], rejectedOutput: rejected })
+  })
+
+  it('keeps scratchpad tags in code samples literal', async () => {
+    const text = 'Keep `<think>` and this example:\n```xml\n<analysis>literal</analysis>\n```'
+    const { compact, ctx } = await summarizerHarness([{ type: 'text', text }])
+    const result = await compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL))
+    expect(result.summary).toEqual([{ type: 'text', text }])
+  })
+
   it('preserves heading-free content and embedded closing tags', async () => {
     const text = 'Keep `</summary>` in the example.'
     const { compact, ctx } = await summarizerHarness([{ type: 'text', text: ` <think>draft</think>${text}  ` }])
@@ -2894,6 +2914,58 @@ describe('default checkpoint summarizer', () => {
     const owner = agent(await conversation(ctx, 1), MODEL)
     await expect(compact.runSummarize(promptInput('history'), owner, controller.signal)).rejects.toBeDefined()
     expect(stream).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([204_800, 262_144])('shrinks a text-only prefix before either vision fallback call at %i tokens', async (window) => {
+    const failure: FinishReason = { kind: 'error', failure: { code: 'PROVIDER', message: 'offline' } }
+    const { ctx, compact, adapter } = await summarizerHarness([], failure, MODEL, {
+      auto: false, maxTokens: 49_152, minSummaryTokens: 16_384,
+    })
+    vi.spyOn(adapter, 'resolveModel').mockResolvedValue({ provider: MODEL, id: MODEL, name: MODEL, inputModalities: ['text'] })
+    vi.spyOn(adapter, 'imageRequestPricing').mockReturnValue({
+      priceImages: images => images.map(() => ({ visualTokens: 0, text: 'image omitted' })),
+    })
+    const route = { provider: 'backup', model: 'vision' }
+    const vision = new WindowedScriptedAdapter([visible])
+    vision.contextWindow = window
+    vi.spyOn(vision, 'imageRequestPricing').mockReturnValue({
+      priceImages: images => images.map(() => ({ visualTokens: 1_372, text: 'preview handle' })),
+    })
+    vision.replies.push({ blocks: [tool] })
+    ctx.llm.registerAdapter([route.provider], vision)
+
+    const session = await conversation(ctx, 1, 'x'.repeat(4 * 5_120))
+    const image: ContentBlock = {
+      type: 'image', attachment: {
+        attachmentId: brandString<AttachmentId>(`sha256:${'a'.repeat(64)}`),
+        mediaType: 'image/png', bytes: 75_000, width: 1_024, height: 768,
+      },
+    }
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'y'.repeat(4 * (window - 40_240)) }, ...Array.from({ length: 8 }, () => image)],
+    }), { surfaceOp: 'append' })
+    const nodes = [...session.surface.nodes]
+    const owner = agent(session, MODEL, route)
+    const before = session.deriveMessages()
+    const result = await compact.compactRegion(nodes[0]!, nodes.at(-1)!, owner, SIGNAL)
+    expect(result.shadowedSeqs).toEqual(nodes)
+    expect(session.snapshotEvents()[result.summarySeq]?.data).toMatchObject({ ...route, omittedSeqs: [nodes[0]] })
+    expect(adapter.calls[0]?.messages.flatMap(message => message.content).some(block => block.type === 'image')).toBe(false)
+    expect(vision.calls).toHaveLength(2)
+    for (const call of vision.calls) {
+      expect(call.messages).not.toContainEqual(before[0])
+      expect(call.maxTokens).toBe(vision.calls[0]?.maxTokens)
+      expect(call.maxTokens).toBeGreaterThanOrEqual(16_384)
+      const images = call.messages.flatMap(message => message.content).filter(block => block.type === 'image')
+      expect(images).toHaveLength(8)
+      const tokens = call.messages.reduce((total, message) => total + ROLE_OVERHEAD + message.content.reduce(
+        (sum, block) => sum + (block.type === 'image'
+          ? 1_372 + estimateContent([{ type: 'text', text: 'preview handle' }])
+          : estimateContent([block])), 0,
+      ), 0)
+      expect(tokens + call.maxTokens!).toBeLessThanOrEqual(window)
+    }
   })
 
   it('fits both attempts to a 262144-token window even when the replay prefix outgrows the selected span', async () => {

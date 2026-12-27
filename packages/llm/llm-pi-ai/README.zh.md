@@ -145,6 +145,8 @@ profile 的 `models` 列表会替换而非扩展路由的已安装目录；每�
 
 对于自托管 Chat Completions 端点，`thinkingTokenBudgetField` 选择推理预算参数，`vllmPriority` 在服务端启用优先级调度时设置整数调度优先级。模板参数接受 `$var: thinking.budget`。`openai-responses` 网关可设置 `supportsMaxOutputTokens: false` 来省略 `max_output_tokens`；Azure 与 Codex 传输会忽略这个共享兼容字段。这些控制均需显式启用；目录拥有的 Anthropic effort 和回退能力不是可配置开关。
 
+对会话请求与摘要请求，适配器都会在最终的 Chat Completions 请求体中合并连续的 `user` 消息。当 pi-ai 略去仅含推理的回复或把工具图片作为用户消息发送时，文本与图片仍按原顺序排列。工具结果仍会分隔轮次。会话历史保持不变。
+
 端点接受时，`anthropic-messages` 路由可以声明 `supportsMidConvoSystemMessages` 和 `supportsMidConvoToolChanges`。两者同时声明后，对话期间添加或移除工具时，请求的 `tools` 列表保持不变：路由把每次变化作为 `tool_addition` 或 `tool_removal` 块放在后续 `system` 消息中发送，并携带 `inline-tools-2026-09-15` beta。已安装目录未收录的模型在任何路由上都需要这项声明，因为它没有可继承这些能力的目录条目。只声明 `supportsMidConvoToolChanges` 不产生效果。端点不接受这些请求形式的目录路由把该字段设为 `false`，随后在 `tools` 中发送当前工具。路由自行设置 `anthropic-beta` 请求头时，必须在其中写出该 beta，因为配置的请求头会替换 pi-ai 计算出的列表。
 
 Gemini 路由可设置 `thinkingConfig` 和 `requiresToolCallId`。已安装目录为其中的 Google 模型设置了这两项。对于目录未收录的模型，pi-ai 根据模型 id 判断，因此使用 pi-ai 无法识别的 id 的 Gemini 3 或更新模型（例如手工声明路由上的 `gemini-helium`）会收到 token 预算且不带工具调用 id，直到路由或模型设置 `thinkingConfig: level` 和 `requiresToolCallId: true`。

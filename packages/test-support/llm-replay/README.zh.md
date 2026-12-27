@@ -105,6 +105,8 @@ parent agent 委托给进程内 subagent 的场景会为每个 Session 记录一
 
 带有 `llmStreamCall: true` 标记的 `compaction/summary` 若有 `rejectedOutput`，回放会先输出它，再输出必需的 `rawOutput` 及已记录的 `usage`。每次回复在该事件的位置生成一条包含完整内容块的流。回放默认以 `stop` 结束。若被丢弃的回复仅含推理且缺少检查点标题，则使用 `max-tokens` 触发同样的重试。这些结束原因用于重现重试决策。日志不保存原始结束原因及被丢弃调用的用量。无标记的摘要不会增加调用。
 
+步骤压力触发压缩时，回放按已采纳摘要中的 `contextOnlySeqs` 顺序还原保留的消息和范围指令。事件缺少该字段时，即使回放路由启用了仅追加缓存，也只发送所选区域。日志未记录的提供方失败尝试仍需显式覆盖。覆盖文件中的 `chunks` 条目可指定 `contextOnlySeqs`，也可用 `[]` 表示只发送所选区域。若覆盖条目省略此字段，仍按路由策略处理。
+
 [已提交语料测试](tests/session-format-corpus.spec.ts) 通过真实 catalog 还原 `snapshots/`、`packages/` 与 `scripts/snapshots/python-sdk-single-exe/` 下每个带版本的 `session*.jsonl`，且不改变源字节。其[清单](tests/session-format-corpus-inventory.ts) 按路径、源代际、错误类型与精确原因固定有意拒绝的历史转换；拒绝消失或变化都会使测试失败。当前代际产物不能获得例外。不含 header 的快照 harness 协议示例具有独立的显式豁免。其他所有还原错误都携带产物路径并使测试失败；历史文件保持不变，原生当前 fixture 则由 owner 修正。
 
 ### 源码地图

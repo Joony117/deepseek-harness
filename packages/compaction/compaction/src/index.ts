@@ -8,7 +8,7 @@
  */
 
 import { Context, Service } from '@deepseek-ai/cordis'
-import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { CommandId } from '@deepseek-ai/dsh-commands/types'
 import type { CompactionResult } from './types.ts'
 
@@ -83,6 +83,15 @@ declare module '@deepseek-ai/cordis' {
     compaction: CompactionEngine
   }
   interface Events {
+    /**
+     * Supply the recorded context-only suffix for a replayed pressure summary.
+     * An empty list selects the region alone. Delegate for live policy or an
+     * explicit override without a recorded prefix. Reading does not advance replay.
+     * @param sessionId - session about to summarize a selected region.
+     * @param next - delegate to the next listener.
+     * @mode waterfall
+     */
+    'compaction/summary-context'(sessionId: SessionId, next: () => readonly SessionSeq[] | undefined): readonly SessionSeq[] | undefined
     /**
      * Recover a failed summary request by synchronously recording a durable
      * change to its selected input. Return true only after making progress;

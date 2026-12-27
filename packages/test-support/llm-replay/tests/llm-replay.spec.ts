@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { SESSION_FORMAT_VERSION, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
@@ -1008,7 +1008,7 @@ describe('deriveReplayScript', () => {
 
     expect(deriveReplayScript(events)).toEqual([
       { kind: 'chunks', chunks: overflow },
-      { kind: 'chunks', chunks: summaryChunks },
+      { kind: 'chunks', chunks: summaryChunks, contextOnlySeqs: [] },
       { kind: 'chunks', chunks: TEXT_CHUNKS },
     ])
   })
@@ -1050,12 +1050,12 @@ describe('deriveReplayScript', () => {
     const script = deriveReplayScript([streamEvent(1, 1, 1, TEXT_CHUNKS), event, streamEvent(3, 1, 2, TEXT_CHUNKS)])
     expect(script).toEqual([
       { kind: 'chunks', chunks: TEXT_CHUNKS },
-      { kind: 'chunks', chunks: [
+      { kind: 'chunks', contextOnlySeqs: [], chunks: [
         { type: 'block-start', index: 0, blockType: block.type },
         { type: 'block-end', index: 0, block },
         { type: 'finish', reason: { kind } },
       ] },
-      { kind: 'chunks', chunks: [
+      { kind: 'chunks', contextOnlySeqs: [], chunks: [
         { type: 'block-start', index: 0, blockType: 'reasoning' },
         { type: 'block-end', index: 0, block: hidden },
         { type: 'block-start', index: 1, blockType: 'text' },
@@ -1067,7 +1067,7 @@ describe('deriveReplayScript', () => {
     ])
   })
 
-  it('restores old and retried V4 summaries with omission, shortening and image metadata', () => {
+  it('restores old and retried V4 summaries with omission, shortening and image metadata', async () => {
     const source = (extra: Record<string, unknown>): string => [
       sessionJsonl([], { version: 4 }).trimEnd(),
       JSON.stringify({ type: 'turn/start', data: { turn: 1 } }),
@@ -1089,6 +1089,27 @@ describe('deriveReplayScript', () => {
     expect(deriveReplayScript(old)).toHaveLength(1)
     const retry = { rejectedOutput: [rejectedTool] }
     expect(deriveReplayScript(parseSessionLog(source(retry)))).toHaveLength(2)
+    for (const expanded of [true, false]) {
+      const recorded = source({
+        ...retry, shadowedRange: { start: 2, end: 2 }, shadowedSeqs: [2],
+        ...expanded ? { contextOnlySeqs: [3] } : {},
+      })
+      writeFileSync(file, recorded, 'utf8')
+      const ctx = new Context()
+      await ctx.plugin(LlmRuntime)
+      const replay = installLlmReplay(ctx, { file })
+      const sessionId = brandString<SessionId>('live')
+      const context = () => ctx.waterfall('compaction/summary-context', sessionId, () => undefined)
+      for (const expected of [rejectedTool, accepted]) {
+        expect(context()).toEqual(expanded ? [3] : [])
+        const chunks = await drain(ctx.llm.stream({ provider: 'mock', model: 'mock', messages: [], sessionId }))
+        expect(chunks).toContainEqual({ type: 'block-end', index: 0, block: expected })
+      }
+      expect(context()).toBeUndefined()
+      replay.assertConsumed()
+      replay.dispose()
+      await ctx.fiber.dispose()
+    }
     const extra = {
       ...retry,
       omittedSeqs: [2],
@@ -1113,6 +1134,11 @@ describe('deriveReplayScript', () => {
     ['usage', { inputTokens: 'unknown', outputTokens: 1 }],
     ['rawOutput', null],
     ['rawOutput', [{ type: 'text', text: 42 }]],
+    ['contextOnlySeqs', []],
+    ['contextOnlySeqs', [1]],
+    ['contextOnlySeqs', [0, 0]],
+    ['contextOnlySeqs', [2]],
+    ['contextOnlySeqs', ['0']],
     ['rejectedOutput', {}],
     ['rejectedOutput', []],
     ['rejectedOutput', [null]],
@@ -1228,6 +1254,7 @@ describe('deriveReplayScript', () => {
 
     expect(deriveReplayScript([event])).toEqual([{
       kind: 'chunks',
+      contextOnlySeqs: [],
       chunks: [
         { type: 'block-start', index: 0, blockType: 'text' },
         { type: 'block-end', index: 0, block },

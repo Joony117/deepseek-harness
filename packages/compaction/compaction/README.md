@@ -96,6 +96,8 @@ A successful backend run records `compaction/start`, a log-only `compaction/summ
 
 For a local summary marked `llmStreamCall: true`, `rawOutput` holds the complete accepted reply. If the same request needed a visible-answer retry, `rejectedOutput` holds the first reply. Both can contain reasoning or tool arguments. The replacement uses the projected `summary`, and `usage` describes only the accepted call. Unmarked summaries identify no local stream calls.
 
+When the accepted request included extra messages for context, `contextOnlySeqs` lists their sequence numbers in surface order at `compaction/start`. These messages remain outside `shadowedSeqs` and its token count. A request that succeeded with the selected region alone omits the field.
+
 The replacement sits inside the lock bracket, so a crash between `compaction/start` and `compaction/end` leaves a detectable orphaned lock rather than a `compaction/end` that falsely claims success. `deriveMessages()` renders the summary as a user-role message at the selected range’s position; the shadowed events stay in the raw log, so replay is deterministic. The per-event payloads are enumerated in the [compaction subsystem reference](../../../docs/subsystems/compaction.md).
 
 ### Source map

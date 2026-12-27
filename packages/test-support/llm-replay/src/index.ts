@@ -13,7 +13,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-compaction'
 import type {} from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { SESSION_FORMAT_VERSION, SessionLogOffset, type SessionEvent } from '@deepseek-ai/dsh-session'
-import type { SessionLogOffset as SessionLogOffsetType } from '@deepseek-ai/dsh-session'
+import type { SessionLogOffset as SessionLogOffsetType, SessionSeq } from '@deepseek-ai/dsh-session'
 import {
   createSessionFormatCatalogWithChildren,
   SessionFormatUnsupportedMigrationError,
@@ -69,7 +69,7 @@ interface ParsedSessionFixture {
  * an override sidecar can supply any variant.
  */
 export type ReplayEntry =
-  | { kind: 'chunks'; chunks: StreamChunk[] }
+  | { kind: 'chunks'; chunks: StreamChunk[]; contextOnlySeqs?: readonly SessionSeq[] }
   | { kind: 'throw'; chunks: StreamChunk[]; message: string; code: string; accepted?: boolean }
   | {
     kind: 'hang'
@@ -486,15 +486,24 @@ export function deriveReplayScript(events: SessionEvent[]): ReplayEntry[] {
         readonly llmStreamCall?: unknown
         readonly rawOutput?: ContentBlock[]
         readonly rejectedOutput?: ContentBlock[]
+        readonly contextOnlySeqs?: SessionSeq[]
         readonly usage?: unknown
       } = event.data
       if (persisted.llmStreamCall === undefined) continue
       if (persisted.llmStreamCall !== true) invalidSummary('has an invalid llmStreamCall marker')
       if (persisted.rawOutput === undefined) invalidSummary('marks an LLM stream call without rawOutput')
-      if (persisted.rejectedOutput !== undefined) {
-        script.push(summaryEntry('rejectedOutput', persisted.rejectedOutput))
+      const context = persisted.contextOnlySeqs
+      if (context !== undefined) {
+        const shadowed = new Set(event.data.shadowedSeqs)
+        if (!validContext(context) || context.length === 0 || context.some(seq => seq >= event.seq || shadowed.has(seq))
+          || event.data.omittedSeqs !== undefined || event.data.toolResultLimits !== undefined) {
+          invalidSummary('has invalid contextOnlySeqs')
+        }
       }
-      script.push(summaryEntry('rawOutput', persisted.rawOutput, persisted.usage))
+      if (persisted.rejectedOutput !== undefined) {
+        script.push(summaryEntry('rejectedOutput', persisted.rejectedOutput, context ?? []))
+      }
+      script.push(summaryEntry('rawOutput', persisted.rawOutput, context ?? [], persisted.usage))
       continue
     }
     if (event.type !== 'assistant/message' && event.type !== 'assistant/attempt') continue
@@ -506,6 +515,12 @@ export function deriveReplayScript(events: SessionEvent[]): ReplayEntry[] {
 
 function invalidSummary(detail: string): never {
   throw new HarnessError(`llm-replay: compaction/summary ${detail}`, 'INVALID_REPLAY_STATE')
+}
+
+/** Replacements can put newer events before older ones in the ordered suffix. */
+function validContext(value: unknown): value is SessionSeq[] {
+  return Array.isArray(value) && new Set(value).size === value.length
+    && value.every(seq => Number.isSafeInteger(seq) && seq >= 0)
 }
 
 /** Check the durable fields used in block assembly. Extension blocks keep their own payloads. */
@@ -535,7 +550,12 @@ function replayableUsage(value: unknown): value is TokenUsage {
 }
 
 /** Restore each recorded reply in block order. Only the accepted reply has usage. */
-function summaryEntry(field: 'rawOutput' | 'rejectedOutput', blocks: ContentBlock[], usage?: unknown): ReplayEntry {
+function summaryEntry(
+  field: 'rawOutput' | 'rejectedOutput',
+  blocks: ContentBlock[],
+  contextOnlySeqs: readonly SessionSeq[],
+  usage?: unknown,
+): ReplayEntry {
   if (!Array.isArray(blocks) || !blocks.every(replayableBlock) || (field === 'rejectedOutput' && blocks.length === 0)) {
     invalidSummary(`has invalid ${field}`)
   }
@@ -553,7 +573,7 @@ function summaryEntry(field: 'rawOutput' | 'rejectedOutput', blocks: ContentBloc
     && !blocks.some(block => block.type === 'tool-call'
       || (block.type === 'reasoning' && /^## Primary Request and Intent\b/m.test(block.text)))
   chunks.push({ type: 'finish', reason: { kind: capped ? 'max-tokens' : 'stop' } })
-  return { kind: 'chunks', chunks }
+  return { kind: 'chunks', chunks, contextOnlySeqs: [...contextOnlySeqs] }
 }
 
 /**
@@ -727,8 +747,14 @@ function readReplayEntry(value: unknown, file: string, location: string): Replay
   if (!isRecord(value)) invalidOverride(file, location, 'must be an object')
   switch (value['kind']) {
     case 'chunks': {
-      if (!hasExactKeys(value, ['kind', 'chunks'])) invalidOverride(file, location, 'has invalid chunks-entry fields')
-      return { kind: 'chunks', chunks: readChunks(value['chunks'], file, location) }
+      const context = value['contextOnlySeqs']
+      const keys = context === undefined ? ['kind', 'chunks'] : ['kind', 'chunks', 'contextOnlySeqs']
+      if (!hasExactKeys(value, keys)) invalidOverride(file, location, 'has invalid chunks-entry fields')
+      if (context !== undefined && !validContext(context)) invalidOverride(file, location, 'has invalid contextOnlySeqs')
+      return {
+        kind: 'chunks', chunks: readChunks(value['chunks'], file, location),
+        ...context === undefined ? {} : { contextOnlySeqs: context },
+      }
     }
     case 'throw': {
       const accepted = value['accepted']
@@ -1138,8 +1164,17 @@ export function installLlmReplay(ctx: Context, config: ReplayConfig): ReplayHand
   const dispose = providers.length > 0
     ? ctx.llm.registerAdapter(providers.map(provider => provider.id), new ReplayAdapter(providers, replay))
     : ctx.on('llm/stream', (options: GenerateOptions<string>, _next) => replay(options))
+  const disposeContext = ctx.on('compaction/summary-context', (sessionId, next) => {
+    const state = bound.get(sessionId)
+    const entry = state === undefined ? scripts[nextScript]?.entries[0] : state.entries[state.cursor]
+    if (entry?.kind !== 'chunks' || entry.contextOnlySeqs === undefined) return next()
+    return entry.contextOnlySeqs
+  })
   return {
-    dispose,
+    dispose() {
+      disposeContext()
+      dispose()
+    },
     assertConsumed(): void {
       const problems: string[] = []
       if (nextScript < scripts.length) {

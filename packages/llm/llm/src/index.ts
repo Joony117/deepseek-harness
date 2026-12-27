@@ -33,7 +33,7 @@ import type { ResolvedRetryPolicy } from './retry-policy.ts'
 import type { ProviderRequestId, ProviderTraceId } from './brand.ts'
 import { callConfigEquals } from './call-config.ts'
 import type { ConfigureCall, LlmCallConfig, LlmCallConfigAdapterDefaults } from './call-config.ts'
-import { fitOutputCap } from './output-cap.ts'
+import { estimateRequestInputTokens, fitOutputCap } from './output-cap.ts'
 import { HarnessError } from './error.ts'
 import type { BuiltinLlmFailureCode } from './error.ts'
 import { normalizeLlmFailure } from './adapter-failure.ts'
@@ -185,6 +185,8 @@ export interface PreparedLlmCall {
 export interface PreparedAdapterCall {
   /** Exact model metadata from the same adapter generation as {@link stream}. */
   readonly model: LlmResolvedModelInfo
+  /** Resolve image pricing from this generation only when projected images need it. */
+  imageRequestPricing?(): LlmImageRequestPricing | undefined
   /** Dispatch through that generation without re-reading dynamic connection facts. */
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
 }
@@ -1022,7 +1024,7 @@ export class LlmRuntime extends TypertRemoteService {
           registration,
           config: resolvedConfig,
           modelInfo,
-          dispatch: options => adapterCall.stream(options),
+          adapterCall,
         })
       },
     })
@@ -1072,6 +1074,46 @@ export class LlmRuntime extends TypertRemoteService {
   }
 
   /**
+   * Price the same file handles, images, tool declarations and messages used at dispatch.
+   * @param options - request or prefix to price without changing the original messages.
+   * @param modelInfo - resolved capabilities of the target model.
+   * @returns estimated tokens before any output reservation.
+   */
+  estimateInputTokens(options: GenerateOptions, modelInfo: LlmResolvedModelInfo): number {
+    const projected = this.projectRequest(options, modelInfo)
+    const pricing = projected.messages.some(message => contentHasImage(message.content))
+      ? this.imageRequestPricing(options.provider, options.model)
+      : undefined
+    return estimateRequestInputTokens(projected, pricing)
+  }
+
+  private projectRequest(resolvedOptions: GenerateOptions, modelInfo: LlmResolvedModelInfo): GenerateOptions {
+    // Files are never dispatched natively: every route receives handle text.
+    let projectedMessages: readonly RequestMessage[] = resolvedOptions.messages
+    if (projectedMessages.some(message => contentHasFile(message.content))) {
+      projectedMessages = projectFilesToText(projectedMessages, ref => this.fileReadPath(ref))
+    }
+    if (modelInfo.inputModalities !== undefined
+      && !modelInfo.inputModalities.includes('image')
+      && projectedMessages.some(message => contentHasImage(message.content))) {
+      projectedMessages = projectImagesForTextModel(projectedMessages)
+    }
+    // Tool changes are logged on every route; the route's declared mode selects what it receives.
+    const projectedTools = projectToolUpdates(projectedMessages, resolvedOptions.tools, modelInfo.toolUpdate, resolvedOptions.toolHistory)
+    projectedMessages = projectedTools.messages
+    let projectedOptions = resolvedOptions
+    if (projectedMessages !== resolvedOptions.messages || projectedTools.tools !== resolvedOptions.tools) {
+      projectedOptions = {
+        ...resolvedOptions,
+        messages: projectedMessages as RequestMessage[],
+        ...projectedTools.tools === undefined ? {} : { tools: projectedTools.tools as ToolSchema[] },
+      }
+      if (Object.isFrozen(resolvedOptions)) deepFreeze(projectedOptions)
+    }
+    return projectedOptions
+  }
+
+  /**
    * Final adapter boundary. Adapter selection, dispatch, iterator construction,
    * and iteration failures become one terminal failure chunk. Middleware and
    * downstream consumer failures remain thrown plugin or consumer errors.
@@ -1088,16 +1130,13 @@ export class LlmRuntime extends TypertRemoteService {
       const adapter = registration.adapter
       let modelInfo: LlmResolvedModelInfo
       let resolvedConfig: LlmCallConfig
-      let dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+      const adapterCall = prepared?.adapterCall ?? await adapter.prepareCall(options.provider, options.model, options.signal)
       if (prepared === undefined) {
-        const adapterCall = await adapter.prepareCall(options.provider, options.model, options.signal)
         modelInfo = this.normalizeModelInfo(registration, options.model, adapterCall.model)
         resolvedConfig = this.resolveCallWithInfo(options, modelInfo).config
-        dispatch = options => adapterCall.stream(options)
       } else {
         modelInfo = prepared.modelInfo
         resolvedConfig = prepared.config
-        dispatch = prepared.dispatch
       }
       if (prepared !== undefined && !callConfigEquals(options, resolvedConfig)) {
         throw new LlmError(
@@ -1110,35 +1149,22 @@ export class LlmRuntime extends TypertRemoteService {
         : Object.isFrozen(options)
           ? deepFreeze({ ...options, ...resolvedConfig })
           : { ...options, ...resolvedConfig }
-      // Files are never dispatched natively: every route receives handle text.
-      let projectedMessages: readonly RequestMessage[] = resolvedOptions.messages
-      if (projectedMessages.some(message => contentHasFile(message.content))) {
-        projectedMessages = projectFilesToText(projectedMessages, ref => this.fileReadPath(ref))
+      let projectedOptions = this.projectRequest(resolvedOptions, modelInfo)
+      const contextWindow = modelInfo.context?.contextWindow
+      let pricing: LlmImageRequestPricing | undefined
+      if (projectedOptions.maxTokens !== undefined && contextWindow !== undefined
+        && projectedOptions.messages.some(message => contentHasImage(message.content))) {
+        pricing = adapterCall.imageRequestPricing === undefined
+          ? adapter.imageRequestPricing(options.provider, options.model)
+          : adapterCall.imageRequestPricing()
       }
-      if (modelInfo.inputModalities !== undefined
-        && !modelInfo.inputModalities.includes('image')
-        && projectedMessages.some(message => contentHasImage(message.content))) {
-        projectedMessages = projectImagesForTextModel(projectedMessages)
-      }
-      // Tool changes are logged on every route; the route's declared mode selects what it receives.
-      const projectedTools = projectToolUpdates(projectedMessages, resolvedOptions.tools, modelInfo.toolUpdate, resolvedOptions.toolHistory)
-      projectedMessages = projectedTools.messages
-      let projectedOptions = resolvedOptions
-      if (projectedMessages !== resolvedOptions.messages || projectedTools.tools !== resolvedOptions.tools) {
-        projectedOptions = {
-          ...resolvedOptions,
-          messages: projectedMessages as RequestMessage[],
-          ...projectedTools.tools === undefined ? {} : { tools: projectedTools.tools as ToolSchema[] },
-        }
-        if (Object.isFrozen(resolvedOptions)) deepFreeze(projectedOptions)
-      }
-      const maxTokens = fitOutputCap(projectedOptions, modelInfo.context?.contextWindow)
+      const maxTokens = fitOutputCap(projectedOptions, contextWindow, pricing)
       if (maxTokens !== undefined && projectedOptions.maxTokens !== undefined && maxTokens < projectedOptions.maxTokens) {
         projectedOptions = { ...projectedOptions, maxTokens }
         if (Object.isFrozen(resolvedOptions)) Object.freeze(projectedOptions)
         lowered = maxTokens
       }
-      const stream = dispatch(this.forAdapter(projectedOptions, adapter))
+      const stream = adapterCall.stream(this.forAdapter(projectedOptions, adapter))
       iterator = stream[Symbol.asyncIterator]()
     } catch (error: unknown) {
       yield adapterFailureChunk(error, options.signal)
@@ -1238,7 +1264,7 @@ interface PreparedDispatch {
   readonly registration: AdapterRegistration
   readonly config: LlmCallConfig
   readonly modelInfo: LlmResolvedModelInfo
-  readonly dispatch: (options: GenerateOptions) => AsyncIterable<StreamChunk>
+  readonly adapterCall: PreparedAdapterCall
 }
 
 export default LlmRuntime

@@ -96,10 +96,26 @@ interface CompactionTransactionOptions {
   readonly toolResultLimits: ToolResultLimits
 }
 
-interface CompactionEntryState {
-  readonly openTurn: number | null
-  readonly unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
-  readonly latestEndSeedSeq: SessionSeq | undefined
+interface CompactionLock {
+  readonly active: string | null
+  readonly overlap: boolean
+}
+
+/**
+ * Advance the durable lock for projection and synchronous region admission.
+ * Only a seed can release overlapping starts.
+ * @param state - current compaction lock.
+ * @param event - next lifecycle marker in log order.
+ * @returns the lock after applying this marker.
+ */
+export function advanceCompactionLock(
+  state: CompactionLock,
+  event: SessionEvent<'compaction/start' | 'compaction/end' | 'session/end-seed'>,
+): CompactionLock {
+  if (event.type === 'session/end-seed') return { active: null, overlap: false }
+  if (event.type === 'compaction/start') return { active: event.data.compactionId, overlap: state.active !== null }
+  if (!state.overlap && event.data.compactionId === state.active) return { active: null, overlap: false }
+  return state
 }
 
 /**
@@ -260,11 +276,7 @@ export async function compactSurfaceRegion(
   if (options.owner === null) signal?.throwIfAborted()
   const selection = validateSurfaceRegion(session, start, end)
   const entryState = inspectCompactionEntryState(session)
-  assertCompactionInactive(
-    entryState.unmatchedCompactionStart,
-    entryState.latestEndSeedSeq,
-    'compaction',
-  )
+  assertCompactionInactive(entryState.active, 'compaction')
 
   let owner: number | null
   if (options.owner === null) {
@@ -376,21 +388,8 @@ function throwManualFailure(failure: TransactionFailure): never {
   )
 }
 
-/**
- * Reject a durable unmatched compaction marker unless a later constructor-seed
- * boundary proves that its owner belongs to an earlier session lifecycle.
- * @param unmatchedCompactionStart - latest unmatched opening marker, if any.
- * @param latestEndSeedSeq - newest constructor-seed boundary, if any.
- * @param stage - operation label included in the busy diagnostic.
- */
-function assertCompactionInactive(
-  unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined,
-  latestEndSeedSeq: SessionSeq | undefined,
-  stage: string,
-): void {
-  if (unmatchedCompactionStart === undefined
-    || (latestEndSeedSeq !== undefined
-      && latestEndSeedSeq > unmatchedCompactionStart.seq)) return
+function assertCompactionInactive(active: string | null, stage: string): void {
+  if (active === null) return
   throw new ManualCompactionError(
     'busy',
     `${stage}: compaction already in progress; the session compaction lock is already active`,
@@ -403,12 +402,7 @@ function assertCompactionInactive(
  * @param stage - operation label included in the busy diagnostic.
  */
 export function assertNoActiveCompaction(session: Session, stage: string): void {
-  const entryState = inspectCompactionEntryState(session)
-  assertCompactionInactive(
-    entryState.unmatchedCompactionStart,
-    entryState.latestEndSeedSeq,
-    stage,
-  )
+  assertCompactionInactive(inspectCompactionEntryState(session).active, stage)
 }
 
 /** Validate one requested surface-position span before asynchronous work begins. */
@@ -528,7 +522,12 @@ function inputTokens(prepared: Pick<PreparedCompaction, 'fixedTokens' | 'inputSc
  * which reports none. Undefined for any other failure.
  */
 function inputLimit(error: unknown, prepared: PreparedCompaction): number | undefined {
-  if (error instanceof SummaryTooLargeError) return error.inputBudgetTokens
+  if (error instanceof SummaryTooLargeError) {
+    // The selected nodes are priced for the session. Reserve the target's extra cost
+    // here, then reprice the actual remaining occurrences on the next attempt.
+    const extra = (error.inputTokens ?? prepared.input.inputTokens) - prepared.input.inputTokens
+    return error.inputBudgetTokens - Math.max(0, extra)
+  }
   if (error instanceof LlmError && error.code === CONTEXT_WINDOW_EXCEEDED_CODE) {
     return Math.floor(prepared.input.inputTokens / 2)
   }
@@ -731,6 +730,7 @@ function summaryCallRecord(result: SummaryResult) {
     rawOutput: result.rawOutput,
     llmStreamCall: true as const,
     ...result.rejectedOutput === undefined ? {} : { rejectedOutput: result.rejectedOutput },
+    ...result.contextOnlySeqs === undefined ? {} : { contextOnlySeqs: [...result.contextOnlySeqs] },
   }
 }
 
@@ -831,39 +831,23 @@ function buildSummarizationInput(
   }
 }
 
-/** Inspect open-turn, unmatched-compaction, and latest seed-boundary state independently. */
-function inspectCompactionEntryState(session: Session): CompactionEntryState {
-  let openTurn: number | null = null
-  let openTurnStateKnown = false
-  let unmatchedCompactionStart: SessionEvent<'compaction/start'> | undefined
-  let compactionEntryStateKnown = false
-  let latestEndSeedSeq: SessionSeq | undefined
+/** Inspect the open turn and replay only lock markers newer than the latest seed. */
+function inspectCompactionEntryState(session: Session): { openTurn: number | null; active: string | null } {
+  let openTurn: number | null | undefined
+  const markers: SessionEvent<'compaction/start' | 'compaction/end'>[] = []
+  let seeded = false
   for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
     // Existing Session history read; migration deferred.
     // oxlint-disable-next-line typescript/no-non-null-assertion, typescript/no-deprecated
     const event = session.eventAt(SessionSeq(seq))!
-    if (latestEndSeedSeq === undefined && event.type === 'session/end-seed') {
-      latestEndSeedSeq = event.seq
+    if (event.type === 'session/end-seed') seeded = true
+    if (!seeded && (event.type === 'compaction/start' || event.type === 'compaction/end')) markers.push(event)
+    if (openTurn === undefined) {
+      if (event.type === 'turn/start') openTurn = event.data.turn
+      if (event.type === 'turn/end') openTurn = null
     }
-    if (!compactionEntryStateKnown) {
-      if (event.type === 'compaction/start') {
-        unmatchedCompactionStart = event
-        compactionEntryStateKnown = true
-      } else if (event.type === 'compaction/end') {
-        compactionEntryStateKnown = true
-      }
-    }
-    if (!openTurnStateKnown) {
-      if (event.type === 'turn/start') {
-        openTurn = event.data.turn
-        openTurnStateKnown = true
-      } else if (event.type === 'turn/end') {
-        openTurnStateKnown = true
-      }
-    }
-    if (openTurnStateKnown
-      && compactionEntryStateKnown
-      && latestEndSeedSeq !== undefined) break
+    if (seeded && openTurn !== undefined) break
   }
-  return { openTurn, unmatchedCompactionStart, latestEndSeedSeq }
+  const lock = markers.reverse().reduce<CompactionLock>(advanceCompactionLock, { active: null, overlap: false })
+  return { openTurn: openTurn ?? null, active: lock.active }
 }
