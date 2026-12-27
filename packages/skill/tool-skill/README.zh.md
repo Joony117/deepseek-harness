@@ -47,7 +47,7 @@ skill 发现、目录更新与显式 skill 调用均使用 Session 的当前工�
 |---|---|---|
 | `catalogDescriptionMaxLength` | `500` | 会话目录中渲染的规范化描述最大长度；最小为 3 |
 | `excludedSkills` | `[]` | 此工具按确切名称排除的 Skill，对会话目录、按名加载和用户的 `/name` 调用均生效 |
-| `dedupeVisibleSkills` | `false` | 当相同的完整结果仍然可见时，缩短模型再次直接调用工具所看到的结果 |
+| `dedupeVisibleSkills` | `false` | 当 `ctx.tokenMeter` 可用且相同的完整结果仍然可见时，缩短模型再次直接调用工具所看到的结果 |
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-tool-skill)是每个受支持字段的穷尽式真源。
 
@@ -175,9 +175,7 @@ A user may also invoke a skill directly; its <skill_content> block then appears 
 
 #### 模型看到什么
 
-成功调用使用下方结果模板，以及提供方管理的资源指引、目录资源指引、URL 资源指引或不透明资源指引。模型可以切换宿主时，目录资源指引的第一行以 `on host "<host>"` 结尾，结果值的 `resourceBase.host` 保存该宿主名称。
-
-启用 `dedupeVisibleSkills: true` 后，模型再次直接调用工具时可能收到“The full instructions for this skill are already visible above.”。插件会核对当前会话中的先前调用和完整结果，包括 skill 名称、提供方、检出目录和资源基址。插件仍会加载 skill、检查权限并返回完整的结构化值。正文发生变化、先前的结果被裁剪或插件重新实例化时，工具会返回完整结果。显式 `/name` 调用和程序内调用仍会得到完整指令。
+成功调用使用下方的结果模板和资源指引。模型可以切换宿主时，目录资源指引的第一行以 `on host "<host>"` 结尾，`resourceBase.host` 保存该宿主名称。启用 `dedupeVisibleSkills: true` 且令牌计量服务可用时，模型再次直接调用工具可能收到“This skill was loaded earlier. If its instructions are missing or incomplete, load it again.”。插件会确认先前的调用和相同的完整指令仍然可见，并核对名称、提供方、检出目录和资源基址。插件仍会加载 skill、检查权限并返回完整的结构化值。结果发生变化或被裁剪、插件重新实例化、用户显式调用 `/name` 或程序内部调用工具时，都会得到完整指令。
 
 ##### Skill 结果模板
 
@@ -223,7 +221,7 @@ Load referenced resources only as needed.
 
 #### Token 影响
 
-已加载指令是取决于数据的工具结果 token，并在后续步骤中重新发送，直到压缩；不会制作重复的 `agent.inject()` 副本。
+后续步骤会重新发送工具结果，直到压缩。插件恢复完整指令时，令牌计量服务会减去提示所占的 token 数，再加上恢复后的结果所占的 token 数。回放时也按此规则计量。
 
 #### KV Cache 影响
 

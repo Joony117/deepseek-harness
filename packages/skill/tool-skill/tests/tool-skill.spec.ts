@@ -1,6 +1,7 @@
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { afterEach, describe, expect, it, onTestFinished } from 'vitest'
 import { createUnpublishedSession, MemorySessionDataService, unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
 import assert from 'node:assert/strict'
@@ -1339,13 +1340,14 @@ describe('dsh-tool-skill', () => {
 })
 
 describe('repeated direct skill loads', () => {
-  const notice = [{ type: 'text', text: 'The full instructions for this skill are already visible above.' }]
+  const notice = [{ type: 'text', text: 'This skill was loaded earlier. If its instructions are missing or incomplete, load it again.' }]
 
-  async function fixture(config: toolSkill.Config = { dedupeVisibleSkills: true }) {
+  async function fixture(config: toolSkill.Config = { dedupeVisibleSkills: true }, metered = true) {
     const home = await tempDir('visible-skill')
     let host: string | undefined
     const ctx = await setup(home, config, () => host === undefined ? undefined : { id: host, cwd: home })
     onTestFinished(() => ctx.fiber.dispose())
+    if (metered) await ctx.plugin(TokenMeter)
     const agent = await agentForCwd(ctx, home)
     const { session } = agent
     openMessageTurn(session)
@@ -1371,6 +1373,11 @@ describe('repeated direct skill loads', () => {
     const compactFirst = async () => {
       const first = (await session.readEvents()).find(event => event.type === 'tool/result')
       assert(first !== undefined, 'missing first tool result')
+      session.append('compaction/prune', {
+        shadowedRange: { start: first.seq, end: first.seq },
+        shadowedSeqs: [first.seq],
+        shadowedTokenCount: ctx.tokenMeter.estimateMessage(first.data.message),
+      })
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: 'summary' }], source: checkpointSource('first-skill'),
       }), { surfaceOp: { op: 'replace', startSeq: first.seq, endSeq: first.seq }, sourceEventSeqs: [first.seq] })
@@ -1383,6 +1390,13 @@ describe('repeated direct skill loads', () => {
     const [first, second] = await run('first', 'again')
     expect(JSON.stringify(first?.content)).toContain('First body.')
     expect(second).toEqual(first)
+  })
+
+  it('keeps both complete bodies when the token meter is unavailable', async () => {
+    const { run } = await fixture({ dedupeVisibleSkills: true }, false)
+    const [first, again] = await run('first', 'again')
+    expect(JSON.stringify(first?.content)).toContain('First body.')
+    expect(again).toEqual(first)
   })
 
   it('shortens only settled, visible repeats while retaining the structured value and both call IDs', async () => {
@@ -1402,16 +1416,25 @@ describe('repeated direct skill loads', () => {
     expect(reload).toEqual(first)
   })
 
-  it('restores the notice as a full result if pre-step compaction removed its reference', async () => {
+  it('prices the restored full result after pre-step compaction, including on replay', async () => {
     const { ctx, agent, session, run, compactFirst } = await fixture()
     const [first] = await run('first')
     const [again] = await run('again')
     expect(again?.content).toEqual(notice)
+    const projected = (current: Agent['session']) =>
+      ctx.sessionProjections.getProjections(current).values.contextBreakdown?.messageTokens
+    const visible = () => session.deriveMessages().reduce((sum, m) => sum + ctx.tokenMeter.estimateMessage(m), 0)
+    expect(projected(session)).toBe(visible())
     await compactFirst()
     await fireStep(ctx, agent, 1, 3)
     expect(session.deriveMessages().filter(message => message.role === 'tool')).toMatchObject([
       { toolCallId: 'again', content: first?.content, isError: false },
     ])
+    expect(projected(session)).toBe(visible())
+    const replay = await createUnpublishedSession(ctx, {
+      id: session.header.id, header: session.header, seed: await session.readEvents(),
+    })
+    expect(projected(replay)).toBe(visible())
   })
 
   it('rechecks body, provider and selected host even when their rendered resource hints match', async () => {

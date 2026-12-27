@@ -1164,24 +1164,60 @@ describe('same-session goal driving', () => {
   })
 
   it('keeps an existing reservation when a job starts after the prompt is queued', async () => {
-    const test = await harness([textResponse('reserved round')])
+    const test = await harness([textResponse('reserved round'), textResponse('next round')])
     const jobs = provideJobs(test.ctx)
     await jobs.subscribed
     const started = Promise.withResolvers<JobView>()
     onInboxMessage(test.ctx, test.agent, (message) => {
-      if (message.source.kind === 'goal' && message.source.round > 0) {
+      if (message.source.kind === 'goal' && message.source.round === 1) {
         started.resolve(jobs.add({ owner: test.agent.session.id, status: 'running' }))
       }
     })
-    test.ctx.goals.create(test.agent, { objective: 'honor the reservation', maxGoalRounds: 1 })
+    test.ctx.goals.create(test.agent, { objective: 'honor the reservation', maxGoalRounds: 2 })
     const pending = await started.promise
     await test.agent.whenIdle()
     expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', roundsStarted: 1 })
 
-    jobs.settle(pending)
+    const settlement = jobs.settle(pending)
+    jobs.emit(settlement)
     const goal = await waitForGoal(test.ctx, test.agent, current => current?.phase === 'blocked')
     expect(goal?.blockedReason?.code).toBe('round-limit')
-    expect(test.adapter.requests).toHaveLength(1)
+    expect(goal?.roundsStarted).toBe(2)
+    expect(test.adapter.requests).toHaveLength(2)
+  })
+
+  it.each(['unload', 'unload without idle', 'user cancel'] as const)('releases a completed round with an open job (%s)', async (action) => {
+    const test = await harness([textResponse('started job'), 'hang'])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const started = Promise.withResolvers<JobView>()
+    const human = createUserMessage({ content: [{ type: 'text', text: 'human work' }], source: { kind: 'user' } })
+    onClaimedMessage(test.ctx, test.agent, (message) => {
+      if (message.source.kind === 'goal' && message.source.round === 1) {
+        started.resolve(jobs.add({ owner: test.agent.session.id, status: 'running' }))
+        if (action === 'unload without idle') test.agent.followup(human)
+      }
+    })
+    test.ctx.goals.create(test.agent, { objective: 'wait for the job', maxGoalRounds: 1 })
+    await started.promise
+    if (action !== 'unload without idle') {
+      await test.agent.whenIdle()
+      test.agent.followup(human)
+    }
+    await waitForRequests(test.adapter, 2)
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', activation: 'armed', roundsStarted: 1 })
+    expect(requestText(test.adapter.requests[1]!)).toContain('human work')
+    if (action !== 'user cancel') {
+      const queued = createUserMessage({ content: [{ type: 'text', text: 'follow-up' }], source: { kind: 'user' } })
+      test.agent.followup(queued)
+      await test.driver.dispose()
+      expect(test.adapter.requests[1]!.signal?.aborted).toBe(false)
+      expect(test.agent.inbox.nextTurn).toEqual([queued])
+    }
+    test.agent.cancel({ kind: 'user' })
+    await test.agent.whenIdle()
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', activation: 'disarmed', roundsStarted: 1 })
+    expect(goalOperations(test.agent)).not.toContain('pause')
   })
 
   it('reserves a round only after progressing descendants settle', async () => {
@@ -1343,6 +1379,7 @@ describe('same-session goal driving', () => {
     await vi.waitFor(() => { expect(unloading).toBeDefined() })
     await unloading
 
+    expect(test.agent.inbox.nextTurn).toEqual([])
     expect(test.ctx.goals.get(test.agent)).toMatchObject({
       phase: 'active',
       activation: 'disarmed',
@@ -1494,7 +1531,7 @@ describe('same-session goal driving', () => {
     expect(test.adapter.requests).toHaveLength(0)
   })
 
-  it('awaits a claimed reservation stuck in pre-step during teardown without cancelling', async () => {
+  it('withdraws only its own returned claim when unloading during pre-step', async () => {
     const test = await harness([])
     let release: (() => void) | undefined
     test.ctx.on('agent/pre-step', async ({ messages }, next) => {
@@ -1505,6 +1542,8 @@ describe('same-session goal driving', () => {
     })
     test.ctx.goals.create(test.agent, { objective: 'unload during pre-step' })
     await vi.waitFor(() => { expect(release).toBeDefined() })
+    const human = createUserMessage({ content: [{ type: 'text', text: 'follow-up' }], source: { kind: 'user' } })
+    test.agent.followup(human)
 
     const disposal = Promise.resolve(test.driver.dispose())
     await waitForGoal(test.ctx, test.agent, goal => goal?.activation === 'disarmed')
@@ -1512,6 +1551,7 @@ describe('same-session goal driving', () => {
     await disposal
 
     expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', roundsStarted: 0 })
+    expect(test.agent.inbox.nextTurn).toEqual([human])
     expect(test.adapter.requests).toHaveLength(0)
     expect(test.agent.session.snapshotEvents().some(event => event.type === 'turn/start')).toBe(true)
   })

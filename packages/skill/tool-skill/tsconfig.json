@@ -24,6 +24,12 @@
       "path": "../../llm/llm"
     },
     {
+      "path": "../../llm/token-meter"
+    },
+    {
+      "path": "../../compaction/compaction/tsconfig.host.json"
+    },
+    {
       "path": "../../core/agent"
     },
     {

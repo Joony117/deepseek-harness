@@ -29,11 +29,12 @@ interface RoundIdentity {
   readonly round: number
 }
 
-/** One queued, claimed, or admitted goal message retained until whole-agent quiescence. */
+/** A reservation owns cancellation only during the turn that claimed it. */
 interface RoundAttempt extends RoundIdentity {
   readonly messageId: MessageId
   readonly content: ContentBlock[]
   phase: 'queued' | 'claimed' | 'admitted'
+  turn: number | undefined
   cancelled: boolean
   stale: boolean
 }
@@ -122,6 +123,7 @@ export function apply(ctx: Context): void {
       || state.stopping
       || ctx.agents.get(agent.id) !== agent
       || agent.status !== 'idle'
+      || state.attempt !== undefined
       || state.competingQueued) return false
 
     const owner = agent.session.id
@@ -175,14 +177,6 @@ export function apply(ctx: Context): void {
       if (!readyAfterCheckpoint(state)) return
     }
 
-    const attempt = state.attempt
-    if (attempt !== undefined) {
-      state.attempt = undefined
-      state.needsCheckpoint = true
-      state.requested = true
-      return
-    }
-
     const goal = currentGoal(state)
     if (!drivable(goal)) return
     // A round started while descendants progress would only wait for them.
@@ -214,6 +208,7 @@ export function apply(ctx: Context): void {
       messageId: message.id,
       content,
       phase: 'queued',
+      turn: undefined,
       cancelled: false,
       stale: false,
     }
@@ -323,10 +318,11 @@ export function apply(ctx: Context): void {
           && attempt.goalId === goal.id && attempt.revision === goal.revision
         // A reservation still queued when the agent reaches idle cannot run:
         // withdraw it so human input queued behind it is not stranded.
-        if (pause || attempt?.phase === 'queued') {
+        if (attempt !== undefined) {
           state.attempt = undefined
+          state.needsCheckpoint = true
           try {
-            if (attempt.phase === 'queued') agent.inbox.remove(attempt.messageId)
+            if (attempt.phase !== 'admitted') agent.inbox.remove(attempt.messageId)
             if (pause) ctx.goals.pause(agent, goalRef(goal))
           } catch (error: unknown) {
             ctx.logger.warn(`goal-round-driver: could not settle cancelled goal round for agent "${agent.id}": ${renderThrown(error)}`)
@@ -357,11 +353,12 @@ export function apply(ctx: Context): void {
       state.competingQueued = true
       if (attempt?.phase === 'queued') attempt.stale = true
     })
-    ctx.on('agent/inbox/claimed', ({ agent, message }) => {
+    ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
       const state = stateFor(agent)
       const attempt = state.attempt
-      if (attempt !== undefined && sameQueued(message.content, message.source, attempt)) {
+      if (attempt?.messageId === message.id && sameQueued(message.content, message.source, attempt)) {
         attempt.phase = 'claimed'
+        attempt.turn = turn
       }
     })
     ctx.on('agent/inbox/discarded', ({ agent, message }) => {
@@ -382,7 +379,18 @@ export function apply(ctx: Context): void {
             state.attempt.phase = 'admitted'
           }
           return
-        case 'turn/end':
+        case 'turn/end': {
+          const attempt = state.attempt
+          const owned = attempt?.turn === event.data.turn
+          if (owned) {
+            attempt.turn = undefined
+            // The next turn can start without an idle edge, even while a job
+            // delays this round's checkpoint and the next reservation.
+            if (attempt.phase === 'admitted' && event.data.reason.kind === 'completed') {
+              state.attempt = undefined
+              state.needsCheckpoint = true
+            }
+          }
           if (event.data.reason.kind === 'max-tokens') {
             disarm(state)
             return
@@ -395,11 +403,10 @@ export function apply(ctx: Context): void {
             disarm(state)
             return
           }
-          if (state.attempt?.phase === 'claimed' || state.attempt?.phase === 'admitted') {
-            state.attempt.cancelled = true
-          }
+          if (owned) attempt.cancelled = true
           else disarm(state)
           return
+        }
         default:
           return
       }
@@ -506,10 +513,15 @@ export function apply(ctx: Context): void {
         const attempt = state.attempt
         if (attempt !== undefined) {
           attempt.stale = true
-          /* v8 ignore next -- followup reserves the live agent before publishing a queued attempt */
-          if (state.agent.status === 'running') {
-            state.agent.cancel({ kind: 'parent' })
-            waits.push(state.agent.whenIdle())
+          if (attempt.phase === 'queued') {
+            state.agent.inbox.remove(attempt.messageId)
+          } else if (attempt.turn !== undefined && state.agent.status === 'running') {
+            state.agent.cancel({ kind: 'parent' }, { keepInbox: true })
+            waits.push(state.agent.whenIdle().then(() => {
+              // A cancellation before step/start returns the unopened claim.
+              // Our status listener can already be inactive during unload.
+              if (attempt.phase === 'claimed') state.agent.inbox.remove(attempt.messageId)
+            }))
           }
         }
         if (state.run !== undefined) waits.push(state.run)

@@ -61,7 +61,7 @@ export type SubagentErrorCode =
   | 'DUPLICATE_CHILD'
   /** The subagent tree is draining and admits no new work. */
   | 'DRAINING'
-  /** The operation was cancelled by its caller. */
+  /** The caller cancelled the operation or an execution limit stopped the target or an ancestor. */
   | 'CANCELLED'
   /** A cold child cannot be restored from its persisted state. */
   | 'NOT_RESUMABLE'

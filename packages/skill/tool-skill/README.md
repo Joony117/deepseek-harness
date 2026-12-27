@@ -47,7 +47,7 @@ Load the plugin together with the skill registry and at least one provider.
 |---|---|---|
 | `catalogDescriptionMaxLength` | `500` | Maximum normalized description length rendered in the session catalog; minimum 3 |
 | `excludedSkills` | `[]` | Exact skill names this tool omits from the session catalog, named loads and user `/name` invocations |
-| `dedupeVisibleSkills` | `false` | Shorten a repeated direct model call when its full, identical result is still visible |
+| `dedupeVisibleSkills` | `false` | With `ctx.tokenMeter` available, shorten a repeated direct model call when its full, identical result is still visible |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-tool-skill) is the exhaustive source for every accepted field.
 
@@ -175,9 +175,7 @@ Prefix-stable while the tool definition and visibility are unchanged. Shadowing,
 
 #### What the model sees
 
-A successful call uses the result template and the provider-managed, directory, URL, or opaque resource guidance below. While the model can switch hosts, the first line of the directory guidance ends with `on host "<host>"`, and the result value's `resourceBase.host` holds that host name.
-
-With `dedupeVisibleSkills: true`, a repeated direct model call can return “The full instructions for this skill are already visible above.” The plugin checks the earlier call and complete result in the current conversation, including the skill name, provider, checkout and resource base. It still loads the skill, checks permissions and returns the full structured value. A changed body, a pruned result or a new plugin instance requires a full result. Explicit `/name` invocations and calls inside programs keep their full instructions.
+A successful call uses the result template and resource guidance below. When the model can switch hosts, directory guidance ends its first line with `on host "<host>"` and `resourceBase.host` holds the host name. With `dedupeVisibleSkills: true` and a token meter, a repeated direct call can return “This skill was loaded earlier. If its instructions are missing or incomplete, load it again.” The plugin checks that the earlier call and identical full instructions remain visible for the same name, provider, checkout and resource base. It still loads the skill, checks permissions and returns the full structured value. Changed or pruned results, a new plugin instance, explicit `/name` invocations and calls inside programs get full instructions.
 
 ##### Skill result template
 
@@ -223,7 +221,7 @@ Load referenced resources only as needed.
 
 #### Token effect
 
-Loaded instructions are data-dependent tool-result tokens, resent on later steps until compaction; no duplicate `agent.inject()` copy is made.
+Later steps resend the tool result until compaction. When the plugin restores full instructions, the token meter subtracts the notice and adds the restored result, including on replay.
 
 #### KV Cache effect
 

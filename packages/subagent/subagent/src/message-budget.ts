@@ -15,11 +15,13 @@ export class MessageBudget {
   private steps = 0
   private spentMs = 0
   private runningSince: number | undefined
-  private deadlineTimer: ReturnType<typeof setTimeout> | undefined
-  private stallTimer: ReturnType<typeof setTimeout> | undefined
+  private deadlineAt = Infinity
+  private stallAt = Infinity
+  private timer: ReturnType<typeof setTimeout> | undefined
   private done = false
   private suspended = false
   private readonly parentMessages = new Set<MessageId>()
+  private readonly discardedIds = new Set<MessageId>()
 
   /**
    * @param limits - the provider's configured limits.
@@ -49,42 +51,63 @@ export class MessageBudget {
   }
 
   /**
+   * An edit or re-steer may synchronously put the same id back in either queue.
+   * @param messageId - the removed inbox entry.
+   */
+  discarded(messageId: MessageId): void {
+    if (!this.parentMessages.has(messageId)) return
+    const scheduled = this.discardedIds.size > 0
+    this.discardedIds.add(messageId)
+    if (scheduled) return
+    queueMicrotask(() => {
+      for (const id of this.discardedIds) {
+        if (this.parentMessages.has(id) && !this.isPending(id)) this.parentMessages.delete(id)
+      }
+      this.discardedIds.clear()
+    })
+  }
+
+  /**
    * Restart all limits for a claimed assignment.
    * @param messageId - the claimed message.
    */
   claimed(messageId: MessageId): void {
+    const now = performance.now()
+    if (this.expired(now)) return
     if (!this.parentMessages.delete(messageId)) return
     this.steps = 0
     this.spentMs = 0
     if (this.runningSince === undefined) return
-    this.runningSince = performance.now()
-    this.armDeadline()
-    this.armStall()
+    this.resume(now)
   }
 
   /** Resume the deadline and open a fresh stall window. */
   running(): void {
     if (this.done || this.suspended || this.runningSince !== undefined) return
-    this.runningSince = performance.now()
-    this.armDeadline()
-    this.armStall()
+    this.resume(performance.now())
   }
 
   /** Bank elapsed running time and end any cancellation suspension. */
   idle(): void {
-    this.pause()
+    const now = performance.now()
+    if (this.expired(now)) return
+    this.pause(now)
     this.suspended = false
   }
 
   /** Suspend all limits while the cancelled turn unwinds. */
   cancelled(): void {
-    this.pause()
+    this.pause(performance.now())
     this.suspended = true
   }
 
   /** Refresh the stall window on each step proposal, even if later rejected. */
   stepProposed(): void {
-    if (this.runningSince !== undefined) this.armStall()
+    if (this.runningSince === undefined) return
+    const now = performance.now()
+    if (this.expired(now) || this.limits.stallMs === undefined) return
+    this.stallAt = now + this.limits.stallMs
+    this.schedule()
   }
 
   /**
@@ -92,11 +115,13 @@ export class MessageBudget {
    * @returns whether the step may run without exceeding `maxSteps`.
    */
   stepEntered(): boolean {
-    if (this.done) return false
+    if (this.done || this.expired(performance.now())) return false
     if (this.suspended) return true
-    this.steps += 1
     const { maxSteps } = this.limits
-    if (maxSteps === undefined || this.steps <= maxSteps) return true
+    if (maxSteps === undefined || this.steps < maxSteps) {
+      this.steps += 1
+      return true
+    }
     const unit = maxSteps === 1 ? 'step' : 'steps'
     this.exceed(`child stopped after its limit of ${maxSteps} model ${unit}`)
     return false
@@ -107,39 +132,44 @@ export class MessageBudget {
     this.done = true
     this.runningSince = undefined
     this.parentMessages.clear()
-    this.clearTimers()
+    this.discardedIds.clear()
+    this.clearTimer()
   }
 
-  private pause(): void {
+  private pause(now: number): void {
     if (this.runningSince === undefined) return
-    this.spentMs += performance.now() - this.runningSince
+    this.spentMs += now - this.runningSince
     this.runningSince = undefined
-    this.clearTimers()
+    this.clearTimer()
   }
 
-  private armDeadline(): void {
-    const { deadlineMs } = this.limits
-    if (deadlineMs === undefined) return
-    clearTimeout(this.deadlineTimer)
-    this.deadlineTimer = setTimeout(() => {
-      this.exceed(`child stopped at its ${deadlineMs}ms deadline`)
-    }, Math.max(0, deadlineMs - this.spentMs))
+  private resume(now: number): void {
+    this.runningSince = now
+    this.deadlineAt = now + (this.limits.deadlineMs ?? Infinity) - this.spentMs
+    this.stallAt = now + (this.limits.stallMs ?? Infinity)
+    this.schedule()
   }
 
-  private armStall(): void {
-    const { stallMs } = this.limits
-    if (stallMs === undefined) return
-    clearTimeout(this.stallTimer)
-    this.stallTimer = setTimeout(() => {
-      this.exceed(`child stopped: no new model step started for ${stallMs}ms`)
-    }, stallMs)
+  /** Synchronous work can pass both limits before either timer gets a turn. */
+  private expired(now: number): boolean {
+    if (this.runningSince === undefined || now < Math.min(this.deadlineAt, this.stallAt)) return false
+    if (this.deadlineAt <= this.stallAt) this.exceed(`child stopped at its ${this.limits.deadlineMs}ms deadline`)
+    else this.exceed(`child stopped: no new model step started for ${this.limits.stallMs}ms`)
+    return true
   }
 
-  private clearTimers(): void {
-    clearTimeout(this.deadlineTimer)
-    clearTimeout(this.stallTimer)
-    this.deadlineTimer = undefined
-    this.stallTimer = undefined
+  private schedule(): void {
+    this.clearTimer()
+    const due = Math.min(this.deadlineAt, this.stallAt)
+    if (due === Infinity) return
+    this.timer = setTimeout(() => {
+      if (this.runningSince !== undefined && !this.expired(performance.now())) this.schedule()
+    }, Math.max(0, Math.ceil(due - performance.now())))
+  }
+
+  private clearTimer(): void {
+    clearTimeout(this.timer)
+    this.timer = undefined
   }
 
   private exceed(limit: string): void {

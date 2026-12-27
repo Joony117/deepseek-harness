@@ -6,6 +6,8 @@
 
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-exec-host-policy'
+import type {} from '@deepseek-ai/dsh-compaction'
+import type {} from '@deepseek-ai/dsh-token-meter'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
@@ -82,7 +84,7 @@ export interface Config {
   catalogDescriptionMaxLength?: number
   /** Exact skill names omitted from this tool's catalog, named loads and user invocations. */
   excludedSkills?: string[]
-  /** Shorten repeated direct tool results while the same full skill remains visible. Defaults to false. */
+  /** With a token meter, shorten direct repeats while the same full skill remains visible. Defaults to false. */
   dedupeVisibleSkills?: boolean
 }
 
@@ -93,7 +95,8 @@ export const Config: z<Config> = z.object({
   dedupeVisibleSkills: z.boolean().default(false),
 })
 
-const ALREADY_VISIBLE = 'The full instructions for this skill are already visible above.'
+// Overflow recovery can prune the first copy and retry without another pre-step.
+const REPEAT_NOTICE = 'This skill was loaded earlier. If its instructions are missing or incomplete, load it again.'
 
 type SkillValue = Pick<SkillDefinition, 'name' | 'provider' | 'resourceBase' | 'content'>
 
@@ -122,7 +125,13 @@ class VisibleSkillLoads {
     value: SkillValue; lookup: SkillLookup; skills: SkillSummary[]; skill: SkillDefinition
   }>()
   private readonly full = new WeakMap<Agent, Map<string, { call: Message['id']; callId: ToolCallId; identity: string }>>()
-  private readonly pending = new WeakMap<Agent, { from: SessionLogOffset; notices: Map<ToolCallId, ToolResultMessage> }>()
+  private readonly pending = new WeakMap<Agent, {
+    from: SessionLogOffset
+    noticeTokens: number
+    notices: Map<ToolCallId, ToolResultMessage>
+  }>()
+
+  constructor(private readonly ctx: Context) {}
 
   record(exec: ToolExecution, lookup: SkillLookup, skills: SkillSummary[], skill: SkillDefinition, value: SkillValue): void {
     const { agent } = exec
@@ -156,17 +165,22 @@ class VisibleSkillLoads {
       for (const name of calls.keys()) if (!names.has(name)) calls.delete(name)
     }
     const prior = calls.get(value.name)
-    if (prior?.identity === identity) {
+    const meter = this.ctx.get('tokenMeter')
+    if (prior?.identity === identity && meter !== undefined) {
       const previous = visibleCall(messages, prior.callId, value.name)
       if (previous?.call === prior.call && previous.result !== undefined
         && isDeepStrictEqual(previous.result.content, result.content)) {
+        const content: ContentBlock[] = [{ type: 'text', text: REPEAT_NOTICE }]
         let batch = this.pending.get(agent)
         if (batch === undefined) {
-          batch = { from: agent.session.seq, notices: new Map() }
+          // Every notice has the same role and content. Keep its price even if
+          // the optional meter unloads before the next step.
+          const noticeTokens = meter.estimateMessage({ ...previous.result, content })
+          batch = { from: agent.session.seq, noticeTokens, notices: new Map() }
           this.pending.set(agent, batch)
         }
         batch.notices.set(callId, previous.result)
-        return [{ type: 'text', text: ALREADY_VISIBLE }]
+        return content
       }
     }
     calls.set(value.name, { call: current.call, callId, identity })
@@ -190,7 +204,13 @@ class VisibleSkillLoads {
         const message = event.data.message
         const original = batch.notices.get(message.toolCallId)
         if (original === undefined || message.isError !== false || session.deriveEventMessage(event) !== message
-          || !isDeepStrictEqual(message.content, [{ type: 'text', text: ALREADY_VISIBLE }])) continue
+          || !isDeepStrictEqual(message.content, [{ type: 'text', text: REPEAT_NOTICE }])) continue
+        // The projection consumes this price only for the immediately following replacement.
+        session.append('compaction/prune', {
+          shadowedRange: { start: event.seq, end: event.seq },
+          shadowedSeqs: [event.seq],
+          shadowedTokenCount: batch.noticeTokens,
+        })
         session.append('tool/result', {
           ...event.data, message: { ...message, content: original.content },
         }, {
@@ -209,7 +229,7 @@ class VisibleSkillLoads {
  * @param config - catalog, exclusion and duplicate-result settings.
  */
 export function apply(ctx: Context, config: Config = {}): void {
-  const visibleLoads = config.dedupeVisibleSkills === true ? new VisibleSkillLoads() : undefined
+  const visibleLoads = config.dedupeVisibleSkills === true ? new VisibleSkillLoads(ctx) : undefined
   const catalogDescriptionMaxLength = config.catalogDescriptionMaxLength ?? DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH
   assertPositiveInteger('catalogDescriptionMaxLength', catalogDescriptionMaxLength, 3)
 

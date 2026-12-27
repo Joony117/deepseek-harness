@@ -46,7 +46,7 @@ Mount the driver beside the goal service and the goal tools; the driver itself t
 
 ### What each round does
 
-Before reserving a round, the driver checks the optional jobs registry. It waits while the session owns a `running` or `stopping` background job. Each time an owned job settles, the driver rechecks whether it can continue, even if the agent is already idle. Unowned jobs and other sessions' jobs do not delay the round. Without the registry, the driver skips this check. A job that starts later does not invalidate an existing reservation.
+Before reserving a round, the driver checks the optional jobs registry. It waits while the session owns a `running` or `stopping` background job. Each time an owned job settles, the driver rechecks whether it can continue, even if the agent is already idle. Unowned jobs and other sessions' jobs do not delay the round. Without the registry, the driver skips this check. A job that starts later does not invalidate an existing reservation. Once the goal turn ends, unloading the driver leaves subsequent human turns and their queued input alone, even while the job is running.
 
 With an exact live agent idle, an active armed goal, and remaining capacity, the driver queues one goal-round prompt. It names the JSON-quoted objective, round number, and cap, and tells the model to use current workspace, tool results, and durable state as authority. An accepted round starts a distinct request series, so Chat renders its self-contained request header before the goal message. The round enters history as a goal-sourced user message; only an entered goal message consumes the cap, while human messages and stale reservations do not. Goal lifecycle mutations still require the independent authority checks in `dsh-tool-goal`.
 

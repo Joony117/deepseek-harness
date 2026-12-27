@@ -165,6 +165,30 @@ describe('MessageBudget', () => {
     })
   })
 
+  it.each(['proposal', 'entry', 'claim', 'idle'] as const)(
+    'checks the earliest overdue limit at %s before the timer runs',
+    (boundary) => {
+      for (const limits of [{ deadlineMs: 5, stallMs: 10 }, { deadlineMs: 10, stallMs: 5 }]) {
+        const { budget: b, exceeded } = budget(limits)
+        b.running()
+        const now = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 15)
+        try {
+          if (boundary === 'proposal') b.stepProposed()
+          if (boundary === 'entry') expect(b.stepEntered()).toBe(false)
+          if (boundary === 'claim') nextMessage(b)
+          if (boundary === 'idle') b.idle()
+          expect(exceeded).toHaveBeenCalledExactlyOnceWith(limits.deadlineMs === 5
+            ? 'child stopped at its 5ms deadline'
+            : 'child stopped: no new model step started for 5ms')
+          expect(b.stepEntered()).toBe(false)
+          expect(vi.getTimerCount()).toBe(0)
+        } finally {
+          now.mockRestore()
+        }
+      }
+    },
+  )
+
   describe('cancellation', () => {
     it('fires no limit while a cancellation unwinds, then resumes once the child is idle', () => {
       const { budget: b, exceeded } = budget({ maxSteps: 1, deadlineMs: 100, stallMs: 100 })
