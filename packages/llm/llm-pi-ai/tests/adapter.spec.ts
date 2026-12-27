@@ -1727,3 +1727,165 @@ it.each([
   expect(JSON.stringify(server.requests[0])).toContain(`${expected.width}x${expected.height}`)
   expect(ref).toMatchObject({ width: 1146, height: 3657 })
 })
+
+describe('PiAiAdapter fitted output cap preservation', () => {
+  const highContextHistory = (): RequestMessage[] => {
+    const messages: RequestMessage[] = [createUserMessage({
+      content: [{ type: 'text', text: 'solve the task' }],
+      source: { kind: 'user' },
+    })]
+    // 20 turns × 45,500 reasoning chars = 910,000 chars (~227.5K tokens at DSH's
+    // chars/4 vs 260,000 tokens at pi-ai's uncalibrated chars/3.5 fallback,
+    // which previously crushed max_completion_tokens to 1 in a 262,144 window).
+    const reasoning = 'r'.repeat(45_500)
+    for (let index = 0; index < 20; index++) {
+      messages.push(createAssistantMessage({
+        content: [{ type: 'reasoning', text: reasoning }, { type: 'text', text: `step ${index}` }],
+        source: { provider: 'local-gateway', model: 'reasoning-256k' },
+      }))
+    }
+    return messages
+  }
+
+  it('preserves LlmRuntime fitted max_completion_tokens on high-utilization reasoning history', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'local-gateway': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          reasoning: 'high',
+          models: [{
+            id: 'reasoning-256k',
+            contextWindow: 262_144,
+            maxTokens: 49_152,
+            reasoningEfforts: { high: 'high' },
+          }],
+        },
+      },
+    })
+
+    const messages = highContextHistory()
+    const info = await ctx.llm.resolveModelInfo('local-gateway', 'reasoning-256k')
+    const estimatedInput = ctx.llm.estimateInputTokens({ provider: 'local-gateway', model: 'reasoning-256k', messages }, info)
+    const room = 262_144 - estimatedInput
+    const expectedCap = Math.floor(room - Math.min(32_768, room / 4))
+    expect(expectedCap).toBeGreaterThan(20_000)
+    expect(expectedCap).toBeLessThan(49_152)
+
+    const result = await assemble(ctx, { provider: 'local-gateway', model: 'reasoning-256k', messages })
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({ max_completion_tokens: expectedCap })
+  })
+
+  it('preserves explicit compaction summary max_completion_tokens near the context window', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'local-gateway': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          reasoning: 'high',
+          models: [{
+            id: 'reasoning-256k',
+            contextWindow: 262_144,
+            maxTokens: 49_152,
+            reasoningEfforts: { high: 'high' },
+          }],
+        },
+      },
+    })
+
+    const messages: RequestMessage[] = [
+      ...highContextHistory(),
+      { role: 'user', content: [{ type: 'text', text: 'Write a context checkpoint summary.' }] },
+    ]
+    const result = await assemble(ctx, {
+      provider: 'local-gateway',
+      model: 'reasoning-256k',
+      messages,
+      maxTokens: 24_000,
+      purpose: 'compaction',
+    })
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({ max_completion_tokens: 24_000 })
+  })
+
+  it('keeps manual Anthropic thinking inside the caller fitted maxTokens cap', async () => {
+    const server = await mockServer([{ events: anthropicTextEvents }, { events: anthropicTextEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'manual-anthropic': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'anthropic-messages',
+          baseURL: server.url,
+          reasoning: 'high',
+          thinkingBudgets: { high: 16_384 },
+          models: [{
+            id: 'claude-manual',
+            contextWindow: 200_000,
+            maxTokens: 64_000,
+            reasoningEfforts: { high: 'high' },
+          }],
+        },
+      },
+    })
+
+    await assemble(ctx, { provider: 'manual-anthropic', model: 'claude-manual', maxTokens: 20_000, messages: [] })
+    await assemble(ctx, { provider: 'manual-anthropic', model: 'claude-manual', maxTokens: 12_000, messages: [] })
+
+    expect(server.requests[0]).toMatchObject({
+      max_tokens: 20_000,
+      thinking: { type: 'enabled', budget_tokens: 16_384 },
+    })
+    expect(server.requests[1]).toMatchObject({
+      max_tokens: 12_000,
+      thinking: { type: 'enabled', budget_tokens: 10_976 },
+    })
+  })
+
+  it('retains real model contextWindow for silent overflow detection when maxTokens is explicit', async () => {
+    const events = [
+      '{"choices":[{"delta":{"role":"assistant","content":""},"index":0,"finish_reason":null}]}',
+      JSON.stringify({
+        choices: [{ delta: {}, index: 0, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 8_193, completion_tokens: 0 },
+      }),
+      '[DONE]',
+    ]
+    const server = await mockServer([{ events }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'local-gateway': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          models: [{ id: 'small-8k', contextWindow: 8_192, maxTokens: 2_048 }],
+        },
+      },
+    })
+
+    const result = await assemble(ctx, { provider: 'local-gateway', model: 'small-8k', maxTokens: 1_024, messages: [] })
+    expect(result.finish).toEqual({
+      kind: 'error',
+      failure: {
+        message: 'pi-ai detected context overflow for model "small-8k"',
+        code: CONTEXT_WINDOW_EXCEEDED_CODE,
+      },
+    })
+  })
+})

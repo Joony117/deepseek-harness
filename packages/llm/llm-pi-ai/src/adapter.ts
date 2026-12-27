@@ -534,7 +534,16 @@ export class PiAiAdapter extends LlmAdapter {
       // The last response decides: pi-ai reports each one, and a call it
       // resends ends on the response to the request it sent last.
       let lastResponse: ProviderResponse | undefined
-      const events = snapshot.models.streamSimple(model, context, {
+      // LlmRuntime and compaction-basic already fit explicit maxTokens into
+      // model.contextWindow. Clearing contextWindow on the dispatch descriptor
+      // disables pi-ai's uncalibrated chars/3.5 clampMaxTokensToContext pass
+      // (replayed assistant history carries zeroed usage), while bounding
+      // maxTokens keeps manual Anthropic/Bedrock thinking adjustments inside
+      // the fitted cap. Real model.contextWindow still reaches toStreamChunks.
+      const dispatchModel: Model<Api> = options.maxTokens === undefined
+        ? model
+        : { ...model, contextWindow: 0, maxTokens: Math.min(model.maxTokens, options.maxTokens) }
+      const events = snapshot.models.streamSimple(dispatchModel, context, {
         ...profileOptions(profile, reasoning, apiKey, model.api),
         onResponse: (response) => { lastResponse = response },
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
