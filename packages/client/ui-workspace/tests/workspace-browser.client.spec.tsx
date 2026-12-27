@@ -3,8 +3,10 @@ import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-c
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/client/document-portal.tsx'
+import { keyedObservableHook } from '@deepseek-ai/dsh-client-ui-renderer/src/client/bindings.tsx'
+import { Menu } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { Profiler } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, createEvent, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { allowAllAccess, bindSnapshotSelector, makeTranslate } from '@deepseek-ai/dsh-client-test-runtime'
 import type {
@@ -25,6 +27,10 @@ import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
 import { UNGROUPED_KEY } from '../src/client/tree.ts'
 import { WorkspaceBrowser } from '../src/client/rows/WorkspaceBrowser.tsx'
+import { BulkButton } from '../src/client/rows/BulkDeleteSessions.tsx'
+import { createBulkAccess } from '../src/client/session-actions/bulk-access.ts'
+import { createSessionActions } from '../src/client/session-actions/deletion.ts'
+import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { renderMenuButton } from './menu-button.tsx'
 import { de, en, es, fr, ja, pt, ru, zh } from '../src/client/locales.ts'
 
@@ -139,10 +145,19 @@ const renderDirectoryFlowOnly: WorkspaceBrowserProps['renderSlot'] = (name: stri
 // Mounted outside a sidebar, the browser binds its list area to nothing.
 const SECTION_SCROLLER = { bindScrollerRef: () => {} }
 
-function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
+type RemoveSession = Parameters<typeof createSessionActions>[0]
+type BrowserOverrides = Partial<WorkspaceBrowserProps> & { deleteSession?: RemoveSession }
+
+function mount({ deleteSession = vi.fn(async () => undefined), ...overrides }: BrowserOverrides = {}) {
   const controls = createWorkspaceShortcutControls()
   const request = createSnapshotStore<WorkspaceActionRequest | null>(null)
   const store = createWorkspaceViewStore().create()
+  const actions = createSessionActions(deleteSession)
+  const bulkAccess = createBulkAccess((id, action) => ({
+    getSnapshot: () => props.useSessionAccess(id, action),
+    subscribe: () => () => {},
+  }))
+  const { archiveSessions = vi.fn(async () => {}), unarchiveSessions = vi.fn(async () => {}), ...rest } = overrides
   const props: WorkspaceBrowserProps = {
     useWorkspaceActionRequest: bindSnapshotSelector(request),
     settleWorkspaceAction: () => { request.set(null) },
@@ -176,10 +191,14 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     notifyArchivedNotOpenable: vi.fn(),
     deleteWorkspace: vi.fn(async () => {}),
     unarchiveSession: vi.fn(async () => {}),
-    archiveSessions: vi.fn(async () => {}),
-    unarchiveSessions: vi.fn(async () => {}),
+    archiveSessions: ids => actions.runArchive(() => archiveSessions(ids)),
+    unarchiveSessions: ids => actions.runArchive(() => unarchiveSessions(ids)),
     canDelete: true,
-    deleteSession: vi.fn(async () => undefined),
+    useBulkAccess: keyedObservableHook(bulkAccess) as WorkspaceBrowserProps['useBulkAccess'],
+    useSessionVersions: bindSnapshotSelector(actions.sessionVersions),
+    useSessionBatch: bindSnapshotSelector(actions.sessionBatch),
+    deleteSessions: actions.deleteSessions,
+    dismissDeleteBatch: actions.dismissDeleteBatch,
     insertWorkspaceBefore: vi.fn(async () => {}),
     createWorkspace: vi.fn(async () => workspace('created', [])),
     useDirectoryFlow: bindSnapshotSelector({ getSnapshot: () => true, subscribe: () => () => {} }),
@@ -190,18 +209,22 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     renderSlot: renderDirectoryFlowOnly,
     renderFactorySlot: renderMenuButton,
     t,
-    ...overrides,
+    ...rest,
   }
+  actions.reconcile(props.useSessions(list => list))
   const view = render(<WorkspaceBrowser {...props} />)
-  return { view, props, store, controls, openDeleteDialog: (workspaceId: WorkspaceId, displayTitle: string) => {
+  return { view, props, actions, store, controls, openDeleteDialog: (workspaceId: WorkspaceId, displayTitle: string) => {
     act(() => { request.set({ action: 'delete', workspaceId, displayTitle }) })
   } }
 }
 
-/** Re-render with (possibly) changed props — WorkspaceBrowser has no side channel. */
+/** Publish the same Session list to the action owner and the browser. */
 function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrowserProps>) {
   Object.assign(b.props, overrides)
-  b.view.rerender(<WorkspaceBrowser {...b.props} />)
+  act(() => {
+    if (overrides.useSessions) b.actions.reconcile(overrides.useSessions(list => list))
+    b.view.rerender(<WorkspaceBrowser {...b.props} />)
+  })
 }
 
 describe('WorkspaceBrowser', () => {
@@ -3441,7 +3464,7 @@ describe('Sidebar header actions', () => {
 
 describe('multiselect bulk actions', () => {
   const portal = createDocumentPortal(document)
-  function mountTree(ids: readonly string[], overrides: Partial<WorkspaceBrowserProps> = {}) {
+  function mountTree(ids: readonly string[], overrides: BrowserOverrides = {}) {
     const preferences = createWorkspaceViewStore().create()
     preferences.actions.setGroupExpanded('alpha', true)
     preferences.actions.setSessionOrder('alpha', [...ids], {})
@@ -3459,6 +3482,204 @@ describe('multiselect bulk actions', () => {
   const row = (id: string): HTMLElement =>
     screen.getByText(id).closest('[role="treeitem"]') as HTMLElement
   const bar = (): HTMLElement => screen.getByRole('toolbar', { name: '批量会话操作' })
+  const openConfirmation = (): void => {
+    fireEvent.click(within(bar()).getByRole('button', { name: '删除' }))
+  }
+  const confirmDeletion = (): void => { fireEvent.click(screen.getByRole('button', { name: '删除会话' })) }
+
+  it('mounts 4,000 grants, tracks a middle revocation, and releases the selection on shrink and unmount', () => {
+    const ids = Array.from({ length: 4000 }, (_, index) => sid(`s${index}`))
+    const middle = createSnapshotStore(true)
+    let subscriptions = 0
+    const source = createBulkAccess(id => ({
+      getSnapshot: () => id !== ids[1999] || middle.getSnapshot(),
+      subscribe: (listener) => {
+        subscriptions++
+        const release = id === ids[1999] ? middle.subscribe(listener) : undefined
+        return () => { subscriptions--; release?.() }
+      },
+    }))
+    const access = keyedObservableHook(source) as WorkspaceBrowserProps['useBulkAccess']
+    const button = (targets: readonly SessionId[]) => (
+      <BulkButton ids={targets} action="session/delete" label="Delete" disabled={false} onClick={vi.fn()} useBulkAccess={access} />
+    )
+    const view = render(button(ids))
+    expect(screen.getByRole('button')).toBeTruthy()
+    expect(subscriptions).toBe(ids.length)
+    act(() => { middle.set(false) })
+    expect(screen.queryByRole('button')).toBeNull()
+    view.rerender(button(ids.slice(0, 2)))
+    expect(subscriptions).toBe(2)
+    expect(screen.getByRole('button')).toBeTruthy()
+    view.rerender(button(ids))
+    view.unmount()
+    expect(subscriptions).toBe(0)
+  })
+
+  it('leaves Escape to a later rename dialog or menu before clearing the selection', async () => {
+    const b = mountTree(['a'])
+    fireEvent.click(row('a'), { ctrlKey: true })
+    const rename = createSnapshotStore<{ sessionId: SessionId; currentTitle: string } | null>({ sessionId: sid('a'), currentTitle: 'a' })
+    render(
+      <SessionRenameDialog
+        {...b.props}
+        useRenameRequest={bindSnapshotSelector(rename)}
+        settleSessionRename={() => { rename.set(null) }}
+        renameSession={vi.fn(async () => {})}
+      />,
+    )
+    const escape = async (target: Element | Document): Promise<void> => {
+      await act(async () => {
+        fireEvent.keyDown(target, { key: 'Escape' })
+        await new Promise(resolve => window.setTimeout(resolve, 0))
+      })
+    }
+    await escape(within(screen.getByRole('dialog')).getByRole('textbox'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(bar()).toBeTruthy()
+    const close = vi.fn()
+    const menu = render(<Menu open anchor={<button type="button" />} items={[{ id: 'a', label: 'Item' }]} onClose={close} />)
+    await escape(screen.getByRole('menu'))
+    expect(close).toHaveBeenCalledOnce()
+    menu.unmount()
+    expect(bar()).toBeTruthy()
+    await escape(document)
+    expect(screen.queryByRole('toolbar')).toBeNull()
+  })
+
+  it('restores the toolbar trigger on cancellation and header search when success removes the toolbar', async () => {
+    mountTree(['a', 'b'])
+    fireEvent.keyDown(row('a'), { key: ' ', ctrlKey: true })
+    const trigger = within(bar()).getByRole('button', { name: '删除' })
+    trigger.focus()
+    openConfirmation()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(document.activeElement).toBe(trigger)
+    openConfirmation()
+    confirmDeletion()
+    await waitFor(() => { expect(document.activeElement).toBe(screen.getByRole('button', { name: '搜索会话' })) })
+  })
+
+  it('drops a same-title replacement from a preview even if list deliveries coalesce', () => {
+    const remove = vi.fn<RemoveSession>()
+    const b = mountTree(['a'], { deleteSession: remove })
+    fireEvent.click(row('a'), { ctrlKey: true })
+    openConfirmation()
+    act(() => {
+      b.actions.removed(sid('a'))
+      b.actions.reconcile(sessionState([summary('a', 1)]))
+    })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '搜索会话' }))
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('skips a queued replacement, keeps its reason and never includes it in a retry', async () => {
+    const first = Promise.withResolvers<undefined>()
+    const remove = vi.fn<RemoveSession>().mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce({ message: 'Inspect storage first.' }).mockResolvedValue(undefined)
+    const b = mountTree(['a', 'b', 'c'], { deleteSession: remove })
+    fireEvent.click(row('a'), { ctrlKey: true })
+    fireEvent.click(row('c'), { shiftKey: true })
+    openConfirmation()
+    confirmDeletion()
+    act(() => {
+      b.actions.reconcile(sessionState([summary('a', 3), summary('c', 1)]))
+      b.actions.reconcile(sessionState([summary('a', 3), summary('b', 2), summary('c', 1)]))
+    })
+    expect(screen.getByRole('dialog').textContent).toContain('a、b、c')
+    await act(async () => { first.resolve(undefined); await first.promise })
+    expect(remove.mock.calls).toEqual([['a'], ['c']])
+    expect(screen.getByRole('alert').textContent).toContain(t('delete.reason.stale-handle'))
+    expect(screen.getByRole('alert').textContent).toContain('Inspect storage first.')
+    expect(row('b').getAttribute('aria-selected')).toBe('false')
+    confirmDeletion()
+    await waitFor(() => { expect(screen.queryByRole('status')).toBeNull() })
+    expect(remove.mock.calls).toEqual([['a'], ['c'], ['c']])
+    expect(screen.getByRole('alert').textContent).toContain('"b"')
+    expect(screen.queryByRole('button', { name: '删除会话' })).toBeNull()
+  })
+
+  it.each(['search', 'rail', 'filter', 'unmount'])(
+    'preserves the submitted pass and hidden diagnostics across %s', async (change) => {
+      const first = Promise.withResolvers<undefined>()
+      const remove = vi.fn<RemoveSession>().mockReturnValueOnce(first.promise)
+        .mockResolvedValueOnce({ message: 'Inspect storage first.' }).mockResolvedValue(undefined)
+      const archive = vi.fn(async () => {})
+      const b = mountTree(['a', 'b'], { deleteSession: remove, archiveSessions: archive, unarchiveSessions: archive })
+      fireEvent.click(row('a'), { ctrlKey: true })
+      fireEvent.click(row('b'), { shiftKey: true })
+      openConfirmation()
+      confirmDeletion()
+      const pass = b.actions.sessionBatch.getSnapshot()
+      assert(pass?.kind === 'delete')
+      if (change === 'search') act(() => { b.controls.search() })
+      if (change === 'rail') {
+        rerender(b, { wide: false, collapsed: true })
+        rerender(b, { wide: true, collapsed: false })
+      }
+      if (change === 'filter') {
+        rerender(b, { useWorkspaces: hook(workspaceState([workspace('alpha', ['a', 'b'])], [sid('b')])) })
+      }
+      if (change === 'unmount') b.view.unmount()
+      else {
+        expect(screen.getByRole('dialog').textContent).toContain('a、b')
+        expect(screen.getByRole<HTMLButtonElement>('button', { name: '删除会话' }).disabled).toBe(true)
+      }
+      await b.props.deleteSessions(pass.targets, null)
+      await b.props.archiveSessions([sid('b')])
+      await b.props.unarchiveSessions([sid('b')])
+      expect(archive).not.toHaveBeenCalled()
+      expect(remove.mock.calls).toEqual([['a']])
+      await act(async () => { first.resolve(undefined); await first.promise })
+      if (change === 'unmount') render(<WorkspaceBrowser {...b.props} />)
+      expect(screen.getByRole('alert').textContent).toContain('"b"：Inspect storage first.')
+      expect(remove.mock.calls).toEqual([['a'], ['b']])
+      if (change === 'filter' || change === 'search') {
+        expect(screen.queryByRole('button', { name: '删除会话' })).toBeNull()
+        expect(screen.queryByRole('toolbar')).toBeNull()
+      } else {
+        expect(bar().textContent).toContain('已选 1 个')
+        confirmDeletion()
+        await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
+        expect(remove.mock.calls).toEqual([['a'], ['b'], ['b']])
+      }
+    },
+  )
+
+  it('lists forty failures separately with their complete duplicate names and diagnostics', async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `item-${i}`)
+    const title = 'long'.repeat(200)
+    const message = 'diagnostic'.repeat(100)
+    createWorkspaceViewStore().create().actions.setGroupBy('flat')
+    mountTree(ids, {
+      useSessions: hook(sessionState(ids.map((id, i) => summary(id, ids.length - i, { title })))),
+      deleteSession: async () => ({ message }),
+    })
+    const rows = screen.getAllByRole('treeitem')
+    fireEvent.click(rows[0]!, { ctrlKey: true })
+    fireEvent.click(rows.at(-1)!, { shiftKey: true })
+    openConfirmation()
+    confirmDeletion()
+    const errors = within(await screen.findByRole('alert')).getAllByRole('listitem')
+    expect(errors).toHaveLength(40)
+    expect(errors[0]?.textContent).toContain(`${title} (item-0)`)
+    expect(errors.at(-1)?.textContent).toContain(message)
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('blocks actions while a ready Session catalog refreshes or reports an error', () => {
+    const list = sessionState([summary('a', 1)])
+    const b = mountTree(['a'], { useSessions: hook(list) })
+    fireEvent.click(row('a'), { ctrlKey: true })
+    for (const state of ['loading', 'error', 'idle'] as const) {
+      rerender(b, { useSessions: hook({ ...list, state }) })
+      expect(within(bar()).getByRole<HTMLButtonElement>('button', { name: '删除' }).disabled).toBe(state !== 'idle')
+      expect(within(bar()).getByRole<HTMLButtonElement>('button', { name: '归档会话' }).disabled).toBe(state !== 'idle')
+    }
+  })
 
   it('toggles rows with Ctrl/Cmd clicks and reports the count in the bulk bar', () => {
     const open = vi.fn()
@@ -3560,8 +3781,8 @@ describe('multiselect bulk actions', () => {
   it('clears the selection on Escape and on the bar clear button', async () => {
     mountTree(['s1', 's2'])
     fireEvent.click(row('s1'), { ctrlKey: true })
-    await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }) })
-    expect(screen.queryByRole('toolbar')).toBeNull()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => { expect(screen.queryByRole('toolbar')).toBeNull() })
     fireEvent.click(row('s2'), { ctrlKey: true })
     fireEvent.click(screen.getByRole('button', { name: '清除选择' }))
     expect(screen.queryByRole('toolbar')).toBeNull()
@@ -3574,7 +3795,10 @@ describe('multiselect bulk actions', () => {
       mountTree(['s1'])
       fireEvent.click(row('s1'), { ctrlKey: true })
       expect(screen.queryByRole('toolbar')).toBeTruthy()
-      await act(async () => { fireEvent.keyDown(document, { key: 'Escape' }) })
+      await act(async () => {
+        fireEvent.keyDown(document, { key: 'Escape' })
+        await new Promise(resolve => window.setTimeout(resolve, 0))
+      })
       expect(screen.queryByRole('toolbar')).toBeTruthy()
     } finally {
       window.removeEventListener('keydown', swallow)
@@ -3767,7 +3991,8 @@ describe('multiselect bulk actions', () => {
     fireEvent.click(screen.getByRole('button', { name: '删除' }))
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     await waitFor(() => {
-      expect(screen.getByRole('alert').textContent).toBe('"s1"：该会话正在运行，请先停止后再删除。 "s2"：disk exploded "s3"：plain failure')
+      expect(within(screen.getByRole('alert')).getAllByRole('listitem').map(item => item.textContent))
+        .toEqual(['"s1"：该会话正在运行，请先停止后再删除。', '"s2"：disk exploded', '"s3"：plain failure'])
     })
     expect(screen.getByRole('dialog')).toBeTruthy()
     expect(row('s1')).toBeTruthy()
@@ -3834,7 +4059,7 @@ describe('multiselect bulk actions', () => {
   })
 
   it('keeps only failures in the toolbar and retry, even before successful rows leave', async () => {
-    const remove = vi.fn<WorkspaceBrowserProps['deleteSession']>()
+    const remove = vi.fn<RemoveSession>()
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce({ reason: 'deleting', message: 'pending' })
       .mockResolvedValueOnce(undefined)
@@ -3854,7 +4079,7 @@ describe('multiselect bulk actions', () => {
   })
 
   it('disables confirmation on grant loss and retains the ID of a failed same-name target', async () => {
-    const remove = vi.fn<WorkspaceBrowserProps['deleteSession']>()
+    const remove = vi.fn<RemoveSession>()
       .mockResolvedValueOnce(undefined)
       .mockResolvedValueOnce({ message: 'Inspect storage' })
     const b = mountTree(['a', 'b'], {
@@ -3877,24 +4102,28 @@ describe('multiselect bulk actions', () => {
     expect(remove.mock.calls).toEqual([['a'], ['b']])
   })
 
-  it('ignores an older reply after removal and a new confirmation', async () => {
+  it('holds the last removed target until its reply and then permits a new confirmation', async () => {
     const pending = Promise.withResolvers<undefined>()
-    const remove = vi.fn<WorkspaceBrowserProps['deleteSession']>().mockReturnValueOnce(pending.promise)
+    const remove = vi.fn<RemoveSession>().mockReturnValueOnce(pending.promise)
     const b = mountTree(['first', 'next'], { deleteSession: remove })
     fireEvent.click(row('first'), { ctrlKey: true })
     fireEvent.click(within(bar()).getByRole('button', { name: '删除' }))
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     rerender(b, { useSessions: hook(sessionState([summary('next', 1)])) })
+    expect(screen.getByRole('dialog').textContent).toContain('first')
+    fireEvent.click(row('next'), { ctrlKey: true })
+    expect(screen.queryByRole('toolbar')).toBeNull()
+    await act(async () => { pending.resolve(undefined); await pending.promise })
     expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: '搜索会话' }))
     fireEvent.click(row('next'), { ctrlKey: true })
     fireEvent.click(within(bar()).getByRole('button', { name: '删除' }))
-    await act(async () => { pending.resolve(undefined); await pending.promise })
     expect(screen.getByRole('dialog').textContent).toContain('next')
     expect(remove).toHaveBeenCalledExactlyOnceWith(sid('first'))
   })
 
   it('keeps only surviving failed targets when cancelling after a partial pass', async () => {
-    const remove = vi.fn<WorkspaceBrowserProps['deleteSession']>()
+    const remove = vi.fn<RemoveSession>()
       .mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Unavailable'))
     mountTree(['a', 'b'], { deleteSession: remove })
     fireEvent.click(row('a'), { ctrlKey: true })

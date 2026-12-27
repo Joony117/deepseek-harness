@@ -144,7 +144,7 @@ async function bench(access: 'fake' | 'static' = 'fake', allows: (action: string
   // reads at completion; a test replaces them whole, so an unchanged snapshot
   // keeps its identity between reads.
   let workspaceSnapshot = workspaceState([])
-  let sessionSnapshot = sessionState([])
+  const sessionList = createSnapshotStore(sessionState([]))
   let environmentSnapshot: readonly EnvironmentView[] = []
   let unavailableSnapshot: ReadonlySet<string> = new Set()
   const checkResources = vi.fn<IWorkspaces['checkResources']>(async () => true)
@@ -172,7 +172,7 @@ async function bench(access: 'fake' | 'static' = 'fake', allows: (action: string
   const createSession = vi.fn<ISessions['create']>(async () => sid('created'))
   const remove = vi.fn<NonNullable<ISessions['delete']>>(async () => ({ ok: true, value: { deleted: true } }))
   ctx.provide('sessions', {
-    list: { getSnapshot: () => sessionSnapshot, subscribe },
+    list: sessionList,
     ...hasDelete ? { delete: remove } : {},
     create: createSession,
     retain,
@@ -188,7 +188,7 @@ async function bench(access: 'fake' | 'static' = 'fake', allows: (action: string
   } as never)
   const pickDirectory = vi.fn(() => Promise.resolve({ ok: true as const, value: '/projects/picked' }))
   const directoryPicker = { pick: pickDirectory }
-  Object.assign(new TestRemote(ctx), { directoryPicker })
+  const remote = Object.assign(new TestRemote(ctx), { directoryPicker })
   ctx.provide('remote:directoryPicker', directoryPicker as never)
   const locale = new LocaleRuntime(ctx)
   // These specs assert the shipped Chinese copy. There is no jsdom `window`
@@ -202,7 +202,8 @@ async function bench(access: 'fake' | 'static' = 'fake', allows: (action: string
     retain, using, selectPanel, searchStream, renameSession, binding, fork, pickDirectory, pinSession, unpinSession,
     workspacesSubscribe, initializeDefault, history, scope, sessionOf,
     setWorkspaces: (snapshot: WorkspaceSnapshot): void => { workspaceSnapshot = snapshot },
-    setSessions: (snapshot: SessionListState): void => { sessionSnapshot = snapshot },
+    remote,
+    setSessions: sessionList.set,
     setEnvironments: (snapshot: readonly EnvironmentView[]): void => { environmentSnapshot = snapshot },
     setUnavailable: (paths: ReadonlySet<string>): void => { unavailableSnapshot = paths },
   }
@@ -1479,7 +1480,8 @@ describe('confirmed Session deletion', () => {
     const absent = await setup(false)
     expect(absent.browser.canDelete).toBe(false)
     expect(absent.open().source.getSnapshot().some(item => item.danger)).toBe(false)
-    expect(await absent.browser.deleteSession(absent.id)).toBeDefined()
+    await absent.browser.deleteSessions([{ sessionId: absent.id, displayTitle: 'Captured', version: 1 }], null)
+    expect(absent.browser.hooks.sessionBatch.getSnapshot()).toMatchObject({ pending: false })
     expect(absent.remove).not.toHaveBeenCalled()
 
     const b = await setup()
@@ -1495,13 +1497,13 @@ describe('confirmed Session deletion', () => {
     b.accessSource.mockImplementation((_kind, id, action) => id === b.id && action === 'session/delete' ? granted : ALLOWED)
     b.open().select('session.delete/delete')
     const request = b.confirm.hooks.deleteRequest.getSnapshot()!
-    expect(request).toEqual({ sessionId: b.id, displayTitle: 'Captured' })
+    expect(request).toEqual({ sessionId: b.id, displayTitle: 'Captured', version: expect.any(Number) })
     expect(b.remove).not.toHaveBeenCalled()
     granted.set(false)
-    expect(await b.confirm.deleteSession(request.sessionId)).toBeDefined()
+    expect(await b.confirm.deleteSession(request)).toBeDefined()
     expect(b.remove).not.toHaveBeenCalled()
     granted.set(true)
-    expect(await b.confirm.deleteSession(request.sessionId)).toBeUndefined()
+    expect(await b.confirm.deleteSession(request)).toBeUndefined()
     expect(b.remove).toHaveBeenCalledExactlyOnceWith(b.id)
     expect(b.retain).not.toHaveBeenCalled()
     expect(b.ctx.sessions.list.getSnapshot().ids).toContain(b.id)
@@ -1512,26 +1514,39 @@ describe('confirmed Session deletion', () => {
     expect(b.confirm.hooks.deleteRequest.getSnapshot()).toBeTruthy()
   })
 
+  it('invalidates a retained ID on the removal event before the list publishes its replacement', async () => {
+    const b = await setup()
+    b.open().select('session.delete/delete')
+    const request = b.confirm.hooks.deleteRequest.getSnapshot()!
+    b.remote.emit('api-session/removed', [b.id])
+    b.setSessions(sessionState([{ ...summary('one', 2), retainedBy: { mainView: 1 } }]))
+    expect(b.confirm.hooks.deleteRequest.getSnapshot()).toBeNull()
+    expect(await b.confirm.deleteSession(request)).toMatchObject({ reason: 'stale-handle' })
+    expect(b.remove).not.toHaveBeenCalled()
+  })
+
   it('keeps verification and gateway diagnostics verbatim and localizes only ordinary refusals', async () => {
     const b = await setup()
     const sessionId = b.id
+    b.open().select('session.delete/delete')
+    const request = b.confirm.hooks.deleteRequest.getSnapshot()!
     for (const reason of ['running', 'subagent-owned', 'foreign-agent', 'stale-handle', 'persistence-conflict', 'deleting'] as const) {
       b.remove.mockResolvedValueOnce({
         ok: false, error: new RemoteError('session/delete-unavailable', 'refused', { sessionId, reason }),
       })
-      expect(await b.confirm.deleteSession(sessionId)).toEqual({ reason, message: 'refused' })
+      expect(await b.confirm.deleteSession(request)).toEqual({ reason, message: 'refused' })
     }
     b.remove.mockResolvedValueOnce({
       ok: false, error: new RemoteError('session/delete-unsupported', 'unsupported', { sessionId }),
     })
-    expect(await b.browser.deleteSession(sessionId)).toEqual({ reason: 'unsupported', message: 'unsupported' })
+    expect(await b.confirm.deleteSession(request)).toEqual({ reason: 'unsupported', message: 'unsupported' })
     for (const storageCode of ['SESSION_DELETE_CHANGED', 'SESSION_DELETE_UNIDENTIFIED', 'SESSION_DELETE_UNSAFE', 'SESSION_DELETE_RESIDUE'] as const) {
       b.remove.mockResolvedValueOnce({
         ok: false, error: new RemoteError('session/delete-unavailable', 'Inspect storage first.', {
           sessionId, reason: 'persistence-conflict', storageCode,
         }),
       })
-      expect(await b.browser.deleteSession(sessionId)).toEqual({ message: 'Inspect storage first.' })
+      expect(await b.confirm.deleteSession(request)).toEqual({ message: 'Inspect storage first.' })
     }
     for (const error of [
       new RemoteError('gateway/bad-request', 'Other histories would be affected.', {}),
@@ -1539,8 +1554,33 @@ describe('confirmed Session deletion', () => {
       new RemoteError('gateway/cancelled', 'Cancelled.', {}),
     ]) {
       b.remove.mockResolvedValueOnce({ ok: false, error })
-      expect(await b.browser.deleteSession(sessionId)).toEqual({ message: error.message })
+      expect(await b.confirm.deleteSession(request)).toEqual({ message: error.message })
     }
+  })
+
+  it('rechecks queued delete grants and permits only failed targets in a retry', async () => {
+    const b = await setup()
+    const list = sessionState([summary('one', 2), summary('two', 1)])
+    b.setSessions(list)
+    const granted = createSnapshotStore(true)
+    b.accessSource.mockImplementation((_kind, id, action) =>
+      id === 'two' && action === 'session/delete' ? granted : ALLOWED)
+    const versions = b.browser.hooks.sessionVersions.getSnapshot()!
+    const targets = list.ids.map(sessionId => ({ sessionId, displayTitle: sessionId, version: versions.get(sessionId)! }))
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof b.remove>>>()
+    b.remove.mockReturnValueOnce(first.promise)
+    const pass = b.browser.deleteSessions([targets[0]!, ...targets], null)
+    granted.set(false)
+    first.resolve({ ok: true, value: { deleted: true } })
+    await pass
+    expect(b.remove).toHaveBeenCalledExactlyOnceWith(b.id)
+    const failed = b.browser.hooks.sessionBatch.getSnapshot()
+    expect(failed).toMatchObject({ kind: 'delete', pending: false, targets: [targets[1]] })
+    if (failed?.kind !== 'delete') return
+    granted.set(true)
+    await b.browser.deleteSessions(targets, failed)
+    expect(b.remove.mock.calls).toEqual([['one'], ['two']])
+    expect(b.browser.hooks.sessionBatch.getSnapshot()).toBeNull()
   })
 
   it('checks every archive target immediately before acting and counts a revoked grant once', async () => {
@@ -1640,7 +1680,19 @@ describe('the optional /clear action', () => {
     expect(b.prepare).toHaveBeenCalledExactlyOnceWith(b.bound, { whenDraftExists: 'replace' })
   })
 
-  it.each(['different first blank', 'host declined reuse', 'later edit', 'new binding', 'no longer blank'])(
+  it('holds /clear through a ready catalog refresh and its error until a successful baseline', async () => {
+    const b = await setup()
+    const list = sessionState([b.blank])
+    for (const state of ['loading', 'error', 'idle'] as const) {
+      const current = { ...list, state }
+      b.setSessions(current)
+      expect(b.clear?.available({ sessionId: b.blank.id })).toBe(state === 'idle')
+      if (state !== 'idle') b.run('blank')
+    }
+    expect(b.createSession).not.toHaveBeenCalled()
+  })
+
+  it.each(['different first blank', 'host declined reuse', 'later edit', 'new binding', 'no longer blank', 'reused ID'])(
     'preserves the draft after a delayed connection with %s', async (change) => {
       const b = await setup()
       if (change === 'different first blank') b.setSessions(sessionState([b.other, b.blank]))
@@ -1650,6 +1702,10 @@ describe('the optional /clear action', () => {
       if (change === 'later edit') b.state.set({ draftRev: 2 })
       if (change === 'new binding') b.binding.mockReturnValue({ ...b.bound })
       if (change === 'no longer blank') b.setSessions(sessionState([summary('blank', 1)]))
+      if (change === 'reused ID') {
+        b.remote.emit('api-session/removed', [b.blank.id])
+        b.setSessions(sessionState([b.blank]))
+      }
       let resolved = sid('blank')
       if (change === 'different first blank') resolved = sid('other')
       if (change === 'host declined reuse') resolved = sid('new')

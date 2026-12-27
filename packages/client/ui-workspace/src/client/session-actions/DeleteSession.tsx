@@ -2,6 +2,7 @@
 import { useCallback, useRef, useState } from 'react'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionDeleteConfirmProps, SessionDeleteConfirmRequest, SessionDeleteFailure } from '../contract/slots.ts'
+import css from '../rows/WorkspaceBrowser.module.css'
 
 /**
  * Keep the dialog open across focus changes until cancellation or confirmed deletion.
@@ -15,7 +16,7 @@ export function SessionDeleteConfirmDialog({
   if (request === null) return null
   return (
     <DeleteConfirmForm
-      key={request.sessionId}
+      key={request.version}
       request={request}
       deleteSession={deleteSession}
       settleSessionDelete={settleSessionDelete}
@@ -42,7 +43,7 @@ Pick<SessionDeleteConfirmProps, 'deleteSession' | 'settleSessionDelete' | 'useSe
     setDeleting(true)
     setFailure(undefined)
     try {
-      const result = await deleteSession(request.sessionId)
+      const result = await deleteSession(request)
       if (result === undefined) settleSessionDelete(request)
       else setFailure(result)
     } catch (reason: unknown) {
@@ -55,6 +56,8 @@ Pick<SessionDeleteConfirmProps, 'deleteSession' | 'settleSessionDelete' | 'useSe
   return (
     <Modal
       open
+      className={css.deleteDialog!}
+      contentClassName={css.deleteContent!}
       onClose={close}
       closeLabel={t('close')}
       title={t('delete.session')}
@@ -64,7 +67,7 @@ Pick<SessionDeleteConfirmProps, 'deleteSession' | 'settleSessionDelete' | 'useSe
           <Button variant="outline" disabled={deleting} onClick={close}>{t('cancel')}</Button>
           <Button
             variant="outline"
-            style={deleting || !allowed ? undefined : { color: 'var(--dsw-alias-state-error-primary)' }}
+            className={css.deleteAction}
             disabled={deleting || !allowed}
             onClick={confirm}
           >
@@ -75,7 +78,7 @@ Pick<SessionDeleteConfirmProps, 'deleteSession' | 'settleSessionDelete' | 'useSe
     >
       {deleting && <div role="status">{t('delete.sessionPending')}</div>}
       {failure !== undefined && (
-        <div role="alert" style={{ color: 'var(--dsw-alias-state-error-primary)', overflowWrap: 'anywhere' }}>
+        <div role="alert" className={css.renameError}>
           {failure.reason === undefined ? failure.message : t(`delete.reason.${failure.reason}`)}
         </div>
       )}

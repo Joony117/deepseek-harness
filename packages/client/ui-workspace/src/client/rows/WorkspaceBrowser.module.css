@@ -727,12 +727,19 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
+.deleteDialog {
+  max-height: 100%;
+}
+
+.deleteContent {
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .deleteTargets {
   margin: 0;
   padding-inline-start: 18px;
-  max-height: 25vh;
-  overflow: auto;
-  overflow-wrap: anywhere;
 }
 
 .deleteAction:not(:disabled) {

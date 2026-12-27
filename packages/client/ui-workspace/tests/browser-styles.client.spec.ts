@@ -34,6 +34,14 @@ const declarations = (selector: string): Map<string, string> | undefined => decl
 const rowDeclarations = (selector: string): Map<string, string> | undefined => declarationsFrom(rowsCss, selector)
 
 describe('WorkspaceBrowser.module.css list', () => {
+  it('fits confirmation cards to the modal inset and scrolls long names and errors independently of the footer', () => {
+    expect(declarations('.deleteDialog')?.get('max-height')).toBe('100%')
+    const content = declarations('.deleteContent')
+    expect(content?.get('min-height')).toBe('0')
+    expect(content?.get('overflow')).toBe('auto')
+    expect(content?.get('overflow-wrap')).toBe('anywhere')
+  })
+
   it('hides touch timestamps without hiding pending-interaction labels', () => {
     const touch = /@media \(hover: none\) \{([\s\S]*?)\n\}/.exec(rowsCss)?.[1]
     expect(touch).toContain('.sessionRow .timestamp')

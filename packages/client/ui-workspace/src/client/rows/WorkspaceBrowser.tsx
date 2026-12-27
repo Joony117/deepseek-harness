@@ -7,14 +7,14 @@ import {
   type ComponentProps, type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState,
 } from 'react'
 import clsx from 'clsx'
-import { BulkButton, BulkDeleteSessionsDialog, type BulkDeleteRequest, type BulkDeleteTarget } from './BulkDeleteSessions.tsx'
+import { BulkButton, BulkDeleteSessionsDialog } from './BulkDeleteSessions.tsx'
 import { WorkspaceDialogs } from './WorkspaceDialogs.tsx'
 import {
   AnimatedRows, HoverCardGroup, IconArchiveCheckOutlineRegular, IconArchiveOffOutlineRegular, IconArchiveOutlineRegular,
   IconChevronsUpDownOutlineRegular, IconClockOutlineRegular, IconCloseFillRegular,
   IconFlatListOutlineRegular, IconFolderCloseRegular, IconProjectAddOutlineRegular,
   IconQueueOutlineRegular, IconSearchOutlineRegular, IconSlidersTwoOutlineRegular,
-  IconWorkspaceTreeOutlineRegular, Menu, Tooltip,
+  IconWorkspaceTreeOutlineRegular, isBehindModal, Menu, modalSelector, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   SessionListState, SessionSearchArchived, SessionSearchFrame, SessionSearchItem,
@@ -24,7 +24,9 @@ import { workspaceDisplayTitle } from '@deepseek-ai/dsh-api-workspace-controller
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
-import type { DirectoryFlowOwnerProps, WorkspaceBrowserProps } from '../contract/slots.ts'
+import type {
+  DirectoryFlowOwnerProps, SessionDeleteConfirmRequest, SessionVersions, WorkspaceBrowserProps,
+} from '../contract/slots.ts'
 import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
 import {
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, matchSessionMetadata, orderByRecency, owningGroupKey,
@@ -973,21 +975,24 @@ function SearchResults({
 interface Selection {
   readonly ids: readonly SessionId[]
   readonly anchor: SessionId | undefined
-  readonly request: BulkDeleteRequest | null
+  readonly request: readonly SessionDeleteConfirmRequest[] | null
 }
 
 const EMPTY_SELECTION: Selection = { ids: [], anchor: undefined, request: null }
 
 /** A filter, collapse, watermark change or Host update can hide rows without a click. */
-function onSelectionPrune(selection: Selection, visible: ReadonlySet<SessionId>): Selection {
+function onSelectionPrune(selection: Selection, visible: ReadonlySet<SessionId>, versions: SessionVersions): Selection {
   const { anchor, ids, request } = selection
+  if (request !== null) {
+    const targets = request.filter(target =>
+      visible.has(target.sessionId) && versions.get(target.sessionId) === target.version)
+    if (targets.length === request.length) return selection
+    if (targets.length === 0) return EMPTY_SELECTION
+    return { ids: targets.map(target => target.sessionId), anchor: undefined, request: targets }
+  }
   const nextAnchor = anchor !== undefined && visible.has(anchor) ? anchor : undefined
   if (anchor === nextAnchor && ids.every(id => visible.has(id))) return selection
-  const remaining = ids.filter(id => visible.has(id))
-  const nextRequest = request === null || remaining.length === 0
-    ? null
-    : { ...request, targets: request.targets.filter(target => visible.has(target.id)) }
-  return { ids: remaining, anchor: nextAnchor, request: nextRequest }
+  return { ids: ids.filter(id => visible.has(id)), anchor: nextAnchor, request: null }
 }
 
 /**
@@ -1017,7 +1022,8 @@ export function WorkspaceBrowser({
   deleteWorkspace,
   insertWorkspaceBefore,
   unarchiveSession,
-  archiveSessions, unarchiveSessions, canDelete, deleteSession,
+  archiveSessions, unarchiveSessions, canDelete, deleteSessions, dismissDeleteBatch,
+  useSessionVersions, useSessionBatch, useBulkAccess,
   createWorkspace,
   searchSessions,
   searchResultLimit,
@@ -1212,11 +1218,14 @@ export function WorkspaceBrowser({
   })
   const searchRoot = useRef<HTMLDivElement | null>(null)
   const searchInput = useRef<HTMLInputElement | null>(null)
+  const searchButton = useRef<HTMLButtonElement | null>(null)
+  const deleteButton = useRef<HTMLButtonElement | null>(null)
+  const header = useRef<HTMLDivElement | null>(null)
   // The list area is this section's own vertical scroller; the sidebar hands wheel
   // scrolling over its viewport to it once the navigation has moved away.
   const { bindScrollerRef } = useSectionScroller()
   const focusSearch = useCallback(() => {
-    searchInput.current?.focus({ preventScroll: true })
+    if (!isBehindModal(searchInput.current)) searchInput.current?.focus({ preventScroll: true })
   }, [])
   // Section-header ＋ opens the picker menu (same popover in wide and rail
   // states; the menu anchors on this button).
@@ -1244,10 +1253,11 @@ export function WorkspaceBrowser({
     groupExpansion, setGroupExpanded: actions.setGroupExpanded,
   })
   const [selection, setSelection] = useState(EMPTY_SELECTION)
-  const [archiving, setArchiving] = useState(false)
-  const archivePending = useRef(false)
-  const deleteSequence = useRef(0)
-  const ready = list.phase === 'ready' && workspaceReady && workspaceStreamState === 'idle'
+  const versions = useSessionVersions(value => value)
+  const operation = useSessionBatch(value => value)
+  const archiving = operation?.kind === 'archive'
+  const batch = operation?.kind === 'delete' ? operation : null
+  const ready = versions !== null && list.phase === 'ready' && workspaceReady && workspaceStreamState === 'idle'
   const selectable = browsing && !collapsed && !searchExpanded && !wsPickerOpen && !shortcutState.directoryBusy
   const visible = useMemo(() => {
     const listed = new Set(list.ids)
@@ -1257,14 +1267,23 @@ export function WorkspaceBrowser({
   // Do not lose a selection to a transient loading snapshot, or admit an action until it is current.
   if (!selectable && selection !== EMPTY_SELECTION) setSelection(EMPTY_SELECTION)
   else if (ready) {
-    const pruned = onSelectionPrune(selection, visible)
+    const pruned = onSelectionPrune(selection, visible, versions)
     if (pruned !== selection) setSelection(pruned)
   }
-  const { ids, request } = selection
+  // Filtering affects the toolbar and retry only. A submitted pass owns its original display and results.
+  const remaining = useMemo(() => {
+    if (!batch || !selectable) return []
+    return batch.targets.filter(target => visible.has(target.sessionId) && versions?.get(target.sessionId) === target.version)
+  }, [batch, selectable, versions, visible])
+  const ids = useMemo(() => batch ? remaining.map(target => target.sessionId) : selection.ids,
+    [batch, remaining, selection.ids])
+  const request = batch?.pending ? batch.targets : selection.request
+  const targets = request ?? remaining
+  const confirming = batch !== null || request !== null
   const selectedIds = useMemo(() => new Set(ids), [ids])
   const clearSelection = useCallback((): void => { setSelection(EMPTY_SELECTION) }, [])
   const onSelectionClick = useCallback((id: SessionId, modifiers: RowClickModifiers): void => {
-    if (!selectable || !ready || !visible.has(id) || archivePending.current || request !== null) return
+    if (!selectable || !ready || !visible.has(id) || archiving || confirming) return
     setSelection((previous) => {
       if (!modifiers.shiftKey) {
         const next = previous.ids.includes(id) ? previous.ids.filter(item => item !== id) : [...previous.ids, id]
@@ -1277,51 +1296,71 @@ export function WorkspaceBrowser({
       const to = order.indexOf(id)
       return { ids: order.slice(Math.min(from, to), Math.max(from, to) + 1), anchor, request: null }
     })
-  }, [current, ready, request, selectable, visible])
+  }, [archiving, confirming, current, ready, selectable, visible])
   const openRow = useCallback((id: SessionId): void => {
-    if (request !== null) return
-    if (!archivePending.current) setSelection({ ids: [], anchor: visible.has(id) ? id : undefined, request: null })
+    if (confirming) return
+    if (!archiving) setSelection({ ids: [], anchor: visible.has(id) ? id : undefined, request: null })
     guardedOpen(id)
-  }, [guardedOpen, request, visible])
+  }, [archiving, confirming, guardedOpen, visible])
+  const escapeTimer = useRef<number | undefined>(undefined)
+  useEffect(() => {
+    const view = header.current?.ownerDocument.defaultView
+    return () => { view?.clearTimeout(escapeTimer.current) }
+  }, [selection, confirming, archiving])
   const onSelectionKey = useCallback((event: KeyboardEvent): void => {
     if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat
-      || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || request !== null || archivePending.current) return
-    // A modal registered later on this same document gets first refusal.
-    queueMicrotask(() => {
+      || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || confirming || archiving) return
+    const anchor = header.current
+    const view = anchor?.ownerDocument.defaultView
+    if (!anchor || !view || [...anchor.ownerDocument.querySelectorAll(modalSelector)].some(layer => !layer.contains(anchor))) return
+    // Native event delivery can run microtasks between this listener and a later document or window handler.
+    view.clearTimeout(escapeTimer.current)
+    escapeTimer.current = view.setTimeout(() => {
       if (!event.defaultPrevented) setSelection(value => value === selection ? EMPTY_SELECTION : value)
-    })
-  }, [request, selection])
+    }, 0)
+  }, [archiving, confirming, selection])
   const archived = useMemo(() => new Set(archivedSessionIds), [archivedSessionIds])
   const restore = archivedFilter === 'only' || (ids.length > 0 && ids.every(id => archived.has(id)))
   const toggleArchive = useCallback(async (): Promise<void> => {
-    if (!ready || archivePending.current || request !== null || ids.length === 0) return
-    archivePending.current = true
-    setArchiving(true)
+    if (!ready || archiving || confirming || ids.length === 0) return
     try {
       await (restore ? unarchiveSessions : archiveSessions)(ids)
     } finally {
-      archivePending.current = false
-      setArchiving(false)
       clearSelection()
     }
-  }, [archiveSessions, clearSelection, ids, ready, request, restore, unarchiveSessions])
+  }, [archiveSessions, archiving, clearSelection, confirming, ids, ready, restore, unarchiveSessions])
   const requestDelete = useCallback((): void => {
-    if (!ready || !canDelete || archivePending.current || request !== null || ids.length === 0) return
-    const targets = ids.map(id => ({ id, title: list.byId[id]?.title?.trim() ?? '' }))
-    setSelection({ ids, anchor: undefined, request: { targets, sequence: ++deleteSequence.current } })
-  }, [canDelete, ids, list.byId, ready, request])
+    if (!ready || !canDelete || archiving || confirming || ids.length === 0) return
+    const captured: SessionDeleteConfirmRequest[] = []
+    for (const sessionId of ids) {
+      const version = versions.get(sessionId)
+      if (version === undefined) return
+      captured.push({ sessionId, version, displayTitle: list.byId[sessionId]?.title?.trim() ?? '' })
+    }
+    setSelection({ ids, anchor: undefined, request: captured })
+  }, [archiving, canDelete, confirming, ids, list.byId, ready, versions])
   const closeDelete = useCallback((): void => {
-    setSelection(value => value.request === request ? { ...value, request: null } : value)
-  }, [request])
-  const keepFailures = useCallback((failed: readonly BulkDeleteTarget[]): void => {
-    setSelection((previous) => {
-      if (previous.request === null || previous.request.sequence !== request?.sequence) return previous
-      const retained = new Set(previous.ids)
-      const targets = failed.filter(target => retained.has(target.id))
-      if (targets.length === 0) return EMPTY_SELECTION
-      return { ids: targets.map(target => target.id), anchor: undefined, request: { ...previous.request, targets } }
-    })
-  }, [request])
+    if (batch?.pending) return
+    if (batch) dismissDeleteBatch(batch)
+    setSelection({ ids, anchor: undefined, request: null })
+  }, [batch, dismissDeleteBatch, ids])
+  const confirmDelete = useCallback((): void => {
+    if (!ready || !canDelete || batch?.pending || targets.length === 0) return
+    void deleteSessions(targets, batch)
+    clearSelection()
+  }, [batch, canDelete, clearSelection, deleteSessions, ready, targets])
+  const wasConfirming = useRef(false)
+  useEffect(() => {
+    const closed = wasConfirming.current && !confirming
+    wasConfirming.current = confirming
+    // The previous trigger can still be disabled when the modal's own cleanup runs.
+    const button = deleteButton.current ?? searchButton.current
+    if (!closed || !button || button.closest('[inert], [hidden]') || isBehindModal(button)) return
+    const doc = button.ownerDocument
+    if (doc.activeElement !== doc.body || [...doc.querySelectorAll(modalSelector)].some(layer => !layer.contains(button))) return
+    if (searchExpanded && wide) focusSearch()
+    else button.focus({ preventScroll: true })
+  }, [confirming, focusSearch, searchExpanded, wide])
 
   const openSearchResult = useCallback((sessionId: SessionId): void => {
     if (archivedSessionIds.includes(sessionId)) {
@@ -1487,27 +1526,27 @@ export function WorkspaceBrowser({
   const closePicker = useCallback((): void => { closeAddWorkspace() }, [closeAddWorkspace])
   return (
     <div className={clsx(css.root, !wide && css.rail)}>
-      <div className={clsx(css.sectionHeader, wide && searchSpacingMotionEnabled && css.searchSpacingMotion)} data-sidebar-workspace-header="">
+      <div ref={header} className={clsx(css.sectionHeader, wide && searchSpacingMotionEnabled && css.searchSpacingMotion)} data-sidebar-workspace-header="">
         {ids.length > 0 && (
           <div className={css.bulkBar} role="toolbar" aria-label={t('selection.aria')}>
             <span className={css.bulkCount} aria-live="polite">
               {t(ids.length === 1 ? 'selection.count.one' : 'selection.count.other', { n: ids.length })}
             </span>
             <BulkButton
-              ids={ids} index={0} useSessionAccess={useSessionAccess}
+              ids={ids} useBulkAccess={useBulkAccess}
               action={restore ? 'workspace/unarchiveSession' : 'workspace/archiveSession'}
               label={t(restore ? 'actions.unarchive' : 'actions.archive')}
-              disabled={!ready || archiving || request !== null} onClick={toggleArchive}
+              disabled={!ready || archiving || confirming} onClick={toggleArchive}
             />
             {canDelete && (
               <BulkButton
-                ids={ids} index={0} useSessionAccess={useSessionAccess} action="session/delete"
-                label={t('selection.delete')} disabled={!ready || archiving || request !== null} onClick={requestDelete}
+                ids={ids} buttonRef={deleteButton} useBulkAccess={useBulkAccess} action="session/delete"
+                label={t('selection.delete')} disabled={!ready || archiving || confirming} onClick={requestDelete}
               />
             )}
             <button
               type="button" className={css.clearButton} aria-label={t('selection.clear')}
-              disabled={archiving || request !== null} onClick={clearSelection}
+              disabled={archiving || confirming} onClick={clearSelection}
             >
               <IconCloseFillRegular />
             </button>
@@ -1533,6 +1572,7 @@ export function WorkspaceBrowser({
                 >
                   <Tooltip label={t('search')} shortcutKeys={searchShortcut?.keys} side="bottom" delayMs={500} disabled={searchExpanded} portal>
                     <button
+                      ref={searchButton}
                       type="button"
                       className={css.searchButton}
                       aria-label={t('search.sessions.aria')}
@@ -1643,6 +1683,7 @@ export function WorkspaceBrowser({
       {!wide && <div className={css.search}>
         <Tooltip label={t('search')} shortcutKeys={searchShortcut?.keys} portal>
           <button
+            ref={searchButton}
             type="button"
             className={css.searchButton}
             aria-label={t('search.sessions.aria')}
@@ -1743,10 +1784,10 @@ export function WorkspaceBrowser({
       </div>
 
       {(ids.length > 0 || selection.anchor !== undefined) && <Portal onKeyDown={onSelectionKey} />}
-      {request !== null && (
+      {confirming && (
         <BulkDeleteSessionsDialog
-          key={request.sequence} enabled={ready && canDelete} useSessionAccess={useSessionAccess}
-          request={request} deleteSession={deleteSession} onClose={closeDelete} onRemaining={keepFailures} t={t}
+          enabled={ready && canDelete} useBulkAccess={useBulkAccess} targets={targets}
+          batch={batch} onClose={closeDelete} onConfirm={confirmDelete} t={t}
         />
       )}
       {workspaceActionRequest !== null && <WorkspaceDialogs key={`${workspaceActionRequest.action}/${workspaceActionRequest.workspaceId}`}

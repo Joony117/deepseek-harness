@@ -1,45 +1,29 @@
-/** Confirm and submit an ordered snapshot of the selected Session rows. */
-import { useCallback, useRef, useState } from 'react'
+/** Confirm a selection or display the Workspace owner's submitted batch and diagnostics. */
+import { type Ref, useMemo } from 'react'
 import clsx from 'clsx'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SessionDeleteFailure, WorkspaceBrowserProps } from '../contract/slots.ts'
+import type { DeleteBatch, SessionDeleteConfirmRequest, WorkspaceBrowserProps } from '../contract/slots.ts'
+import type { BulkAction } from '../session-actions/bulk-access.ts'
 import css from './WorkspaceBrowser.module.css'
 
-/** A captured row title stays paired with its identity through partial failures. */
-export interface BulkDeleteTarget {
-  /** Session to delete. */
-  readonly id: SessionId
-  /** Row title, empty for an unnamed Session. */
-  readonly title: string
-}
-
-/** Targets in the order in which the user selected them. */
-export interface BulkDeleteRequest {
-  /** Unchanged when membership shrinks during a deletion pass. */
-  readonly sequence: number
-  /** A retry contains only the previous pass's remaining failures. */
-  readonly targets: readonly BulkDeleteTarget[]
-}
-
 /**
- * Track one grant per mounted guard, including changes while a dialog is open.
+ * Read all resource grants through one keyed subscription, independent of selection size.
  * @param props - Ordered Session IDs, endpoint, access hook and button presentation.
  * @returns The action after all its targets grant access.
  */
-export function BulkButton(props: Pick<WorkspaceBrowserProps, 'useSessionAccess'> & {
+export function BulkButton(props: Pick<WorkspaceBrowserProps, 'useBulkAccess'> & {
   ids: readonly SessionId[]
-  index: number
-  action: 'session/delete' | 'workspace/archiveSession' | 'workspace/unarchiveSession'
+  action: BulkAction
   label: string
+  buttonRef?: Ref<HTMLButtonElement>
   confirmation?: boolean
   disabled: boolean
   onClick: () => void
 }) {
-  const { ids, index, action, useSessionAccess, label, disabled, onClick } = props
-  const allowed = useSessionAccess(ids[index]!, action)
-  const next = ids[index + 1]
-  if (allowed && next !== undefined) return <BulkButton {...props} key={next} index={index + 1} />
+  const { ids, action, useBulkAccess, label, disabled, onClick } = props
+  const key = useMemo(() => JSON.stringify([action, ids]), [action, ids])
+  const allowed = useBulkAccess(key)
   if (props.confirmation) {
     return (
       <Button variant="outline" className={css.deleteAction} disabled={disabled || !allowed} onClick={onClick}>
@@ -50,6 +34,7 @@ export function BulkButton(props: Pick<WorkspaceBrowserProps, 'useSessionAccess'
   if (!allowed) return null
   return (
     <button
+      ref={props.buttonRef}
       type="button" className={clsx(css.bulkButton, action === 'session/delete' && css.bulkDeleteButton)}
       disabled={disabled} onClick={onClick}
     >
@@ -61,91 +46,72 @@ export function BulkButton(props: Pick<WorkspaceBrowserProps, 'useSessionAccess'
 const TITLE_PREVIEW = 3
 
 /**
- * Submit each target once per confirmation and preserve failures for an explicit retry.
- * @param props - Captured rows, deletion and selection callbacks, and locale.
- * @returns The batch confirmation, including progress or per-Session diagnostics.
+ * Keep the submitted names stable and report every failure, including those outside the retry set.
+ * @param props - Confirmable targets, the current pass, callbacks, grants and locale.
+ * @returns The batch confirmation or the remaining diagnostics.
  */
 export function BulkDeleteSessionsDialog({
-  request, deleteSession, useSessionAccess, enabled, onClose, onRemaining, t,
-}: Pick<WorkspaceBrowserProps, 'deleteSession' | 'useSessionAccess' | 't'> & {
+  targets, batch, useBulkAccess, enabled, onClose, onConfirm, t,
+}: Pick<WorkspaceBrowserProps, 'useBulkAccess' | 't'> & {
   enabled: boolean
-  request: BulkDeleteRequest
+  targets: readonly SessionDeleteConfirmRequest[]
+  batch: DeleteBatch | null
   onClose: () => void
-  onRemaining: (failed: readonly BulkDeleteTarget[]) => void
+  onConfirm: () => void
 }) {
-  const pending = useRef(false)
-  const [deleting, setDeleting] = useState(false)
-  const [failures, setFailures] = useState<ReadonlyMap<SessionId, SessionDeleteFailure>>(new Map())
-  const { targets } = request
-  // Preserve the distinguishing ID when a same-named sibling succeeds or leaves the view.
-  const [originalTargets] = useState(targets)
-  const close = useCallback((): void => {
-    if (!pending.current) onClose()
-  }, [onClose])
-  const confirm = useCallback(async (): Promise<void> => {
-    if (!enabled || pending.current) return
-    pending.current = true
-    setDeleting(true)
-    const errors = new Map<SessionId, SessionDeleteFailure>()
-    for (const target of targets) {
-      try {
-        const result = await deleteSession(target.id)
-        if (result !== undefined) errors.set(target.id, result)
-      } catch (reason: unknown) {
-        errors.set(target.id, { message: reason instanceof Error ? reason.message : String(reason) })
-      }
-    }
-    pending.current = false
-    setDeleting(false)
-    setFailures(errors)
-    onRemaining(targets.filter(target => errors.has(target.id)))
-  }, [deleteSession, enabled, onRemaining, targets])
-
+  const pending = batch?.pending === true
   const untitled = t('session.untitled')
   const seen = new Set<string>()
   const repeated = new Set<string>()
-  for (const target of originalTargets) {
-    const title = target.title || untitled
+  for (const target of batch?.original ?? targets) {
+    const title = target.displayTitle || untitled
     if (seen.has(title)) repeated.add(title)
     seen.add(title)
   }
-  const labels = targets.map(({ id, title: captured }) => {
-    const title = captured || untitled
-    return repeated.has(title) ? `${title} (${id})` : title
-  })
-  const names = labels.slice(0, TITLE_PREVIEW).join(t('archive.confirm.listSeparator'))
+  const label = ({ sessionId, displayTitle }: SessionDeleteConfirmRequest): string => {
+    const title = displayTitle || untitled
+    return repeated.has(title) ? `${title} (${sessionId})` : title
+  }
+  const names = targets.slice(0, TITLE_PREVIEW).map(label).join(t('archive.confirm.listSeparator'))
   const more = targets.length - TITLE_PREVIEW
-  const errors = targets.flatMap(({ id }, index) => {
-    const error = failures.get(id)
+  const errors = batch?.targets.flatMap(target => {
+    const error = batch.failures.get(target.sessionId)
     if (error === undefined) return []
     const reason = error.reason === undefined ? error.message : t(`delete.reason.${error.reason}`)
-    return [t('bulk.delete.error', { title: labels[index]!, reason })]
-  })
+    return [<li key={target.sessionId}>{t('bulk.delete.error', { title: label(target), reason })}</li>]
+  }) ?? []
+  const heading = targets.length === 1 ? 'bulk.delete.title.one' : 'bulk.delete.title.other'
+  const summary = more > 0 ? `${names} ${t('bulk.delete.more', { n: more })}` : names
+  const actionable = targets.length > 0
   return (
     <Modal
       open
-      onClose={close}
+      className={css.deleteDialog!}
+      contentClassName={css.deleteContent!}
+      onClose={onClose}
       closeLabel={t('close')}
-      title={t(targets.length === 1 ? 'bulk.delete.title.one' : 'bulk.delete.title.other', { n: targets.length })}
-      description={t('bulk.delete.desc', { names: more > 0 ? `${names} ${t('bulk.delete.more', { n: more })}` : names })}
+      title={actionable ? t(heading, { n: targets.length }) : t('delete.session')}
+      description={actionable ? t('bulk.delete.desc', { names: summary }) : ''}
       footer={(
         <>
-          <Button variant="outline" disabled={deleting} onClick={close}>{t('cancel')}</Button>
-          <BulkButton
-            confirmation ids={targets.map(target => target.id)} index={0}
-            action="session/delete" useSessionAccess={useSessionAccess}
-            label={t('bulk.delete.confirm')} disabled={!enabled || deleting} onClick={confirm}
-          />
+          <Button variant="outline" disabled={pending} onClick={onClose}>{t(actionable ? 'cancel' : 'close')}</Button>
+          {actionable && (
+            <BulkButton
+              confirmation ids={targets.map(target => target.sessionId)}
+              action="session/delete" useBulkAccess={useBulkAccess}
+              label={t('bulk.delete.confirm')} disabled={!enabled || pending} onClick={onConfirm}
+            />
+          )}
         </>
       )}
     >
       {more > 0 && (
         <ul className={css.deleteTargets}>
-          {targets.slice(TITLE_PREVIEW).map(({ id }, index) => <li key={id}>{labels[index + TITLE_PREVIEW]}</li>)}
+          {targets.slice(TITLE_PREVIEW).map(target => <li key={target.sessionId}>{label(target)}</li>)}
         </ul>
       )}
-      {deleting && <div className={css.deleteStatus} role="status">{t('bulk.delete.pending')}</div>}
-      {!deleting && errors.length > 0 && <div className={css.renameError} role="alert">{errors.join(' ')}</div>}
+      {pending && <div className={css.deleteStatus} role="status">{t('bulk.delete.pending')}</div>}
+      {errors.length > 0 && <div className={css.renameError} role="alert"><ul className={css.deleteTargets}>{errors}</ul></div>}
     </Modal>
   )
 }

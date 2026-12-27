@@ -31,6 +31,7 @@ import {
   ArchiveSessionRowButton, SessionArchiveConfirmDialog,
 } from '../src/client/session-actions/ArchiveSession.tsx'
 import { SessionDeleteConfirmDialog } from '../src/client/session-actions/DeleteSession.tsx'
+import { createSessionActions } from '../src/client/session-actions/deletion.ts'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
@@ -441,7 +442,7 @@ describe('delete action', () => {
       />,
     )
     expect(screen.queryByRole('dialog')).toBeNull()
-    act(() => { request.set({ sessionId: sid('one'), displayTitle }) })
+    act(() => { request.set({ sessionId: sid('one'), displayTitle, version: 1 }) })
     return { settleSessionDelete }
   }
 
@@ -450,8 +451,54 @@ describe('delete action', () => {
     const { settleSessionDelete } = deleteDialog(deleteSession)
     expect(screen.getByRole('dialog').textContent).toContain('将永久删除“Old session”的会话记录')
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
-    expect(deleteSession).toHaveBeenCalledWith(sid('one'))
+    expect(deleteSession).toHaveBeenCalledWith({ sessionId: sid('one'), displayTitle: 'Old session', version: 1 })
     await waitFor(() => { expect(settleSessionDelete).toHaveBeenCalledOnce() })
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it.each(['separate lists', 'coalesced events', 'changed revision', 'new connection'])(
+    'requires fresh confirmation when the same ID and name return through %s', async (change) => {
+      const remove = vi.fn(async () => undefined)
+      const actions = createSessionActions(remove)
+      const retained = { ...one, retainedBy: { mainView: 1 } }
+      const list = { ...sessions, byId: { [one.id]: retained } }
+      actions.reconcile(list)
+      actions.requestSessionDelete(one.id, one.displayTitle)
+      const stale = actions.deleteRequest.getSnapshot()!
+      render(
+        <SessionDeleteConfirmDialog
+          {...overlay}
+          useDeleteRequest={bindSnapshotSelector(actions.deleteRequest)}
+          settleSessionDelete={actions.settleSessionDelete}
+          deleteSession={actions.deleteSession}
+        />,
+      )
+      expect(screen.getByRole('dialog').textContent).toContain(one.displayTitle)
+      act(() => {
+        if (change === 'separate lists') actions.reconcile({ ...list, ids: [] })
+        if (change === 'coalesced events') actions.removed(one.id)
+        if (change === 'new connection') actions.reset(true)
+        const updatedAt = change === 'changed revision' ? 2 : 1
+        actions.reconcile({ ...list, byId: { [one.id]: { ...retained, updatedAt } } })
+      })
+      expect(screen.queryByRole('dialog')).toBeNull()
+      act(() => { actions.requestSessionDelete(one.id, one.displayTitle) })
+      expect(await actions.deleteSession(stale)).toMatchObject({ reason: 'stale-handle' })
+      expect(remove).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+      await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
+      expect(remove).toHaveBeenCalledExactlyOnceWith(one.id)
+    },
+  )
+
+  it('preserves the full long title and diagnostic beside reachable actions', async () => {
+    const title = 'name'.repeat(600)
+    const message = 'diagnostic'.repeat(500)
+    deleteDialog(async () => ({ message }), title)
+    expect(screen.getByRole('dialog').textContent).toContain(title)
+    fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
+    expect((await screen.findByRole('alert')).textContent).toBe(message)
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 

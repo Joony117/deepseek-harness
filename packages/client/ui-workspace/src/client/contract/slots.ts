@@ -318,9 +318,17 @@ export type DirectoryPickingHooks = PropsHooks<DirectoryPickingInjected['hooks']
  * browsing region drives.
  */
 export type WorkspaceBrowserInjected = {
+  /** Each key identifies an action and the ordered IDs whose grants it requires. */
+  keyedHooks: {
+    bulkAccess: (key: string) => HostObservable<boolean>
+  }
   /** Dismiss the settled Workspace dialog. */
   settleWorkspaceAction: () => void
   hooks: DirectoryPickingInjected['hooks'] & {
+    /** Versions of current catalog members, absent while the baseline is unavailable. */
+    sessionVersions: HostObservable<SessionVersions | null>
+    /** Submitted work and unacknowledged failures survive the browsing region. */
+    sessionBatch: HostObservable<SessionBatch | null>
     /** Number of entries in the header's action list; the header renders the list only while it holds one. */
     headerActionCount: HostObservable<number>
     workspaceActionRequest: HostObservable<WorkspaceActionRequest | null>
@@ -388,8 +396,10 @@ export type WorkspaceBrowserInjected = {
   unarchiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
   /** Whether the connected Session service implements deletion. */
   canDelete: boolean
-  /** Recheck one confirmed target. Only the Host removal event removes its row. */
-  deleteSession: SessionDeleteConfirmInjected['deleteSession']
+  /** Submit a confirmed selection or retry the visible failures of this exact pass. */
+  deleteSessions: (targets: readonly SessionDeleteConfirmRequest[], previous: DeleteBatch | null) => Promise<void>
+  /** Acknowledge the displayed diagnostics after a pass settles. */
+  dismissDeleteBatch: (batch: DeleteBatch) => void
 }
 
 /** The browser's declared viewing store handle, shared with the row actions that write view state. */
@@ -524,13 +534,32 @@ export interface DeleteSessionInjected {
   requestSessionDelete: (sessionId: SessionId, displayTitle: string) => void
 }
 
+/** Client-local revisions of the currently listed Session IDs. */
+export type SessionVersions = ReadonlyMap<SessionId, number>
+
 /** One pending request, independent of changes to the main Session. */
 export interface SessionDeleteConfirmRequest {
+  /** Captured before confirmation. Removal or a new connection invalidates it. */
+  readonly version: number
   /** Session to delete. */
-  sessionId: SessionId
+  readonly sessionId: SessionId
   /** The row's display title, named in the dialog. */
-  displayTitle: string
+  readonly displayTitle: string
 }
+
+/** Ordered submitted targets and the failures still awaiting acknowledgement. */
+export interface DeleteBatch {
+  readonly kind: 'delete'
+  readonly pending: boolean
+  /** The initial selection distinguishes duplicate names across retries. */
+  readonly original: readonly SessionDeleteConfirmRequest[]
+  /** Frozen during submission, then reduced to failures, including hidden rows. */
+  readonly targets: readonly SessionDeleteConfirmRequest[]
+  readonly failures: ReadonlyMap<SessionId, SessionDeleteFailure>
+}
+
+/** At most one bulk operation owns the Workspace actions at a time. */
+export type SessionBatch = DeleteBatch | { readonly kind: 'archive' }
 
 /**
  * Why one delete did not durably remove the Session. A refusal is an answer,
@@ -552,7 +581,7 @@ export interface SessionDeleteConfirmInjected {
   /** Settle only the request the dialog displayed. */
   settleSessionDelete: (request: SessionDeleteConfirmRequest) => void
   /** Resolve without a failure only after the Host confirms durable absence. */
-  deleteSession: (sessionId: SessionId) => Promise<SessionDeleteFailure | undefined>
+  deleteSession: (request: SessionDeleteConfirmRequest) => Promise<SessionDeleteFailure | undefined>
 }
 
 /** Fork action share. */
@@ -654,8 +683,7 @@ export type WorkspaceBrowserProps =
     | 'sidebar.session.row.hover'
   >
   & PropsStore<WorkspaceViewStoreHandle>
-  & Omit<WorkspaceBrowserInjected, 'hooks'>
-  & PropsHooks<WorkspaceBrowserInjected['hooks']>
+  & InjectFace<WorkspaceBrowserInjected>
   & PropsLocale<'workspace'>
 
 /**

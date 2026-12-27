@@ -36,7 +36,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import {
   type ArchiveSessionInjected, type DirectoryFlowSlotName, type EditProjectDialogInjected, type ForkSessionInjected,
   menuOpenStateFactory, type PinSessionInjected, type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
-  type SessionDeleteConfirmInjected, type SessionDeleteConfirmRequest,
+  type SessionDeleteConfirmInjected,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
   type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
 } from './contract/slots.ts'
@@ -47,6 +47,8 @@ import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
 import { derive } from './session-actions/derived.ts'
+import { createBulkAccess } from './session-actions/bulk-access.ts'
+import { createSessionActions } from './session-actions/deletion.ts'
 import { SessionDeleteConfirmDialog } from './session-actions/DeleteSession.tsx'
 import { registerSessionMenus } from './session-actions/context-menus.tsx'
 import { PinSessionRowButton } from './session-actions/PinSession.tsx'
@@ -221,9 +223,9 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   // its bound hook.
   const renameRequest = derive(shortcutControls.state, state => state.renameTarget)
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null)
-  const deleteRequest = createSnapshotStore<SessionDeleteConfirmRequest | null>(null)
   const requestSessionRename = shortcutControls.rename
   const unarchiveSession = (sessionId: SessionId): void => {
+    if (deletingBatch()) return
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
       console.warn('session unarchive rejected:', reason)
     })
@@ -269,6 +271,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     // The Host's refusal for running work is the one case that asks first:
     // the confirmation names that work and offers to stop it.
     archiveSession: (sessionId) => {
+      if (deletingBatch()) return
       uiWorkspace.archiveSession(sessionId).then(() => archiveNotice(sessionId, 'archived')).catch((reason: unknown) => {
         const activity = activeSessionRefusal(reason)
         if (activity === undefined) {
@@ -287,6 +290,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     hooks: { archiveRequest },
     settleSessionArchive: () => { archiveRequest.set(null) },
     stopAndArchiveSession: async (sessionId) => {
+      if (deletingBatch()) return
       await uiWorkspace.archiveSession(sessionId, { stopActivity: true })
       await archiveNotice(sessionId, 'stoppedAndArchived')
     },
@@ -311,19 +315,18 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   })
   const renameInjected = (): RenameSessionInjected => ({ requestSessionRename })
   const listedSession = (sessionId: SessionId) => {
-    const { phase, ids, byId } = sessions.list.getSnapshot()
-    const summary = byId[sessionId]
-    if (phase !== 'ready' || !ids.includes(sessionId) || summary === undefined
+    const summary = sessions.list.getSnapshot().byId[sessionId]
+    if (!sessionActions.sessionVersions.getSnapshot()?.has(sessionId) || summary === undefined
       || summary.origin === 'subagent' || summary.origin === 'side' || sessions.subagentAddress(sessionId) !== undefined) return
     return summary
   }
-  const canDeleteSession = (id: SessionId): boolean => sessions.delete !== undefined
-    && listedSession(id)?.blank === false && ctx.remoteAccess.source('session', id, 'session/delete').getSnapshot()
-  const requestSessionDelete = (sessionId: SessionId, displayTitle: string): void => {
-    if (deleteRequest.getSnapshot() === null && canDeleteSession(sessionId)) deleteRequest.set({ sessionId, displayTitle })
+  const canDeleteSession = (id: SessionId): boolean => {
+    const workspace = workspaces.list.getSnapshot()
+    return workspace.phase === 'ready' && workspace.state === 'idle' && sessions.delete !== undefined
+      && listedSession(id)?.blank === false && ctx.remoteAccess.source('session', id, 'session/delete').getSnapshot()
   }
   // Success does not change the list. api-session/removed may arrive before or after this reply.
-  const deleteSession: SessionDeleteConfirmInjected['deleteSession'] = async (sessionId) => {
+  const sessionActions = createSessionActions(async (sessionId) => {
     if (sessions.delete === undefined || !canDeleteSession(sessionId)) {
       return { message: ctx.locale.bind(NS)('delete.reason.stale-handle') }
     }
@@ -336,13 +339,45 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     if (error.code === 'session/delete-unsupported') return { reason: 'unsupported', message: error.message }
     // Storage diagnostics and gateway failures can require inspection before another attempt.
     return { message: error.message }
+  })
+  const { sessionVersions, sessionBatch, deleteRequest, deleteSession, settleSessionDelete } = sessionActions
+  const deletingBatch = (): boolean => {
+    const batch = sessionBatch.getSnapshot()
+    return batch?.kind === 'delete' && batch.pending
   }
+  const requestSessionDelete = (sessionId: SessionId, displayTitle: string): void => {
+    if (canDeleteSession(sessionId)) sessionActions.requestSessionDelete(sessionId, displayTitle)
+  }
+  ctx.effect(() => {
+    const generation = ctx.get('connection')?.generation
+    let disposed = false
+    const reconcile = (): void => { sessionActions.reconcile(sessions.list.getSnapshot()) }
+    const reset = (): void => {
+      sessionActions.reset(false)
+      const active = generation?.getSnapshot()
+      if (active === undefined) return
+      // Join the controller's generation-specific pull. An older pull cannot reopen this gate.
+      void sessions.refresh().then(() => {
+        if (disposed || generation?.getSnapshot() !== active) return
+        sessionActions.reset(true)
+        reconcile()
+      }).catch((reason: unknown) => { console.warn('Session list refresh failed:', reason) })
+    }
+    const stopGeneration = generation?.subscribe(reset)
+    const stopList = sessions.list.subscribe(reconcile)
+    const stopRemoved = ctx.remote.$on('api-session/removed', sessionActions.removed)
+    if (generation && !generation.getSnapshot()) sessionActions.reset(false)
+    reconcile()
+    return () => {
+      disposed = true
+      stopGeneration?.()
+      stopList()
+      stopRemoved()
+      sessionActions.dispose()
+    }
+  }, 'ui-workspace: Session action targets')
   const deleteConfirmInjected = (): SessionDeleteConfirmInjected => ({
-    hooks: { deleteRequest },
-    settleSessionDelete: (request) => {
-      if (deleteRequest.getSnapshot() === request) deleteRequest.set(null)
-    },
-    deleteSession,
+    hooks: { deleteRequest }, settleSessionDelete, deleteSession,
   })
   const renameDialogInjected = (): SessionRenameDialogInjected => ({
     hooks: { renameRequest },
@@ -409,6 +444,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   // Archives every unarchived Session of the Workspace regardless of the current
   // list filter; a Host refusal for running work archives none of them.
   const archiveAllSessions = (workspaceId: WorkspaceId): void => {
+    if (deletingBatch()) return
     uiWorkspace.archiveAllSessions(workspaceId).then((archived) => {
       notify({ kind: 'workspaceSessionsArchived', count: archived.length })
       if (archived.length > 0) ctx.emit('workspace/sessions-archived', archived)
@@ -447,7 +483,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         const workspaceId = snapshot.items.find(item => item.sessionIds.includes(id))?.workspaceId
         if (session === undefined || workspaceId === undefined
           || !scope.remoteAccess.source('workspace', workspaceId, 'session/create').getSnapshot()) return
-        return { workspaceId, blank: session.blank }
+        return { workspaceId, blank: session.blank, version: sessionVersions.getSnapshot()?.get(id) }
       }
       const dispose = scope.commandUi.register({
         name: 'clear',
@@ -475,7 +511,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
             void uiWorkspace.openWorkspace(target.workspaceId, (resolved) => {
               if (resolved !== sessionId || sessions.binding(sessionId) !== binding) return
               const current = clearTarget(sessionId)
-              if (!current?.blank || current.workspaceId !== target.workspaceId
+              if (!current?.blank || current.workspaceId !== target.workspaceId || current.version !== target.version
                 || editor.state.getSnapshot().draftRev !== revision) return
               if (input.requestDraftInitialization(binding, { whenDraftExists: 'replace' }) === 'blocked') {
                 const message = scope.locale.bind(NS)('draft.initializationFailed')
@@ -515,6 +551,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     if (skipped > 0) notify({ kind: 'bulkArchiveSkipped', count: skipped })
     if (failed > 0) notify({ kind: archive ? 'bulkArchiveFailed' : 'bulkUnarchiveFailed', count: failed })
   }
+  const bulkAccess = createBulkAccess((id, action) => ctx.remoteAccess.source('session', id, action))
   const browserInjected = (): WorkspaceBrowserInjected => ({
     settleWorkspaceAction: () => { workspaceActionRequest.set(null) },
     // Explicit group actions keep their target; unscoped New Session inherits
@@ -529,17 +566,20 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     insertWorkspaceBefore: async (workspaceId, beforeWorkspaceId) => {
       await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
     },
-    unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
-    archiveSessions: ids => setSessionsArchived(ids, true),
-    unarchiveSessions: ids => setSessionsArchived(ids, false),
+    unarchiveSession: async (sessionId) => { if (!deletingBatch()) await uiWorkspace.unarchiveSession(sessionId) },
+    archiveSessions: ids => sessionActions.runArchive(() => setSessionsArchived(ids, true)),
+    unarchiveSessions: ids => sessionActions.runArchive(() => setSessionsArchived(ids, false)),
     canDelete: sessions.delete !== undefined,
-    deleteSession,
+    deleteSessions: sessionActions.deleteSessions,
+    dismissDeleteBatch: sessionActions.dismissDeleteBatch,
     createWorkspace: input => workspaces.create(input),
     requestSearch: shortcutControls.search,
     requestAddWorkspace: shortcutControls.add,
     closeAddWorkspace: shortcutControls.closeAdd,
     setDirectoryBusy: shortcutControls.directoryBusy,
-    hooks: { workspaceActionRequest, contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
+    keyedHooks: { bulkAccess },
+    hooks: { workspaceActionRequest, sessionVersions, sessionBatch,
+      contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
       headerActionCount,
       searchRetryMs: config.searchRetryMs, searchRetryMaxMs: config.searchRetryMaxMs,
       workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog },
