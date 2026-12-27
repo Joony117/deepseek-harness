@@ -3,8 +3,7 @@ import { type Ref, useMemo } from 'react'
 import clsx from 'clsx'
 import { Button, Modal } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { DeleteBatch, SessionDeleteConfirmRequest, WorkspaceBrowserProps } from '../contract/slots.ts'
-import type { BulkAction } from '../session-actions/bulk-access.ts'
+import type { BulkAction, DeleteBatch, SessionDeleteConfirmRequest, WorkspaceBrowserProps } from '../contract/slots.ts'
 import css from './WorkspaceBrowser.module.css'
 
 /**

@@ -1,9 +1,9 @@
 /** Aggregate the individual Session grants for one toolbar or confirmation button. */
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { BulkAction } from '../contract/slots.ts'
 
-/** Resource grants required by the Session selection toolbar. */
-export type BulkAction = 'session/delete' | 'workspace/archiveSession' | 'workspace/unarchiveSession'
+export type { BulkAction }
 
 /**
  * Resolve the renderer's string key into a flat, live conjunction of resource grants.

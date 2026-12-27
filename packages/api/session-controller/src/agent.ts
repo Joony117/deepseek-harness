@@ -19,7 +19,11 @@ import type { SessionDeleteRefusal, SessionSummary } from './types.ts'
 export class PublicationScope implements Disposable {
   private readonly disposables: Disposable[] = []
 
-  /** Register a disposable guard to release when this scope exits. */
+  /**
+   * Register a disposable guard to release when this scope exits.
+   * @param disposable - Guard to dispose on scope exit.
+   * @returns The registered guard.
+   */
   use<T extends Disposable>(disposable: T): T {
     this.disposables.push(disposable)
     return disposable

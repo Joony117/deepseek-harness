@@ -34,6 +34,9 @@ declare module '@deepseek-ai/dsh-client-ui-context-menu/client' {
   }
 }
 
+/** Resource grants required by the Session selection toolbar. */
+export type BulkAction = 'session/delete' | 'workspace/archiveSession' | 'workspace/unarchiveSession'
+
 /** One request for the Workspace delete dialog. */
 export type WorkspaceActionRequest = {
   readonly action: 'delete'
