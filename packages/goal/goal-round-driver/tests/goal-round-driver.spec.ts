@@ -8,6 +8,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import type { GoalId } from '@deepseek-ai/dsh-goal/types'
 import GoalService from '@deepseek-ai/dsh-goal'
 import type { GoalView } from '@deepseek-ai/dsh-goal'
+import type { JobEvent, JobEventFilter, JobEventListener, JobId, JobRegistry, JobView } from '@deepseek-ai/dsh-jobs'
 import { createUserMessage, LlmAdapter, LlmError  } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
@@ -199,8 +200,9 @@ describe('goal-round outcome policy', () => {
 })
 
 describe('same-session goal driving', () => {
-  it('admits exact numbered rounds until the durable round cap', async () => {
+  it('admits exact numbered rounds until the durable round cap without a job registry', async () => {
     const test = await harness([textResponse('round one'), textResponse('round two')])
+    expect(test.ctx.get('jobs')).toBeUndefined()
     const created = test.ctx.goals.create(test.agent, { objective: 'finish twice', maxGoalRounds: 2 })
 
     const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
@@ -940,6 +942,186 @@ describe('same-session goal driving', () => {
     expect(test.adapter.requests).toHaveLength(0)
   })
 
+  /** Keep terminal rows visible and deliver settlements independently of agent wakeups. */
+  function provideJobs(ctx: Context) {
+    const rows = new Map<JobId, JobView>()
+    const listeners = new Set<JobEventListener>()
+    const subscribed = Promise.withResolvers<JobEventFilter>()
+    const list = vi.fn((owner?: SessionId) =>
+      [...rows.values()].filter(job => job.owner === undefined || job.owner === owner))
+    const registry: Pick<JobRegistry, 'list' | 'events'> = {
+      list,
+      events: {
+        subscribe(filter, listener) {
+          listeners.add(listener)
+          subscribed.resolve(filter)
+          return () => { listeners.delete(listener) }
+        },
+      },
+    }
+    const dispose = ctx.provide('jobs', registry as JobRegistry)
+
+    function add(fields: Pick<JobView, 'owner' | 'status'>): JobView {
+      const id = brandString<JobId>(`bash-${rows.size}`)
+      const job = { id, kind: 'bash', label: id, startedAt: 0, output: { total: 0, earliest: 0 }, ...fields }
+      rows.set(id, job)
+      return job
+    }
+
+    function emit(event: JobEvent): void {
+      for (const listener of listeners) listener(event)
+    }
+
+    function settle(job: JobView, status: 'completed' | 'failed' | 'killed' = 'completed', awaited = false): JobEvent {
+      const terminal = { ...job, status, finishedAt: 1 }
+      rows.set(job.id, terminal)
+      const event: JobEvent = { type: 'settled', job: terminal, cause: status === 'killed' ? 'kill' : 'producer', awaited }
+      emit(event)
+      return event
+    }
+
+    return { add, settle, emit, list, listeners, subscribed: subscribed.promise, dispose }
+  }
+
+  it('waits for both owned jobs to settle out of order and reserves one round on repeated notifications', async () => {
+    const test = await harness([textResponse('one round')])
+    const jobs = provideJobs(test.ctx)
+    expect(await jobs.subscribed).toEqual({ owners: 'scope' })
+    const owner = test.agent.session.id
+    const first = jobs.add({ owner, status: 'stopping' })
+    const second = jobs.add({ owner, status: 'running' })
+    jobs.add({ status: 'running' })
+    const followup = vi.spyOn(test.agent, 'followup')
+    const flush = vi.spyOn(test.ctx.sessions, 'flush')
+    test.ctx.goals.create(test.agent, { objective: 'collect both results', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
+
+    jobs.list.mockClear()
+    const earlier = jobs.settle(second, 'failed')
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
+    expect(flush).not.toHaveBeenCalled()
+    expect(followup).not.toHaveBeenCalled()
+    expect(test.ctx.goals.get(test.agent)?.roundsStarted).toBe(0)
+
+    const last = jobs.settle(first, 'killed', true)
+    jobs.emit(earlier)
+    jobs.emit(last)
+    const goal = await waitForGoal(test.ctx, test.agent, current => current?.phase === 'blocked')
+    expect(goal?.blockedReason?.code).toBe('round-limit')
+    expect(followup).toHaveBeenCalledTimes(1)
+    expect(test.adapter.requests).toHaveLength(1)
+    expect(requestText(test.adapter.requests[0]!)).toContain('Round: 1/1')
+  })
+
+  it('rechecks only the live owner on settlement and ignores unowned jobs and progress', async () => {
+    const test = await harness([textResponse('other round')])
+    const other = await createTestAgent(test.ctx, brandString<SessionId>('other'), { provider: 'mock', model: 'mock' })
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const owner = test.agent.session.id
+    const pending = jobs.add({ owner, status: 'running' })
+    const foreign = jobs.add({ owner: other.session.id, status: 'running' })
+    test.ctx.goals.create(test.agent, { objective: 'still waiting', maxGoalRounds: 1 })
+    test.ctx.goals.create(other, { objective: 'finish first', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(other.session.id) })
+
+    jobs.list.mockClear()
+    jobs.emit({ type: 'progress', job: pending })
+    jobs.settle(jobs.add({ status: 'running' }))
+    jobs.settle(jobs.add({ owner: brandString<SessionId>('gone'), status: 'running' }))
+    jobs.settle(foreign)
+    await waitForGoal(test.ctx, other, goal => goal?.phase === 'blocked')
+
+    expect(jobs.list).not.toHaveBeenCalledWith(owner)
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', roundsStarted: 0 })
+    expect(test.adapter.requests).toHaveLength(1)
+    expect(requestText(test.adapter.requests[0]!)).toContain('finish first')
+  })
+
+  it('continues an idle parent when its last job finishes after the idle notification', async () => {
+    const test = await harness([textResponse('human answer'), textResponse('goal round')])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const owner = test.agent.session.id
+    const pending = jobs.add({ owner, status: 'running' })
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'check progress' }], source: { kind: 'user' } }))
+    test.ctx.goals.create(test.agent, { objective: 'use the result', maxGoalRounds: 1 })
+    await test.agent.whenIdle()
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
+    expect(test.agent.status).toBe('idle')
+    expect(test.adapter.requests).toHaveLength(1)
+    expect(requestText(test.adapter.requests[0]!)).not.toContain('<goal_round>')
+
+    jobs.settle(pending)
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(test.adapter.requests).toHaveLength(2)
+    expect(requestText(test.adapter.requests[1]!)).toContain('Round: 1/1')
+  })
+
+  it('keeps a paused goal stopped and checks the resumed revision against current jobs on a stale settlement', async () => {
+    const test = await harness([textResponse('after resume')])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const owner = test.agent.session.id
+    const pending = jobs.add({ owner, status: 'running' })
+    const created = test.ctx.goals.create(test.agent, { objective: 'pause while waiting', maxGoalRounds: 1 })
+    const paused = test.ctx.goals.pause(test.agent, created)
+    const read = vi.spyOn(test.ctx.goals, 'get')
+    const stale = jobs.settle(pending)
+    await vi.waitFor(() => { expect(read).toHaveBeenCalledWith(test.agent) })
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'paused', activation: 'disarmed', roundsStarted: 0 })
+
+    const current = jobs.add({ owner, status: 'running' })
+    jobs.list.mockClear()
+    const resumed = test.ctx.goals.resume(test.agent, paused)
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
+    jobs.list.mockClear()
+    jobs.emit(stale)
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
+    expect(test.adapter.requests).toHaveLength(0)
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ revision: resumed.revision, roundsStarted: 0 })
+
+    jobs.settle(current)
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(goalOperations(test.agent)).toEqual(['create', 'pause', 'resume', 'block'])
+    expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it.each(['settlement', 'registry removal'])('recovers from %s before the job subscription attaches', async (change) => {
+    const test = await harness([textResponse('ready during load')])
+    const jobs = provideJobs(test.ctx)
+    const owner = test.agent.session.id
+    const pending = jobs.add({ owner, status: 'running' })
+    test.ctx.goals.create(test.agent, { objective: 'watch a newly mounted registry', maxGoalRounds: 1 })
+    expect(jobs.list).toHaveBeenCalledWith(owner)
+    expect(jobs.listeners.size).toBe(0)
+    if (change === 'settlement') jobs.settle(pending)
+    else jobs.dispose()
+
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it('releases a wait on registry unload and removes the replacement listener on driver unload', async () => {
+    const test = await harness([textResponse('registry unloaded')])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const owner = test.agent.session.id
+    jobs.add({ owner, status: 'running' })
+    test.ctx.goals.create(test.agent, { objective: 'continue without the registry', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
+    jobs.dispose()
+
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(jobs.listeners.size).toBe(0)
+    expect(test.adapter.requests).toHaveLength(1)
+    const replacement = provideJobs(test.ctx)
+    await replacement.subscribed
+    expect(replacement.listeners.size).toBe(1)
+    await test.driver.dispose()
+    expect(replacement.listeners.size).toBe(0)
+  })
+
   /** Provide a subagent service whose descendants settle only when the test says so. */
   function provideDescendants(ctx: Context): { settle(): void; waitForTreeWork: ReturnType<typeof vi.fn> } {
     let settle!: () => void
@@ -949,6 +1131,58 @@ describe('same-session goal driving', () => {
     ctx.provide('subagents', service as SubagentRuntime)
     return { settle, waitForTreeWork }
   }
+
+  it.each(['checkpoint', 'descendants'])('rechecks jobs that start while waiting for %s', async (stage) => {
+    const test = await harness([textResponse('all work settled')])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const owner = test.agent.session.id
+    const followup = vi.spyOn(test.agent, 'followup')
+    const checkpoint = Promise.withResolvers<void>()
+    const flush = vi.fn(() => checkpoint.promise)
+    test.ctx.on('session/flush', flush)
+    const descendants = provideDescendants(test.ctx)
+    test.ctx.goals.create(test.agent, { objective: 'wait for all work', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(flush).toHaveBeenCalled() })
+    if (stage === 'descendants') {
+      checkpoint.resolve()
+      await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalledWith(test.agent) })
+    }
+
+    jobs.list.mockClear()
+    const pending = jobs.add({ owner, status: 'running' })
+    if (stage === 'checkpoint') checkpoint.resolve()
+    descendants.settle()
+    await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
+    expect(followup).not.toHaveBeenCalled()
+    if (stage === 'checkpoint') expect(descendants.waitForTreeWork).not.toHaveBeenCalled()
+
+    jobs.settle(pending)
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(followup).toHaveBeenCalledTimes(1)
+    expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it('keeps an existing reservation when a job starts after the prompt is queued', async () => {
+    const test = await harness([textResponse('reserved round')])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const started = Promise.withResolvers<JobView>()
+    onInboxMessage(test.ctx, test.agent, (message) => {
+      if (message.source.kind === 'goal' && message.source.round > 0) {
+        started.resolve(jobs.add({ owner: test.agent.session.id, status: 'running' }))
+      }
+    })
+    test.ctx.goals.create(test.agent, { objective: 'honor the reservation', maxGoalRounds: 1 })
+    const pending = await started.promise
+    await test.agent.whenIdle()
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', roundsStarted: 1 })
+
+    jobs.settle(pending)
+    const goal = await waitForGoal(test.ctx, test.agent, current => current?.phase === 'blocked')
+    expect(goal?.blockedReason?.code).toBe('round-limit')
+    expect(test.adapter.requests).toHaveLength(1)
+  })
 
   it('reserves a round only after progressing descendants settle', async () => {
     const test = await harness([textResponse('round one')])

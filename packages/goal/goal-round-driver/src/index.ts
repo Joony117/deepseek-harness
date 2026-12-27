@@ -8,6 +8,7 @@ import { FiberState } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { GoalMessageSource, GoalRef, GoalView } from '@deepseek-ai/dsh-goal'
+import type {} from '@deepseek-ai/dsh-jobs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
@@ -16,7 +17,9 @@ import { renderGoalRoundPrompt } from './prompt.ts'
 
 export { renderGoalRoundPrompt } from './prompt.ts'
 
+/** Cordis plugin name. */
 export const name = 'goal-round-driver'
+/** Required services. Jobs and subagents participate when available. */
 export const inject = ['agents', 'goals', 'sessions']
 
 /** Identity reserved before a goal continuation enters the agent inbox. */
@@ -41,6 +44,7 @@ interface DriverState {
   attempt: RoundAttempt | undefined
   competingQueued: boolean
   needsCheckpoint: boolean
+  deferredForJobs: boolean
   requested: boolean
   run: Promise<void> | undefined
   stopping: boolean
@@ -73,7 +77,10 @@ function renderThrown(value: unknown): string {
   return value instanceof Error ? value.message : String(value)
 }
 
-/** Install automatic same-session continuation and its race fences. */
+/**
+ * Reserve rounds at idle after any progressing descendants and session-owned jobs settle.
+ * @param ctx - plugin context that owns scheduling and admission through teardown.
+ */
 export function apply(ctx: Context): void {
   const states = new Map<Agent, DriverState>()
   // Releases drivers still joining subagents when the plugin unloads.
@@ -88,6 +95,7 @@ export function apply(ctx: Context): void {
       attempt: undefined,
       competingQueued: false,
       needsCheckpoint: false,
+      deferredForJobs: false,
       requested: false,
       run: undefined,
       stopping: false,
@@ -109,11 +117,17 @@ export function apply(ctx: Context): void {
 
   /** Whether this exact lifecycle is quiescent with no competing prompt. */
   function readyToDrive(state: DriverState): boolean {
-    return ctx.fiber.state === FiberState.ACTIVE
-      && !state.stopping
-      && ctx.agents.get(state.agent.id) === state.agent
-      && state.agent.status === 'idle'
-      && !state.competingQueued
+    const { agent } = state
+    if (ctx.fiber.state !== FiberState.ACTIVE
+      || state.stopping
+      || ctx.agents.get(agent.id) !== agent
+      || agent.status !== 'idle'
+      || state.competingQueued) return false
+
+    const owner = agent.session.id
+    state.deferredForJobs = ctx.get('jobs')?.list(owner).some(job =>
+      job.owner === owner && (job.status === 'running' || job.status === 'stopping')) ?? false
+    return !state.deferredForJobs
   }
 
   /** Recheck every condition that an awaited checkpoint may have changed. */
@@ -256,6 +270,28 @@ export function apply(ctx: Context): void {
     })
   }
 
+  /** Retry only drives that deferred to a job in the previous registry snapshot. */
+  function recheckJobWaits(): void {
+    if (ctx.fiber.state !== FiberState.ACTIVE) return
+    for (const state of states.values()) {
+      if (state.deferredForJobs) requestDrive(state)
+    }
+  }
+
+  ctx.inject(['jobs'], (jobsCtx) => {
+    jobsCtx.effect(() => jobsCtx.jobs.events.subscribe({ owners: 'scope' }, (event) => {
+      if (event.type !== 'settled' || event.job.owner === undefined) return
+      const agent = ctx.agents.get(event.job.owner)
+      if (agent !== undefined) requestDrive(stateFor(agent))
+    }))
+    // A job can settle between the registry becoming readable and subscription.
+    recheckJobWaits()
+  })
+  // The registry can disappear before the injected callback even runs.
+  ctx.on('internal/service', (service) => {
+    if (service === 'jobs' && ctx.get('jobs') === undefined) recheckJobWaits()
+  })
+
   // One composite effect keeps the step fence installed until this
   // plugin's own scheduling tasks settle.
   ctx.effect(function* () {
@@ -270,6 +306,7 @@ export function apply(ctx: Context): void {
       state.attempt = undefined
       state.competingQueued = false
       state.needsCheckpoint = false
+      state.deferredForJobs = false
     })
     ctx.on('agent/status', ({ agent, status }) => {
       const state = stateFor(agent)
