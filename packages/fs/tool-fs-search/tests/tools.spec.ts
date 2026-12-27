@@ -589,6 +589,8 @@ describe('workdir derivation and signal forwarding', () => {
 
 describe('exit semantics and failure classification', () => {
   const childError = 'rg: tree\\broken-link: The system cannot find the path specified. (os error 3)'
+  const targetError = 'rg: tree: Access is denied. (os error 5)'
+  const writeError = 'rg: failed to write stdout (os error 32)'
 
   it('exit 1 is a successful empty search', async () => {
     const { ctx, subprocess } = await setup()
@@ -629,29 +631,37 @@ describe('exit semantics and failure classification', () => {
     { tool: 'glob', pattern: '*.ts', stdout: 'tree\\a.ts\n' },
   ])('$tool with results on exit 2', ({ tool, pattern, stdout }) => {
     it.each([
-      ['an unreadable explicit target', 'rg: tree: Access is denied. (os error 5)'],
-      ['a target error after a child error', `${childError}\r\nrg: tree: Access is denied. (os error 5)`],
-      ['a fatal error before a child error', `rg: unexpected argument '--bad' found\n${childError}`],
-      ['a syntax error after a child error', `${childError}\nrg: the literal "\\n" is not allowed in a regex`],
-    ] as const)('rejects %s', async (_reason, stderr) => {
+      ['an unreadable explicit target', targetError, false],
+      ['a target error after a child error', `${childError}\r\n${targetError}`, false],
+      ['a fatal error before a child error', `rg: unexpected argument '--bad' found\n${childError}`, false],
+      ['a syntax error after a child error', `${childError}\nrg: the literal "\\n" is not allowed in a regex`, false],
+      ['a non-path OS error after a child error', `${childError}\n${writeError}`, false],
+      ['a non-path OS error before a child error', `${writeError}\n${childError}`, false],
+      ['a complete fragment-like line', `3)\r\n${childError}`, false],
+      ['a target first in a truncated tail', `${targetError}\r\n${childError}`, true],
+      ['a non-path OS error first in a truncated tail', `${writeError}\n${childError}`, true],
+      ['a second-line diagnostic after a cut newline', `\n3)\r\n${childError}`, true],
+    ] as const)('rejects %s', async (_reason, stderr, lossy) => {
       const { ctx, subprocess } = await setup()
-      subprocess.handler = () => runResult(stdout, { exitCode: 2, stderr: { text: stderr } })
+      subprocess.handler = () => runResult(stdout, { exitCode: 2, stderr: { text: stderr, lossy } })
       const result = await call(ctx, tool, { pattern, path: 'tree' })
       expect(result.isError).toBe(true)
       expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_FAILED' } })
-      expect(text(result)).toContain(stderr)
+      expect(text(result)).toContain(stderr.trim())
+      expect(text(result).includes('[stderr truncated]')).toBe(lossy)
       expect(text(result)).not.toContain(PARTIAL_NOTE)
     })
 
-    it('retains a truncated tail of child I/O errors and ends with one note', async () => {
+    it.each(['3)', '(os error 3)', 'denied. (os error 5)'])('keeps hits for a tail starting with %s', async (start) => {
       const { ctx, subprocess } = await setup()
-      const stderr = `denied. (os error 5)\r\n${childError}\r\n`
+      const stderr = `${start}\r\n${childError}\r\n`
       subprocess.handler = () => runResult(stdout, { exitCode: 2, stderr: { text: stderr, lossy: true } })
       const result = await call(ctx, tool, { pattern, path: 'tree' })
       expect(result.isError).toBe(false)
       const incomplete = `${stderr.trim()} [stderr truncated]`
       expect(result.value).toMatchObject({ incomplete })
       const output = text(result)
+      expect(output).toContain('tree\\a.ts')
       expect(output.endsWith(`${incomplete}\n\n${PARTIAL_NOTE}`)).toBe(true)
       expect(output.split(PARTIAL_NOTE)).toHaveLength(2)
     })

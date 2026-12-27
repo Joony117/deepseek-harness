@@ -10,6 +10,7 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { win32 } from 'node:path'
 import type { SubprocessTerminalSignal } from '@deepseek-ai/dsh-subprocess'
 import { createLazyRequire } from '@deepseek-ai/dsh-lazy-require'
 import type { ProcessIdentity, ProcessInspector, ProcessSnapshot } from './process-inspector.ts'
@@ -145,12 +146,12 @@ export function createWindowsProcessInspector(
   return new WindowsProcessInspector(internals)
 }
 
-/**
- * taskkill by absolute path. Node on Windows looks a bare program name up in the
- * child's working directory before PATH, so a `taskkill.exe` left in a workspace
- * would run in place of the system one.
- */
-export const TASKKILL = `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`
+// Require a drive and a root separator. win32.isAbsolute also accepts paths relative to the current drive.
+const systemRoot = process.env.SystemRoot ?? ''
+const windowsDirectory = /^[A-Za-z]:[\\/][^<>:"|?*\p{Cc}]*$/u.test(systemRoot) ? systemRoot : 'C:\\Windows'
+
+/** Use a fully qualified local path so taskkill never resolves through the working directory or PATH. */
+export const TASKKILL = win32.join(windowsDirectory, 'System32', 'taskkill.exe')
 
 /** Terminate one Windows process tree with taskkill, contained like POSIX group signalling. */
 function taskkillTree(pid: number, force: boolean): void {

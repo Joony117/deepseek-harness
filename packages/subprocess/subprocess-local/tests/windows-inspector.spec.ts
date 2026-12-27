@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createWindowsProcessInspector,
   isInvalidHandle,
+  TASKKILL,
   windowsProcessTree,
   WindowsProcessInspector,
 } from '@deepseek-ai/dsh-subprocess-local/src/windows-inspector.ts'
@@ -91,6 +92,33 @@ describe('windowsProcessTree', () => {
   })
 })
 
+describe('Windows taskkill path', () => {
+  const fallback = 'C:\\Windows\\System32\\taskkill.exe'
+  it.each([
+    ['D:\\Win', 'D:\\Win\\System32\\taskkill.exe'],
+    ['D:\\Win\\', 'D:\\Win\\System32\\taskkill.exe'],
+    ['E:/Windows/', 'E:\\Windows\\System32\\taskkill.exe'],
+    [undefined, fallback],
+    ['', fallback],
+    ['   ', fallback],
+    ['.', fallback],
+    ['D:Win', fallback],
+    ['\\Win', fallback],
+    ['\\\\server\\share\\Win', fallback],
+    ['D:\\Win"bad', fallback],
+  ] as const)('resolves SystemRoot %s at module load', async (root, expected) => {
+    vi.resetModules()
+    vi.stubEnv('SystemRoot', root)
+    try {
+      const isolated = await import('../src/windows-inspector.ts')
+      expect(isolated.TASKKILL).toBe(expected)
+    } finally {
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+})
+
 describe('WindowsProcessInspector (injected internals)', () => {
   it('hides the default taskkill helper window for both termination tiers', () => {
     const taskkill = vi.mocked(nodeSpawnSync)
@@ -100,13 +128,13 @@ describe('WindowsProcessInspector (injected internals)', () => {
     inspector.signalGroup(78, 'SIGTERM')
     expect(taskkill).toHaveBeenNthCalledWith(
       1,
-      `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`,
+      TASKKILL,
       ['/PID', '77', '/T', '/F'],
       { stdio: 'ignore', windowsHide: true },
     )
     expect(taskkill).toHaveBeenNthCalledWith(
       2,
-      `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`,
+      TASKKILL,
       ['/PID', '78', '/T'],
       { stdio: 'ignore', windowsHide: true },
     )

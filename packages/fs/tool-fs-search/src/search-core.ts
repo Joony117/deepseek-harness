@@ -95,6 +95,10 @@ export interface RipgrepRun {
   exitCode: number
   /** The stderr diagnostic excerpt, trimmed and marked when the seam dropped bytes; empty when ripgrep wrote none. */
   stderr: string
+  /** Retained stderr before trimming or adding the display marker. */
+  readonly stderrTail: string
+  /** Whether the retained tail can start partway through a diagnostic. */
+  readonly stderrTruncated: boolean
 }
 
 /** How one finished run must be treated once its stdout is parsed ({@link classifySearchRun}). */
@@ -123,26 +127,26 @@ function stderrExcerpt(stderrText: string, truncated: boolean): string {
  * no shell layer, so an exit 127 or shell "command not found" text cannot
  * occur — a launch failure rejects at spawn (see {@link runRipgrep}).
  */
-function classifyRunFailure(toolName: string, exitCode: number, stderr: string): SearchError {
-  if (/regex parse error|error parsing glob/i.test(stderr)) {
+function classifyRunFailure(toolName: string, { exitCode, stderr, stderrTail }: RipgrepRun): SearchError {
+  if (/regex parse error|error parsing glob/i.test(stderrTail)) {
     return new SearchError(`${toolName} pattern rejected by ripgrep: ${stderr}`, 'SEARCH_INVALID_PATTERN')
   }
   return new SearchError(`${toolName} search failed (exit ${exitCode})${stderr.length > 0 ? `: ${stderr}` : ''}`, 'SEARCH_FAILED')
 }
 
 /** An error on the requested path itself or a path I/O error mixed with another diagnostic. */
-function hasFatalDiagnostic(stderr: string, targetPath: string | undefined): boolean {
+function hasFatalDiagnostic({ stderrTail, stderrTruncated }: RipgrepRun, targetPath: string | undefined): boolean {
   let hasPathError = false
   let hasOtherDiagnostic = false
-  for (const raw of stderr.split('\n')) {
+  for (const [index, raw] of stderrTail.split('\n').entries()) {
     const line = raw.trim()
     if (line.length === 0) continue
     if (targetPath !== undefined && line.startsWith(`rg: ${targetPath}: `)) return true
 
-    // A retained tail can begin inside an I/O report and end with the truncation marker.
-    // A fragment alone cannot establish that ripgrep reported a path error.
-    if (/\(os error \d+\)(?: \[stderr truncated\])?$/.test(line)) {
-      if (/^rg: .+: /.test(line)) hasPathError = true
+    // Only the first physical line can be cut. A retained rg prefix still identifies a report.
+    if (stderrTruncated && index === 0 && !line.startsWith('rg: ')) continue
+    if (/^rg: .+: /u.test(line) && /\(os error \d+\)$/u.test(line)) {
+      hasPathError = true
     } else {
       hasOtherDiagnostic = true
     }
@@ -167,9 +171,9 @@ function hasFatalDiagnostic(stderr: string, targetPath: string | undefined): boo
  */
 export function classifySearchRun(toolName: string, run: RipgrepRun, found: number, targetPath?: string): SearchRunOutcome {
   if (run.exitCode === 0 || run.exitCode === 1) return { error: undefined, incomplete: undefined }
-  const error = classifyRunFailure(toolName, run.exitCode, run.stderr)
+  const error = classifyRunFailure(toolName, run)
   if (run.exitCode !== 2 || found === 0 || error.code === 'SEARCH_INVALID_PATTERN'
-    || hasFatalDiagnostic(run.stderr, targetPath)) {
+    || hasFatalDiagnostic(run, targetPath)) {
     return { error, incomplete: undefined }
   }
   return { error: undefined, incomplete: run.stderr }
@@ -218,14 +222,14 @@ export interface RipgrepOutcome {
  * Interpret one finished `rg` process, wherever it ran: an aborted call is `SEARCH_ABORTED` and a signal
  * `SEARCH_FAILED`. Discarded stdout, or complete stdout over `rawOutputMaxBytes`, fails as
  * `SEARCH_RAW_OUTPUT_OVERFLOW` before anything parses a partial result. Every exit code passes through with the
- * stderr excerpt; {@link classifySearchRun} reads it against the parsed results, because whether exit 2 is a partial
- * search or a failure depends on what was found.
+ * retained stderr and its truncation flag so {@link classifySearchRun} can distinguish a cut line from a
+ * complete diagnostic after parsing stdout.
  * @param toolName - `glob` or `grep`, used in error messages.
  * @param signal - the call's abort signal.
  * @param outcome - the process's exit facts and retained output.
  * @param rawOutputMaxBytes - cap on the complete raw stdout the tool will parse.
  * @param discarded - what the overflow failure says, after the tool name, about stdout whose earlier bytes were discarded.
- * @returns the complete stdout, the exit code and the stderr excerpt.
+ * @returns the complete stdout, exit code, raw stderr tail, truncation flag and display excerpt.
  * @throws SearchError for an aborted call, a signal, or unusable raw output.
  */
 export function interpretRipgrep(
@@ -246,7 +250,8 @@ export function interpretRipgrep(
       'SEARCH_RAW_OUTPUT_OVERFLOW',
     )
   }
-  return { stdout: outcome.stdout, exitCode: outcome.exitCode, stderr: stderrExcerpt(outcome.stderr, outcome.stderrTruncated) }
+  const { stdout, exitCode, stderr: stderrTail, stderrTruncated } = outcome
+  return { stdout, exitCode, stderrTail, stderrTruncated, stderr: stderrExcerpt(stderrTail, stderrTruncated) }
 }
 
 /**
@@ -283,7 +288,7 @@ export function interpretRipgrep(
  * @param rawOutputMaxBytes - cap on the complete raw stdout the tool will parse.
  * @param graceMs - the seam's terminate-escalation grace period.
  * @param stderrMaxBytes - cap on the retained stderr diagnostic tail.
- * @returns the complete stdout, the exit status, the stderr excerpt, and the resolved workdir.
+ * @returns the complete stdout, exit status, raw stderr tail, truncation flag, display excerpt and resolved workdir.
  */
 export async function runRipgrep(
   ctx: Context,

@@ -211,13 +211,26 @@ describe('renderConfigDump', () => {
     expect(trace.layers).toEqual([label])
   })
 
-  it('keeps a trailing block scalar unchanged when YAML retains blank lines', () => {
+  it('preserves blank lines in block scalars before another group and at the end of both dumps', () => {
     const base = join(tmp(), 'base.yml')
-    writeFileSync(base, '- id: last\n  name: plugin\n  config: |+\n    text\n\n')
+    writeFileSync(base, '- id: first\n  name: plugin\n  config: |+\n    text\n\n')
+    const last = { id: 'last', name: 'plugin', config: '  indented\n\n' }
+    const layers = [{ label: 'overlay.yml', patches: [{ insert: [last] }] }]
+    const expected = [{ id: 'first', name: 'plugin', config: 'text\n\n' }, last]
+    const trace = emptyTrace()
+    const dump = renderConfigDump(NAME, base, layers, () => {}, trace)
+    expect(dump).toBe(renderConfigDump(NAME, base, layers))
+    expect(parseEntryYaml(dump)).toEqual(expected)
+    expect(parseEntryYaml(dump + renderConfigTrace(trace))).toEqual(expected)
+  })
+
+  it('renders an empty composition as an empty sequence in both dumps', () => {
+    const base = join(tmp(), 'base.yml')
+    writeFileSync(base, '[]\n')
     const trace = emptyTrace()
     const dump = renderConfigDump(NAME, base, [], () => {}, trace)
-    expect(dump).toBe(renderConfigDump(NAME, base, []))
-    expect(parseEntryYaml(dump + renderConfigTrace(trace))).toEqual(parseEntryYaml(dump))
+    expect(renderConfigDump(NAME, base, [])).toBe('[]\n')
+    expect(parseEntryYaml(dump + renderConfigTrace(trace))).toEqual([])
   })
 
   it('groups contiguous rows with the same origin and patches under one separator', () => {

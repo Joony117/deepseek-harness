@@ -326,6 +326,12 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
       expect(error.message).not.toMatch(/[\r\n]| \/[TQ]\b/iu)
     }
 
+    function expectManualReview(error: SandboxPreparationError, root: string, principal: string) {
+      expect(error.message).toContain('Review workspace permissions manually before retrying.')
+      expect(error.message).toContain(`Workspace [${root}] Account [${principal}]`)
+      expect(error.message).not.toMatch(/icacls|\/grant|[\r\n]/iu)
+    }
+
     it('preserves the denied workspace grant and any later cleanup failure with one hint', async () => {
       const { ws, denied, failure } = await setupDenial()
       vi.stubEnv('USERDOMAIN', ' WORKSTATION ')
@@ -358,7 +364,33 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
       expectHint(await failure(brandString<SessionId>('acl-win32-5-no-domain')), ws, 'Jane Doe')
     })
 
-    it('falls back to the OS username or placeholders when the account is unavailable', async () => {
+    it.each(['case %USERNAME%', 'case $HOME', 'case `name', 'case !USERNAME!'])(
+      'displays the literal workspace %s without a grant command',
+      async (name) => {
+        const { ws, failure } = await setupDenial()
+        const root = join(ws, name)
+        mkdirSync(root)
+        vi.stubEnv('USERDOMAIN', 'CORP')
+        vi.stubEnv('USERNAME', 'alice')
+        const error = await failure(brandString<SessionId>('acl-workspace'), root)
+        expectManualReview(error, realpathSync.native(root), 'CORP\\alice')
+      },
+    )
+
+    it.each([
+      ['%USERNAME%', '%USERNAME%'],
+      ['$HOME', '$HOME'],
+      ['a`b', 'a`b'],
+      ['a"b', 'a"b'],
+      ['a\nb', 'a\\u000ab'],
+    ])('shows account %s as display text without a grant command', async (username, display) => {
+      const { ws, failure } = await setupDenial()
+      vi.stubEnv('USERDOMAIN', 'CORP')
+      vi.stubEnv('USERNAME', username)
+      expectManualReview(await failure(brandString<SessionId>('acl-account')), ws, `CORP\\${display}`)
+    })
+
+    it('uses the OS username when available and requests manual review for an unresolved account', async () => {
       const { sandbox, ws, failure } = await setupDenial()
       vi.stubEnv('USERDOMAIN', 'CORP')
       vi.stubEnv('USERNAME', ' ')
@@ -368,9 +400,9 @@ describe('windows-acl write grants (LocalSandboxProvider)', () => {
       vi.stubEnv('USERNAME', undefined)
       const sessionId = brandString<SessionId>('acl-win32-5-fallback')
       sandbox.internals.userInfo = () => { throw new Error('no user info') }
-      expectHint(await failure(sessionId), ws, '%USERDOMAIN%\\%USERNAME%')
+      expectManualReview(await failure(sessionId), ws, 'unresolved')
       sandbox.internals.userInfo = () => ({ username: ' ' })
-      expectHint(await failure(sessionId), ws, '%USERDOMAIN%\\%USERNAME%')
+      expectManualReview(await failure(sessionId), ws, 'unresolved')
     })
 
     it('matches only the bare or grantWrite denial message when native fields are unavailable', async () => {

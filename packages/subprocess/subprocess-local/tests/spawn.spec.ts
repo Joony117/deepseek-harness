@@ -15,6 +15,7 @@ import {
 import type { SubprocessHandle, SubprocessOutputReader } from '@deepseek-ai/dsh-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { waitWithAbort } from '../src/managed-owner.ts'
+import { TASKKILL } from '../src/windows-inspector.ts'
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
@@ -1170,7 +1171,7 @@ describe('coverage seams', () => {
     taskkill.mockReturnValueOnce({} as never)
     taskkillProcessTree(77)
     expect(taskkill).toHaveBeenLastCalledWith(
-      `${process.env.SystemRoot || 'C:\\Windows'}\\System32\\taskkill.exe`,
+      TASKKILL,
       ['/PID', '77', '/T', '/F'],
       { stdio: 'ignore', windowsHide: true },
     )

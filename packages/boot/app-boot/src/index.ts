@@ -766,13 +766,15 @@ function groupedDump(
   composed: readonly unknown[],
   entryOrigins: readonly { origin: string; patchedBy: string[] }[],
 ): string {
+  if (composed.length === 0) return '[]\n'
   const lines: string[] = []
   let currentLabel: string | undefined
   let group: unknown[] = []
   const flush = (): void => {
     if (currentLabel === undefined || group.length === 0) return
     lines.push(`# == ${escapeDumpComment(currentLabel)}`)
-    lines.push(stringifyEntryYaml(group).trimEnd())
+    // The join restores one newline. Earlier blank lines can belong to a keep-chomp scalar.
+    lines.push(stringifyEntryYaml(group).replace(/\n$/u, ''))
     group = []
   }
   for (let index = 0; index < composed.length; index += 1) {

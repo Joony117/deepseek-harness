@@ -40,7 +40,7 @@ function isWorkspaceGrantAccessDenied(error: unknown): boolean {
     && /^SetNamedSecurityInfoW failed \(Win32 5\)(?::\s*grantWrite\(|$)/u.test(error.message)
 }
 
-function currentUserGrantPrincipal(readUserInfo: () => { username: string } = userInfo): string {
+function currentUserGrantPrincipal(readUserInfo: () => { username: string } = userInfo): string | undefined {
   const domain = process.env.USERDOMAIN?.trim()
   let user = process.env.USERNAME?.trim()
   if (!user) {
@@ -50,7 +50,7 @@ function currentUserGrantPrincipal(readUserInfo: () => { username: string } = us
       user = ''
     }
   }
-  if (!user) return '%USERDOMAIN%\\%USERNAME%'
+  if (!user) return undefined
   if (domain) return `${domain}\\${user}`
   return user
 }
@@ -58,6 +58,13 @@ function currentUserGrantPrincipal(readUserInfo: () => { username: string } = us
 /** Display only. The operator must review the account and the inheritable grant. */
 function formatWorkspaceAclHint(workspaceRoot: string, readUserInfo?: SandboxInternals['userInfo']): string {
   const principal = currentUserGrantPrincipal(readUserInfo)
+  // Double quotes still allow expansion in cmd.exe and PowerShell.
+  const unsafeInShell = /[%!$`^\p{Quotation_Mark}\p{Cc}\u2028\u2029]/u
+  if (principal === undefined || unsafeInShell.test(workspaceRoot) || unsafeInShell.test(principal)) {
+    const fields = `Workspace [${workspaceRoot}] Account [${principal ?? 'unresolved'}]`
+    return ' Review workspace permissions manually before retrying. '
+      + fields.replace(/[\p{Cc}\u2028\u2029]/gu, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+  }
   return ` Grant Full Control on the workspace and retry: icacls "${workspaceRoot}" /grant "${principal}:(OI)(CI)F"`
 }
 
