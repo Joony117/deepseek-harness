@@ -66,6 +66,16 @@ interface TurnRecord {
   sources: FileSources[]
 }
 
+type CallId = SessionEvent<'tool/call'>['data']['callId']
+
+/** A logged call needs both a matching local execution and its successful Session result. */
+interface PendingCall {
+  name: string
+  step: number
+  seq: number
+  verified: boolean
+}
+
 /** Everything one turn accumulates; a new turn gets a new object so queued work for an older turn keeps its own. */
 interface TurnState {
   readonly turn: number
@@ -80,6 +90,8 @@ interface TurnState {
   baseline: Baseline | null | 'failed'
   /** Content of each file-tool-mutated path before the turn's first mutation of it, by canonical absolute path. */
   readonly captures: Map<string, Capture>
+  /** Undefined vetoes the read-only optimization for the rest of this turn. */
+  pendingReads: Map<CallId, PendingCall> | undefined
   lastToolResultSeq: number
   /** Log length when the latest record attempt started; `end()` skips a turn already attempted after its last tool result. */
   attemptedAfterSeq: number
@@ -89,7 +101,8 @@ interface TurnState {
 
 function freshState(turn: number, cwd: string): TurnState {
   return {
-    turn, cwd, paths: undefined, baseline: null, captures: new Map(), lastToolResultSeq: -1, attemptedAfterSeq: -1, recordedAfterSeq: -1,
+    turn, cwd, paths: undefined, baseline: null, captures: new Map(), pendingReads: new Map(),
+    lastToolResultSeq: -1, attemptedAfterSeq: -1, recordedAfterSeq: -1,
   }
 }
 
@@ -111,7 +124,8 @@ const OVERSIZED = Symbol('oversized')
  * tools changed. {@link moveTo} tells the recorder that the Session works in
  * another directory: turns that start afterwards are snapshotted there and
  * list paths relative to it, while the open turn keeps the directory it
- * started in.
+ * started in. A turn with only verified local reads and no mutation evidence
+ * keeps its baseline and omits the final snapshot.
  */
 export class TurnRecorder {
   private chain: Promise<void> = Promise.resolve()
@@ -140,6 +154,7 @@ export class TurnRecorder {
    * @param cwd - the Session's directory after the move.
    */
   moveTo(cwd: string): void {
+    this.requireSnapshot()
     this.cwd = cwd
   }
 
@@ -174,6 +189,8 @@ export class TurnRecorder {
    * @param path - absolute process path of the filesystem provider's resolved mutation target.
    */
   capture(path: string): void {
+    // A target can be unreadable or disappear before its copy is made.
+    this.requireSnapshot()
     const state = this.state
     void this.enqueue(async () => {
       if (state.paths === undefined) return
@@ -184,13 +201,60 @@ export class TurnRecorder {
     })
   }
 
+  /** Keep the normal recording path, including when activity follows a skipped stop. */
+  requireSnapshot(): void {
+    const state = this.state
+    if (state.pendingReads === undefined) return
+    state.pendingReads = undefined
+    state.attemptedAfterSeq = -1
+  }
+
+  /**
+   * Track a call before approval or execution. An unmatched call keeps the final snapshot.
+   * @param event - the appended `tool/call` event.
+   */
+  noteTool(event: SessionEvent<'tool/call'>): void {
+    const state = this.state
+    const { turn, step, callId, name } = event.data
+    if (state.pendingReads === undefined) return
+    if (turn !== state.turn || state.pendingReads.has(callId)) {
+      this.requireSnapshot()
+      return
+    }
+    state.pendingReads.set(callId, { name, step, seq: event.seq, verified: false })
+    state.attemptedAfterSeq = -1
+  }
+
+  /**
+   * Match a successful execution of a known local read to its pending call.
+   * @param callId - the executor's call identity.
+   * @param name - the executed definition's name.
+   */
+  verifyRead(callId: CallId, name: string): void {
+    const call = this.state.pendingReads?.get(callId)
+    if (call === undefined || call.name !== name || call.verified) this.requireSnapshot()
+    else call.verified = true
+  }
+
   /**
    * Remember a settled tool result, so a record after `turn/end` covers it.
    * @param event - the appended `tool/result` event.
    */
   observe(event: SessionEvent<'tool/result'>): void {
     const state = this.state
-    if (event.data.turn === state.turn) state.lastToolResultSeq = event.seq
+    const { turn, step, message } = event.data
+    if (turn !== state.turn) {
+      this.requireSnapshot()
+      return
+    }
+    state.lastToolResultSeq = event.seq
+    const call = state.pendingReads?.get(message.toolCallId)
+    if (!call?.verified || message.isError !== false || call.step !== step
+      || event.sourceEventSeqs?.length !== 1 || event.sourceEventSeqs[0] !== call.seq) {
+      this.requireSnapshot()
+    } else {
+      state.pendingReads?.delete(message.toolCallId)
+    }
   }
 
   /**
@@ -329,6 +393,9 @@ export class TurnRecorder {
     const { paths, baseline: before } = state
     if (paths === undefined || before === 'failed' || state.lastToolResultSeq < 0) return
     state.attemptedAfterSeq = state.lastToolResultSeq
+    if (before !== null && state.pendingReads?.size === 0 && state.captures.size === 0) return
+    // Once recording starts, later stops must still be able to supersede its summary.
+    state.pendingReads = undefined
     const after = before && await this.snapshot(before, signal)
     const baseline = after === null ? null : before
     // Without a snapshot the working directory itself bounds the workspace.
