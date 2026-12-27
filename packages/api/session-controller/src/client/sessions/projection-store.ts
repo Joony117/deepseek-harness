@@ -4,7 +4,7 @@
  * @see [Session projection](../../../../../../docs/subsystems/session-projection.md)
  */
 import type { SessionProjectionMap } from '@deepseek-ai/dsh-session-projection/types'
-import type { SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
+import type { SessionId, SessionSeqCursor } from '@deepseek-ai/dsh-session/types'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
 import { Notifier } from './notifier.ts'
 
@@ -168,6 +168,19 @@ export class ProjectionValueStore {
       this.rows.delete(key)
       this.changed(key)
     }
+  }
+
+  /**
+   * Withdraw a permanently deleted child without advancing its parent's projection watermark.
+   * @param sessionId - child confirmed absent by the Workspace registry.
+   */
+  removeSubagent(sessionId: SessionId): void {
+    const row = this.rows.get('subagentCatalog')
+    if (row === undefined) return
+    const catalog = this.values().subagentCatalog
+    if (catalog === undefined || !catalog.some(child => child.id === sessionId)) return
+    this.rows.set('subagentCatalog', { ...row, value: catalog.filter(child => child.id !== sessionId) })
+    this.changed('subagentCatalog')
   }
 
   /** Discard one Host generation's values and watermarks while preserving subscribed faces. */

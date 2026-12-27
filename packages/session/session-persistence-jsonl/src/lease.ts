@@ -11,6 +11,7 @@ import { lstat, mkdir, open } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tryLockExclusive } from '@deepseek-ai/node-addon-system/flock'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { acquireLockHandleWin32, releaseLockHandleWin32 } from './win32.ts'
@@ -28,6 +29,10 @@ function isLockContention(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | null)?.code
   // flock(2) reports EAGAIN; some libcs spell it EWOULDBLOCK.
   return code === 'EAGAIN' || code === 'EWOULDBLOCK'
+}
+
+function unsafeLease(path: string): HarnessError {
+  return new HarnessError(`Session lock "${path}" is not a regular file`, 'SESSION_DELETE_UNSAFE')
 }
 
 /**
@@ -66,24 +71,31 @@ export class SessionWriteLease {
     /* v8 ignore stop */
     // The browser worker accepts string flags only and has no O_NOFOLLOW.
     const flags = Object.hasOwn(constants, 'O_NOFOLLOW')
-      ? constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW
+      ? constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK
       : 'a'
     // Bounded retry: locking an inode a releasing creator just unlinked (or a
     // recreated path) re-opens the fresh file; steady state needs one pass.
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      const entry = await lstat(path).catch((error: unknown) => {
+        if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined
+        throw error
+      })
+      if (entry !== undefined && !entry.isFile()) throw unsafeLease(path)
       const handle = await open(path, flags, 0o600)
       try {
+        const held = await handle.stat({ bigint: true })
+        if (!held.isFile()) throw unsafeLease(path)
         try {
           await tryLockExclusive(handle.fd)
         } catch (error: unknown) {
           if (isLockContention(error)) throw new SessionAlreadyOwnedError(id)
           throw error
         }
-        const held = await handle.stat({ bigint: true })
         const current = await lstat(path, { bigint: true }).catch((error: unknown) => {
           if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined
           throw error
         })
+        if (current !== undefined && !current.isFile()) throw unsafeLease(path)
         if (current !== undefined && current.ino === held.ino && current.dev === held.dev) {
           return new SessionWriteLease({ kind: 'posix', handle })
         }

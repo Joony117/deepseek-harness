@@ -80,6 +80,7 @@ export interface TestSessionRemote {
   list(request: SessionListRequest, signal?: AbortSignal): Promise<RemoteResult<SessionListValue>>
   searchStream(request: SessionSearchStreamRequest, signal?: AbortSignal): AsyncIterable<SessionSearchFrame>
   create(request: SessionCreateRequest): Promise<RemoteResult<SessionCreateValue>>
+  /** Forward cancellation with the same rejection handling as the unary Gateway. */
   delete(request: SessionDeleteRequest, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>>
   selectModel(request: SessionSelectModelRequest): Promise<RemoteResult<SessionSelectModelValue>>
   rename(request: SessionRenameRequest): Promise<RemoteResult<SessionRenameValue>>
@@ -452,7 +453,7 @@ export async function createSessionTestRemote(
       signal,
     ),
     create: request => remoteResult(() => direct.create(request)),
-    delete: (request, signal = new AbortController().signal) => remoteResult(() => direct.delete(request, signal)),
+    delete: (request, signal = new AbortController().signal) => remoteResult(() => direct.delete(request, signal), signal),
     selectModel: request => remoteResult(() => direct.selectModel(request)),
     rename: request => remoteResult(() => direct.rename(request)),
     fork: request => remoteResult(() => direct.fork(request)),

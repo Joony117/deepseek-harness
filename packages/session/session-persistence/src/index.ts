@@ -132,6 +132,8 @@ export interface SessionPersistenceStatOptions {
 
 /** Options for {@link SessionPersistence.list}. */
 export interface SessionPersistenceListOptions {
+  /** Deletion preflight on a verified backend must reject irregular entries before reading selected headers. */
+  readonly forDeletion?: boolean
   /** Optional cancellation for backend listing work. */
   readonly signal?: AbortSignal
 }
@@ -168,6 +170,8 @@ export interface SessionPersistenceReserveDeletionOptions {
  * {@link release}; disposing after {@link delete} does nothing.
  */
 export interface SessionDeletionReservation extends AsyncDisposable {
+  /** True when any verified generation identifies a subagent, including a superseded generation. */
+  readonly hasSubagentOrigin?: boolean
   /**
    * Delete the session's stored history while holding its write lock, then
    * release the reservation. Afterwards `stat` returns `undefined`, `list`
@@ -369,7 +373,7 @@ export abstract class SessionPersistence extends Service {
 
   /**
    * List every stored session visible to this process, in no promised order.
-   * @param options - optional cancellation.
+   * @param options - optional cancellation and deletion preflight.
    * @returns one snapshot per stored session.
    */
   abstract list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]>

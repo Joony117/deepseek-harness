@@ -18,6 +18,7 @@ import type {
   SessionPersistenceSnapshot,
 } from '@deepseek-ai/dsh-session-persistence'
 import { MemoryMediaPool, MemoryStorageBackend } from '../../../storage/storage-domain/tests/helpers/memory-backend.ts'
+import * as workspaceEntry from '../src/index.ts'
 import WorkspaceRegistry, {
   WorkspaceSessionDeleteFailedError,
   WorkspaceSessionDeleteOriginError,
@@ -231,6 +232,38 @@ declare module '@deepseek-ai/dsh-workspace/types' {
 describe('verified single-Session deletion', () => {
   const single = { scope: 'single' } as const
   const root = id('root')
+
+  it('offers the non-following preflight through the registry and repeats it under reservation', async () => {
+    const persistence = new FakePersistence([header('root', undefined)])
+    const { registry } = await harness({ persistence })
+    expect(workspaceEntry).not.toHaveProperty('checkSingleSessionDeletion')
+    const list = vi.spyOn(persistence, 'list')
+    const { signal } = new AbortController()
+    await registry.checkSingleSessionDeletion(root, signal)
+    expect(list).toHaveBeenCalledExactlyOnceWith({ forDeletion: true, signal })
+    expect(persistence.reserved.size).toBe(0)
+    persistence.stored.set(id('new-child'), header('new-child', undefined, { origin: 'side', parent: 'root' }))
+    await expect(registry.deleteSession(root, { ...single, signal })).rejects.toMatchObject({
+      code: 'WORKSPACE_SESSION_DELETE_DESCENDANTS',
+    })
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(persistence.reserved.size).toBe(0)
+  })
+
+  it.each([true, false])('protects a historical subagent when the latest header is ordinary or missing (present %s)', async (present) => {
+    const persistence = new FakePersistence(present ? [header('root', undefined)] : [])
+    const { registry, events } = await harness({ persistence })
+    const reserve = persistence.reserveDeletion.bind(persistence)
+    const remove = vi.fn()
+    vi.spyOn(persistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => ({
+      ...await reserve(target, options), hasSubagentOrigin: true, delete: remove,
+    }))
+    await expect(registry.deleteSession(root, single)).rejects.toBeInstanceOf(WorkspaceSessionDeleteOriginError)
+    expect(remove).not.toHaveBeenCalled()
+    expect(persistence.reserved.size).toBe(0)
+    expect(persistence.stored.has(root)).toBe(present)
+    expect(events).toEqual([])
+  })
 
   it('reserves only the selected history, keeps ordinary forks and reconciles before announcing', async () => {
     const dir = await makeDir('single')

@@ -26,7 +26,6 @@ import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import {
-  checkSingleSessionDeletion,
   WorkspaceSessionDeleteOriginError,
   WorkspaceSessionDeleteUnsupportedError,
   type Workspace,
@@ -100,10 +99,23 @@ export interface ForkPlan {
  */
 export type ForkPlanner = (source: SessionObservation) => ForkPlan | Promise<ForkPlan>
 
+/** A failed release may be grouped with the original storage failure. */
+function deletionFailures(error: unknown): Error[] {
+  const failures = new Set<Error>()
+  const pending = [error]
+  for (const cause of pending) {
+    if (!(cause instanceof Error) || failures.has(cause)) continue
+    failures.add(cause)
+    pending.push(cause.cause)
+    if (cause instanceof AggregateError) pending.push(...cause.errors)
+  }
+  return [...failures]
+}
+
 /** A committed removal may have lost the history even though cleanup failed. */
 function deletionIncomplete(error: unknown): boolean {
-  return error instanceof Error && 'code' in error
-    && (error.code === 'SESSION_DELETE_INCOMPLETE' || error.code === 'WORKSPACE_SESSION_DELETE_INCOMPLETE')
+  return deletionFailures(error).some(failure => 'code' in failure
+    && (failure.code === 'SESSION_DELETE_INCOMPLETE' || failure.code === 'WORKSPACE_SESSION_DELETE_INCOMPLETE'))
 }
 
 /** Implements Session business commands delegated by the Session Controller Remote service. */
@@ -190,25 +202,18 @@ export class SessionCommandController {
    * publishes removal for both attached and cold Sessions.
    * @param request - owner-selected Session identity.
    * @param signal - cancellation until storage starts removal.
-   * @returns confirmation after storage and Workspace reconciliation.
+   * @returns confirmed absence or the diagnostic for an incomplete removal.
    */
-  async delete({ sessionId }: SessionDeleteRequest, signal: AbortSignal): Promise<SessionDeleteValue> {
+  async delete(request: SessionDeleteRequest, signal: AbortSignal): Promise<SessionDeleteValue> {
+    const { sessionId } = request
     try {
       signal.throwIfAborted()
       using deletion = this.agents.beginDeletion(sessionId)
-      await deletion.settle()
+      await deletion.settle(signal)
       signal.throwIfAborted()
       const handle = this.agents.idleOwner(sessionId)
-      const capabilities = this.ctx.get('sessionPersistence')?.capabilities()
-      if (!capabilities?.delete || !capabilities.verifiedDelete) throw new WorkspaceSessionDeleteUnsupportedError(sessionId)
-      if (handle !== undefined) {
-        await checkSingleSessionDeletion(this.ctx, sessionId, signal)
-        signal.throwIfAborted()
-        if (this.agents.idleOwner(sessionId) !== handle) throw deleteUnavailable(sessionId, 'stale-handle')
-        deletion.retiring = handle.agent.session
-      }
       try {
-        await handle?.dispose()
+        if (handle !== undefined) await this.agents.retireIdle(handle, deletion, signal)
         signal.throwIfAborted()
         await this.ctx.workspaceRegistry.deleteSession(sessionId, { scope: 'single', signal })
       } catch (error) {
@@ -220,6 +225,13 @@ export class SessionCommandController {
       }
       return { deleted: true }
     } catch (error) {
+      if (deletionIncomplete(error)) {
+        // The unary Gateway replaces rejections after abort. A committed outcome must survive that race.
+        this.ctx.logger.warn(`session-controller: deletion of "${sessionId}" incomplete: ${errorChain(error)}`)
+        const message = 'History may be gone. Cleanup or Workspace reconciliation is incomplete. Inspect the store before retrying.'
+        this.ctx.emit('api-session/error', sessionId, message)
+        return { deleted: false, code: 'gateway/internal', message }
+      }
       const failure = this.deletionFailure(sessionId, signal, error)
       this.ctx.emit('api-session/error', sessionId, failure.message)
       throw failure
@@ -274,8 +286,8 @@ export class SessionCommandController {
     if (titles === undefined) {
       throw new RemoteError('gateway/internal', 'renaming is unavailable: this deployment mounts no session-title service', {})
     }
+    this.agents.assertAdmission(agent.id)
     try {
-      this.agents.assertAdmission(agent.id)
       const accepted = titles.rename(agent.session, request.title)
       return { title: accepted.title, seq: accepted.eventSeq }
     } catch (error) {
@@ -674,12 +686,7 @@ export class SessionCommandController {
     }
     if (signal.aborted && error === signal.reason) return new RemoteError('gateway/cancelled', 'Session deletion cancelled.', {})
     this.ctx.logger.warn(`session-controller: deletion of "${sessionId}" failed: ${errorChain(error)}`)
-    const seen = new Set<Error>()
-    for (let failure = error; failure instanceof Error && !seen.has(failure); failure = failure.cause) {
-      seen.add(failure)
-      if (deletionIncomplete(failure)) {
-        return new RemoteError('gateway/internal', 'History may be gone. Cleanup or Workspace reconciliation is incomplete. Inspect the store before retrying.', {})
-      }
+    for (const failure of deletionFailures(error)) {
       if (failure.name === 'SessionAlreadyOwnedError') return deleteUnavailable(sessionId, 'persistence-conflict')
       if (!('code' in failure)) continue
       switch (failure.code) {
@@ -691,6 +698,10 @@ export class SessionCommandController {
           return new RemoteError('gateway/bad-request', 'This Session has subagents or side conversations. Deletion would affect other histories.', {})
         case 'SESSION_DELETE_UNSUPPORTED':
           return new RemoteError('session/delete-unsupported', 'This store cannot verify Session deletion.', { sessionId })
+        case 'SESSION_DELETE_UNAVAILABLE':
+          return new RemoteError('session/delete-unavailable', 'Session storage is unloading. Wait for it to restart before retrying.', {
+            sessionId, reason: 'persistence-conflict', storageCode: failure.code,
+          })
         case 'SESSION_DELETE_LOADING':
           return deleteUnavailable(sessionId, 'persistence-conflict')
         case 'SESSION_DELETE_CHANGED':

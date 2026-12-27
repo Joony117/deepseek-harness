@@ -290,38 +290,6 @@ declare module '@deepseek-ai/cordis' {
 /** Default maximum Session cwd resolutions in flight during the history bootstrap. */
 const DEFAULT_INDEX_CONCURRENCY = 4
 
-/**
- * Check activity and family membership before releasing an idle owner and again
- * under a verified reservation. One direct child implies an unconfirmed subtree.
- * @param ctx - Host with Session persistence and the activity providers.
- * @param sessionId - only Session covered by the confirmation.
- * @param signal - optional cancellation while reading headers.
- * @returns settlement when no activity or protected child was found.
- */
-export async function checkSingleSessionDeletion(ctx: Context, sessionId: SessionId, signal?: AbortSignal): Promise<void> {
-  signal?.throwIfAborted()
-  const persistence = ctx.get('sessionPersistence')
-  const capabilities = persistence?.capabilities()
-  if (persistence === undefined || !capabilities?.delete || !capabilities.verifiedDelete) {
-    throw new WorkspaceSessionDeleteUnsupportedError(sessionId)
-  }
-  const activity = await ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
-  signal?.throwIfAborted()
-  if (activity.length > 0) {
-    throw new HarnessError('This Session still has active work.', 'WORKSPACE_SESSION_DELETE_ACTIVE')
-  }
-  const stored = await persistence.list(signal === undefined ? {} : { signal })
-  signal?.throwIfAborted()
-  if (stored.some(({ header }) => header.id === sessionId && header.origin === 'subagent')) {
-    throw new WorkspaceSessionDeleteOriginError(sessionId)
-  }
-  const protectedChild = ({ header }: { header: SessionHeader }): boolean =>
-    header.parentSession === sessionId && (header.origin === 'subagent' || header.origin === 'side')
-  if (stored.some(protectedChild) || ctx.get('sessions')?.list().some(protectedChild)) {
-    throw new HarnessError('This Session has a subagent or side conversation.', 'WORKSPACE_SESSION_DELETE_DESCENDANTS')
-  }
-}
-
 /** Default wait for `workspace/session-stop` listeners during a deletion. */
 const DEFAULT_DELETE_RELEASE_TIMEOUT_MS = 3_000
 
@@ -764,6 +732,37 @@ export class WorkspaceRegistry extends Service {
   }
 
   /**
+   * Check activity and family membership before releasing an idle owner and again
+   * under a verified reservation. One direct child implies an unconfirmed subtree.
+   * @param sessionId - only Session covered by the confirmation.
+   * @param signal - optional cancellation while reading headers.
+   * @returns settlement when no activity or protected child was found.
+   */
+  async checkSingleSessionDeletion(sessionId: SessionId, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
+    const persistence = this.ctx.get('sessionPersistence')
+    const capabilities = persistence?.capabilities()
+    if (persistence === undefined || !capabilities?.delete || !capabilities.verifiedDelete) {
+      throw new WorkspaceSessionDeleteUnsupportedError(sessionId)
+    }
+    const activity = await this.ctx.waterfall('workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+    signal?.throwIfAborted()
+    if (activity.length > 0) {
+      throw new HarnessError('This Session still has active work.', 'WORKSPACE_SESSION_DELETE_ACTIVE')
+    }
+    const stored = await persistence.list({ forDeletion: true, ...(signal === undefined ? {} : { signal }) })
+    signal?.throwIfAborted()
+    if (stored.some(({ header }) => header.id === sessionId && header.origin === 'subagent')) {
+      throw new WorkspaceSessionDeleteOriginError(sessionId)
+    }
+    const protectedChild = ({ header }: { header: SessionHeader }): boolean =>
+      header.parentSession === sessionId && (header.origin === 'subagent' || header.origin === 'side')
+    if (stored.some(protectedChild) || this.ctx.get('sessions')?.list().some(protectedChild)) {
+      throw new HarnessError('This Session has a subagent or side conversation.', 'WORKSPACE_SESSION_DELETE_DESCENDANTS')
+    }
+  }
+
+  /**
    * Permanently delete Session history and registry references. Deletions
    * run one at a time, outside the queue of other registry writes.
    *
@@ -828,9 +827,10 @@ export class WorkspaceRegistry extends Service {
     const reservation = await persistence.reserveDeletion(sessionId, { verified: true, ...options })
     try {
       signal?.throwIfAborted()
+      if (reservation.hasSubagentOrigin) throw new WorkspaceSessionDeleteOriginError(sessionId)
       const stored = await persistence.stat(sessionId, options)
       if (stored?.header.origin === 'subagent') throw new WorkspaceSessionDeleteOriginError(sessionId)
-      await checkSingleSessionDeletion(this.ctx, sessionId, signal)
+      await this.checkSingleSessionDeletion(sessionId, signal)
       this.requireDetached(sessionId)
       signal?.throwIfAborted()
       await reservation.delete()

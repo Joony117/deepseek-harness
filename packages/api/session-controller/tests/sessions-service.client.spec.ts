@@ -1076,6 +1076,31 @@ describe('delete', () => {
     }
   })
 
+  it('presents incomplete cleanup as a failure even when the Host returns a committed outcome', async ({ bench }) => {
+    const b = bench()
+    const id = sid('incomplete')
+    await feedList(b, [{ id }])
+    const message = 'History may be gone. Cleanup is incomplete.'
+    b.mock.remote.session.delete.mockResolvedValueOnce(ok({ deleted: false as const, code: 'gateway/internal' as const, message }))
+    await expect(b.svc.delete(id)).resolves.toMatchObject({ ok: false, error: { code: 'gateway/internal', message } })
+    expect(b.svc.list.getSnapshot().ids).toEqual([id])
+  })
+
+  it('warns about an unknown outcome only if cancellation interrupts an in-flight call', async ({ bench }) => {
+    const b = bench()
+    const id = sid('cancelled')
+    const controller = new AbortController()
+    const cancelled = new RemoteError('gateway/cancelled', 'cancelled', {})
+    b.mock.remote.session.delete.mockImplementationOnce(async () => {
+      controller.abort()
+      return err(cancelled)
+    }).mockResolvedValueOnce(err(cancelled))
+    await expect(b.svc.delete(id, controller.signal)).resolves.toMatchObject({
+      ok: false, error: { code: 'gateway/cancelled', message: expect.stringContaining('History may already be gone') },
+    })
+    await expect(b.svc.delete(id, controller.signal)).resolves.toEqual({ ok: false, error: cancelled })
+  })
+
   it('keeps a refused cold row and reports a transport failure without refreshing it', async ({ bench }) => {
     const b = bench()
     const sessionId = sid('busy')
@@ -1088,7 +1113,7 @@ describe('delete', () => {
     expect(b.svc.list.getSnapshot().ids).toEqual([sessionId])
   })
 
-  it('replays an authoritative removal over an older refresh even before acknowledgement', async ({ bench }) => {
+  it.for([false, true])('ignores a stale list projection after removal (reused %s)', async (reuse, { bench }) => {
     const b = bench()
     const id = sid('stale')
     await feedList(b, [{ id }])
@@ -1096,7 +1121,10 @@ describe('delete', () => {
     b.unblock.push(gate.resolve)
     b.mock.remote.session.list.mockImplementationOnce(async () => {
       await gate.promise
-      return ok({ items: [{ sessionId: id, updatedAt: 1, agentAvailable: false, running: false, blank: false }] })
+      return ok({ items: [{
+        sessionId: id, updatedAt: 1, agentAvailable: false, running: false, blank: false,
+        projections: { kind: 'sequenced' as const, asOfSeq: 50, values: { title: 'Old' } },
+      }] })
     })
     b.mock.remote.session.delete.mockImplementationOnce(async () => {
       await gate.promise
@@ -1104,10 +1132,68 @@ describe('delete', () => {
     })
     const refresh = b.svc.refresh()
     const deleting = b.svc.delete(id)
-    b.svc.handleSessionRemoved(id)
+    b.svc.handleSessionRemoved(id, 'deleted')
+    if (reuse) b.svc.handleSessionAdded({
+      sessionId: id, updatedAt: 2, agentAvailable: true, running: false, blank: false,
+      projections: { kind: 'sequenced', asOfSeq: 0, values: { title: 'Fresh' } },
+    })
     gate.resolve()
     await Promise.all([refresh, deleting])
-    expect(b.svc.list.getSnapshot().ids).toEqual([])
+    if (!reuse) {
+      expect(b.svc.list.getSnapshot().ids).toEqual([])
+      expect(b.svc.list.getSnapshot().projectionsBySession[id]).toBeUndefined()
+      return
+    }
+    expect(b.svc.list.getSnapshot().byId[id]?.title).toBe('Fresh')
+    b.svc.handleControlFrame({ type: 'projection', sessionId: id, changes: [{ key: 'title', val: 'Next' }], seq: 1 })
+    await Promise.resolve()
+    expect(b.svc.list.getSnapshot().byId[id]?.title).toBe('Next')
+  })
+
+  for (const method of ['create', 'fork'] as const) {
+    for (const attached of [true, false]) {
+      it(`ignores a delayed ${method} reply after removal (attached ${String(attached)})`, async ({ bench }) => {
+        const b = bench()
+        const id = sid('new-child')
+        const gate = Promise.withResolvers<void>()
+        b.unblock.push(gate.resolve)
+        const reply = async () => {
+          await gate.promise
+          return attached ? ok({ sessionId: id }) : err<{ sessionId: SessionId }>(new RemoteError('session/workspace-attach-failed', 'detached', {
+            sessionId: id, workspaceId: 'ws',
+          }))
+        }
+        const onCreated = vi.fn()
+        b.mock.remote.session[method].mockImplementationOnce(reply)
+        const operation = method === 'create' ? b.svc.create() : b.svc.fork({ sessionId: sid('source'), onCreated })
+        b.svc.handleSessionRemoved(id, 'deleted')
+        gate.resolve()
+        await expect(operation).rejects.toMatchObject({ rpcError: { code: 'session/not-found' } })
+        expect(onCreated).not.toHaveBeenCalled()
+        expect(b.svc.list.getSnapshot().byId[id]).toBeUndefined()
+      })
+    }
+  }
+
+  it('preserves a subagent address on unload and withdraws it after confirmed deletion', async ({ bench }) => {
+    const b = bench()
+    const child = sid('child')
+    await feedList(b, [
+      { id: 'root', projections: { subagentCatalog: [{ id: child, createdAt: 1, mode: 'continuable', label: 'Child' }] } },
+      { id: child, origin: 'subagent', parentId: 'root' },
+    ])
+    using reference = b.svc.retain(child, { source: 'controllerOperation' })
+    await reference.ready
+    b.svc.handleSessionRemoved(child)
+    await Promise.resolve()
+    expect(b.svc.subagentAddress(child)).toBeDefined()
+    expect(b.svc.list.getSnapshot().byId[child]).toBeDefined()
+    b.svc.handleSessionRemoved(child, 'deleted')
+    await Promise.resolve()
+    expect(b.svc.subagentAddress(child)).toBeUndefined()
+    expect(b.svc.list.getSnapshot().byId[child]).toBeUndefined()
+    expect(b.svc.list.getSnapshot().ids).toEqual([sid('root')])
+    expect(reference.binding.session.getSnapshot().removed).toBe(true)
   })
 
   it('records the target and signal in the shared runtime without changing its list', async ({ bench }) => {

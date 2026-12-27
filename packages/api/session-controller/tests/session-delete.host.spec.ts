@@ -1,19 +1,23 @@
 /** Owner-only Session deletion through Typert, the live registries and disposable JSONL stores. */
 
-import { realpath } from 'node:fs/promises'
+import { readFile, realpath, rename, symlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent, type AgentHandle, type AgentStartRequest } from '@deepseek-ai/dsh-agent'
-import { prepareStoredSession, registerTestAgent } from '@deepseek-ai/dsh-agent-loop-testkit'
+import AgentLoop from '@deepseek-ai/dsh-agent-loop'
+import {
+  createInboxStub, mountAgentLoopTestDependencies, prepareStoredSession, registerTestAgent,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, HarnessError } from '@deepseek-ai/dsh-llm'
 import { buildSessionHeader, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionData } from '@deepseek-ai/dsh-session-data'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import { SessionAlreadyOwnedError } from '@deepseek-ai/dsh-session-persistence'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SessionStore from '@deepseek-ai/dsh-session-store'
+import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
@@ -43,6 +47,35 @@ async function openData(ctx: Context, start: AgentStartRequest): Promise<Session
   return ctx.sessionData.create(buildSessionHeader(start.sessionId, start.meta))
 }
 
+async function mountWorkspace(ctx: Context): Promise<string> {
+  const cwd = await realpath(dirname(await mountTestPersistence(ctx)))
+  await ctx.plugin(Storage)
+  await ctx.plugin(StorageJson, { root: join(cwd, 'domain') })
+  await ctx.plugin(StorageDomain, { backend: 'json' })
+  await ctx.plugin(WorkspaceRegistry, {})
+  return cwd
+}
+
+async function loopBench() {
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  await mountAgentLoopTestDependencies(ctx)
+  const cwd = await mountWorkspace(ctx)
+  await ctx.plugin(AgentLoop, {})
+  const remote = await createSessionTestRemote(ctx, { cwd, defaultModelSelection: () => ({ provider: 'fixture', model: 'fixture' }) })
+  await expect(remote.create(request)).resolves.toMatchObject({ ok: true, value: request })
+  const agent = ctx.agents.get(sessionId)!
+  return { ctx, agent, remote }
+}
+
+function invokeDelete(ctx: Context, principal: Principal, signal = new AbortController().signal): Promise<unknown> {
+  const peer: PeerScope = {
+    id: brandString<PeerId>('delete-test'), ctx, principal, interactions: 'answer',
+    signal: new AbortController().signal, dispose: async () => {},
+  }
+  return ctx.typertGateway.invoke({ peer, namespace: 'session', method: 'delete', args: { request }, signal })
+}
+
 async function bench() {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
@@ -51,11 +84,7 @@ async function bench() {
   await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
-  const cwd = await realpath(dirname(await mountTestPersistence(ctx)))
-  await ctx.plugin(Storage)
-  await ctx.plugin(StorageJson, { root: join(cwd, 'domain') })
-  await ctx.plugin(StorageDomain, { backend: 'json' })
-  await ctx.plugin(WorkspaceRegistry, {})
+  const cwd = await mountWorkspace(ctx)
 
   const running = new Set<SessionId>()
   const handles = new Map<SessionId, AgentHandle>()
@@ -69,7 +98,8 @@ async function bench() {
       const detach = ctx.effect(() => ctx.sessions.enter(session))
       ctx.sessions.announce(session)
       const fixture: Partial<Agent> = {
-        ctx: ownerCtx, id: session.id, session, cancel,
+        ctx: ownerCtx, id: session.id, session, cancel, inbox: createInboxStub(),
+        runMaintenance: task => task(new AbortController().signal),
         get status() { return running.has(session.id) ? 'running' as const : 'idle' as const },
       }
       const agent = fixture as Agent
@@ -150,11 +180,13 @@ describe('confirmed Session removal', () => {
     expect(await b.ctx.sessionPersistence.stat(sessionId)).toBeUndefined()
   })
 
-  it('relays only confirmed ids on a partial native cascade', async () => {
+  it.each(['side', 'subagent'] as const)('distinguishes confirmed %s removal in a partial native cascade', async (origin) => {
     const b = await bench()
     await b.stored()
     const child = id('child')
-    await storeSession(b.ctx, buildSessionHeader(child, { cwd: b.cwd, parentSession: sessionId, origin: 'side' }))
+    await storeSession(b.ctx, buildSessionHeader(child, { cwd: b.cwd, parentSession: sessionId, origin }))
+    const removals = vi.fn()
+    b.ctx.on('api-session/removed', removals)
     const reserve = b.ctx.sessionPersistence.reserveDeletion.bind(b.ctx.sessionPersistence)
     vi.spyOn(b.ctx.sessionPersistence, 'reserveDeletion').mockImplementation(async (target, options) => {
       const held = await reserve(target, options)
@@ -163,6 +195,7 @@ describe('confirmed Session removal', () => {
     })
     await expect(b.ctx.workspaceRegistry.deleteSession(sessionId)).rejects.toMatchObject({ remainingSessionIds: [sessionId] })
     expect(b.removed).toEqual([child])
+    expect(removals).toHaveBeenCalledExactlyOnceWith(child, 'deleted')
   })
 
   it('restores cold availability on storage refusal and removes the row only on a successful retry', async () => {
@@ -200,6 +233,95 @@ describe('confirmed Session removal', () => {
 })
 
 describe('Session deletion refusals', () => {
+  it.each(['next-turn', 'next-step'] as const)('keeps accepted %s input live and durable on refusal', async (target) => {
+    const { ctx, agent, remote } = await loopBench()
+    const message = createUserMessage({ content: [{ type: 'text', text: 'pending' }], source: { kind: 'user' } })
+    agent.inbox.append(target, message)
+    await ctx.sessionPersistence.flush()
+    const reader = await ctx.sessionPersistence.open(sessionId, 'read')
+    const reserve = vi.spyOn(ctx.sessionPersistence, 'reserveDeletion')
+    try {
+      await expect(remote.delete(request)).resolves.toMatchObject({
+        ok: false, error: { code: 'session/agent-busy', details: { reason: 'pending-input' } },
+      })
+      expect(ctx.agents.get(sessionId)).toBe(agent)
+      expect(target === 'next-turn' ? agent.inbox.nextTurn : agent.inbox.nextStep).toEqual([message])
+      expect(reserve).not.toHaveBeenCalled()
+    } finally {
+      await reader.close()
+    }
+    await ctx.sessionPersistence.flush()
+    const reopened = await ctx.sessionPersistence.open(sessionId, 'read')
+    try {
+      const { events } = await reopened.read()
+      expect(events.filter(event => event.type === 'agent/inbox/spliced')).toMatchObject([
+        { data: { target, inserted: [{ id: message.id }] } },
+      ])
+    } finally {
+      await reopened.close()
+    }
+  })
+
+  it('refuses a prompt queued during preflight before disposing the owner', async () => {
+    const b = await bench()
+    const handle = await b.created()
+    const message = createUserMessage({ content: [{ type: 'text', text: 'new input' }], source: { kind: 'user' } })
+    b.ctx.on('workspace/session-activity', async (_request, next) => {
+      handle.agent.inbox.append('next-turn', message)
+      return next()
+    })
+    await expect(b.remote.delete(request)).resolves.toMatchObject({ error: { details: { reason: 'pending-input' } } })
+    expect(handle.agent.inbox.nextTurn).toEqual([message])
+    expect(handle.dispose).not.toHaveBeenCalled()
+  })
+
+  it('refuses active maintenance synchronously at admission and can retire the idle loop afterwards', async () => {
+    const { ctx, agent, remote } = await loopBench()
+    const list = vi.spyOn(ctx.sessionPersistence, 'list')
+    const reserve = vi.spyOn(ctx.sessionPersistence, 'reserveDeletion')
+    const release = Promise.withResolvers<void>()
+    const maintenance = agent.runMaintenance(async signal => {
+      await release.promise
+      signal.throwIfAborted()
+    })
+    try {
+      expect(agent.status).toBe('idle')
+      await expect(remote.delete(request)).resolves.toMatchObject({
+        ok: false, error: { code: 'session/delete-unavailable', details: { reason: 'running' } },
+      })
+      expect(ctx.agents.get(sessionId)).toBe(agent)
+      expect(list).not.toHaveBeenCalled()
+      expect(reserve).not.toHaveBeenCalled()
+    } finally {
+      release.resolve()
+      await maintenance
+    }
+    await expect(remote.delete(request)).resolves.toEqual(success)
+    expect(ctx.agents.get(sessionId)).toBeUndefined()
+  })
+
+  it('refuses a linked hot generation before disposing the owner', async (context) => {
+    const b = await bench()
+    const handle = await b.created()
+    const location = (await b.ctx.sessionPersistence.stat(sessionId))?.location
+    if (location?.kind !== 'jsonl') throw new Error('Expected a JSONL fixture')
+    const outside = join(b.cwd, 'linked.jsonl')
+    await rename(location.path, outside)
+    const bytes = await readFile(outside)
+    try {
+      await symlink(outside, location.path, 'file')
+    } catch (error) {
+      if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') return context.skip()
+      throw error
+    }
+    await expect(b.remote.delete(request)).resolves.toMatchObject({
+      ok: false, error: { code: 'session/delete-unavailable', details: { storageCode: 'SESSION_DELETE_UNSAFE' } },
+    })
+    expect(handle.dispose).not.toHaveBeenCalled()
+    expect(await readFile(outside)).toEqual(bytes)
+    expect(b.removed).toEqual([])
+  })
+
   it('checks both capabilities before touching a live owner', async () => {
     const b = await bench()
     const handle = await b.created()
@@ -296,7 +418,7 @@ describe('Session deletion refusals', () => {
     await expect(b.remote.delete(request)).resolves.toEqual(success)
   })
 
-  it.each(['SESSION_DELETE_UNSAFE', 'SESSION_DELETE_UNIDENTIFIED', 'SESSION_DELETE_RESIDUE', 'SESSION_DELETE_CHANGED', 'SESSION_DELETE_LOADING'])(
+  it.each(['SESSION_DELETE_UNSAFE', 'SESSION_DELETE_UNIDENTIFIED', 'SESSION_DELETE_RESIDUE', 'SESSION_DELETE_CHANGED', 'SESSION_DELETE_LOADING', 'SESSION_DELETE_UNAVAILABLE'])(
     'preserves the row and redacts Host paths for %s', async (code) => {
       const b = await bench()
       await b.stored()
@@ -313,31 +435,54 @@ describe('Session deletion refusals', () => {
     },
   )
 
-  it('honors early cancellation but reports incomplete cleanup despite a late abort', async () => {
+  it('retains a storage refusal grouped with a failed release', async () => {
+    const b = await bench()
+    const failure = new HarnessError('private/path', 'SESSION_DELETE_CHANGED')
+    vi.spyOn(b.ctx.sessionPersistence, 'reserveDeletion').mockRejectedValueOnce(new AggregateError([failure, new Error('release')]))
+    await expect(b.remote.delete(request)).resolves.toMatchObject({
+      ok: false, error: { code: 'session/delete-unavailable', details: { storageCode: 'SESSION_DELETE_CHANGED' } },
+    })
+  })
+
+  it('cancels before removal through the Gateway without changing the history', async () => {
     const b = await bench()
     await b.stored()
-    await expect(b.remote.delete(request, AbortSignal.abort())).resolves.toMatchObject({
-      ok: false, error: { code: 'gateway/cancelled' },
-    })
+    await b.ctx.plugin(TypertGatewayService)
+    await expect(invokeDelete(b.ctx, { kind: 'owner' }, AbortSignal.abort())).rejects.toMatchObject({ code: 'gateway/cancelled' })
+    expect(await b.ctx.sessionPersistence.stat(sessionId)).toBeDefined()
+    expect(b.removed).toEqual([])
+  })
+
+  it.each(['cleanup', 'registry', 'success'])('preserves the %s outcome through a late Gateway abort', async (outcome) => {
+    const b = await bench()
+    await b.ctx.plugin(TypertGatewayService)
     await b.created()
     b.added.length = 0
     const controller = new AbortController()
-    const reserve = b.ctx.sessionPersistence.reserveDeletion.bind(b.ctx.sessionPersistence)
-    vi.spyOn(b.ctx.sessionPersistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => {
+    const persistence = b.ctx.sessionPersistence
+    const reserve = persistence.reserveDeletion.bind(persistence)
+    vi.spyOn(persistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => {
       const held = await reserve(target, options)
       const remove = held.delete.bind(held)
       vi.spyOn(held, 'delete').mockImplementationOnce(async () => {
         await remove()
         controller.abort()
-        throw new HarnessError('private/path', 'SESSION_DELETE_INCOMPLETE')
+        if (outcome === 'cleanup') throw new HarnessError('private/path', 'SESSION_DELETE_INCOMPLETE')
+        if (outcome === 'registry') vi.spyOn(persistence, 'stat').mockRejectedValueOnce(new Error('private/path'))
       })
       return held
     })
-    await expect(b.remote.delete(request, controller.signal)).resolves.toMatchObject({
-      ok: false, error: { code: 'gateway/internal', message: expect.stringContaining('incomplete') },
-    })
-    expect(await b.ctx.sessionPersistence.stat(sessionId)).toBeUndefined()
-    expect(b.removed).toEqual([])
+    const reply = await invokeDelete(b.ctx, { kind: 'owner' }, controller.signal)
+    if (outcome === 'success') {
+      expect(reply).toEqual({ deleted: true })
+      expect(b.removed).toEqual([sessionId])
+    } else {
+      expect(reply).toMatchObject({ deleted: false, code: 'gateway/internal', message: expect.stringContaining('incomplete') })
+      expect(JSON.stringify(reply)).not.toContain('private/path')
+      expect(b.errors).toEqual([expect.stringContaining('incomplete')])
+      expect(b.removed).toEqual([])
+    }
+    expect(await persistence.stat(sessionId)).toBeUndefined()
     expect(b.added).toEqual([])
   })
 })
@@ -373,13 +518,23 @@ describe('Session deletion admission', () => {
     expect(b.removed).toEqual([sessionId])
   })
 
+  it('keeps a rename racing the deletion fence classified as busy', async () => {
+    const b = await bench()
+    await b.ctx.plugin(SessionTitleService, { fallbackMaxWords: 5, fallbackMaxBytes: 40, maxTitleBytes: 40 })
+    await b.created()
+    const rename = b.controller.rename({ sessionId, title: 'pending title' })
+    const deleting = b.controller.delete(request, new AbortController().signal)
+    await expect(rename).rejects.toMatchObject({ code: 'session/agent-busy', details: { reason: 'deleting' } })
+    await expect(deleting).resolves.toEqual({ deleted: true })
+  })
+
   it('blocks promotion from an observation obtained before the fence', async () => {
     const b = await bench()
     await b.stored()
     const agents = new ApiSessionAgentController(b.ctx)
     using observed = await b.ctx.sessionQuery.observeSession(sessionId)
     using deletion = agents.beginDeletion(sessionId)
-    await deletion.settle()
+    await deletion.settle(new AbortController().signal)
     await expect(agents.resolveObservedAgent(observed)).resolves.toMatchObject({ error: { code: 'session/agent-busy' } })
     expect(b.handles.size).toBe(0)
   })
@@ -435,6 +590,11 @@ describe('Session deletion admission', () => {
     })
     const create = b.remote.create({ workspaceId: workspace.id, ...(kind === 'named' ? request : {}) })
     const target = await attached.promise
+    const controller = new AbortController()
+    const cancelled = b.controller.delete({ sessionId: target }, controller.signal)
+    controller.abort()
+    await expect(cancelled).rejects.toMatchObject({ code: 'gateway/cancelled' })
+    // The next request must own the fence but still wait on the original attachment.
     const deleting = b.controller.delete({ sessionId: target }, new AbortController().signal)
     try {
       await expect(b.controller.resolveAgent(target)).resolves.toMatchObject({ error: { code: 'session/agent-busy' } })
@@ -488,13 +648,7 @@ describe('Session deletion admission', () => {
         resource: { kind: 'session', id: sessionId },
       }],
     })
-    const invoke = (principal: Principal) => {
-      const peer: PeerScope = {
-        id: brandString<PeerId>('delete-test'), ctx, principal, interactions: 'answer',
-        signal: new AbortController().signal, dispose: async () => {},
-      }
-      return ctx.typertGateway.invoke({ peer, namespace: 'session', method: 'delete', args: { request } })
-    }
+    const invoke = (principal: Principal) => invokeDelete(ctx, principal)
     const viewer: Principal = { kind: 'delete-viewer' }
     await expect(invoke(viewer)).rejects.toMatchObject({ code: 'remote-access/denied', details: { reason: 'no-allow' } })
     actions.push('session/delete')

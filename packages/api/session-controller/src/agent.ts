@@ -116,8 +116,8 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
 
 /** Per-identity admission fence and the exact lifecycle whose removal it owns. */
 interface Deletion extends Disposable {
-  /** Drain work admitted before the fence, including any Workspace attachment. */
-  settle(): Promise<void>
+  /** Wait for earlier work and Workspace attachment without cancelling their publication. */
+  settle(signal: AbortSignal): Promise<void>
   retiring?: Session
   cold?: SessionSummary
 }
@@ -232,10 +232,19 @@ export class ApiSessionAgentController {
     if (this.deletions.has(sessionId)) throw deleteUnavailable(sessionId, 'deleting')
     this.deletionTarget(sessionId)
     const deletion: Deletion = {
-      settle: async () => {
-        await Promise.allSettled([
+      settle: async (signal) => {
+        signal.throwIfAborted()
+        const pending = Promise.allSettled([
           this.resumes.get(sessionId), this.claims.get(sessionId), ...(this.publications.get(sessionId) ?? []),
         ])
+        const cancelled = Promise.withResolvers<void>()
+        const abort = (): void => { cancelled.reject(signal.reason) }
+        signal.addEventListener('abort', abort, { once: true })
+        try {
+          await Promise.race([pending, cancelled.promise])
+        } finally {
+          signal.removeEventListener('abort', abort)
+        }
       },
       [Symbol.dispose]: () => { this.deletions.delete(sessionId) },
     }
@@ -274,7 +283,40 @@ export class ApiSessionAgentController {
     if (live === undefined && attached === undefined && handle === undefined) return undefined
     if (handle === undefined) throw deleteUnavailable(sessionId, 'foreign-agent')
     if (handle.agent !== live || attached !== live.session) throw deleteUnavailable(sessionId, 'stale-handle')
+    if (live.inbox.nextTurn.length > 0 || live.inbox.nextStep.length > 0) {
+      throw new RemoteError('session/agent-busy', 'Send or clear pending input before deleting this Session.', {
+        reason: 'pending-input',
+      })
+    }
     return handle
+  }
+
+  /**
+   * Claim the true idle phase through preflight. Public status stays idle during maintenance.
+   * @param handle - controller-owned Agent selected for retirement.
+   * @param deletion - admission fence for this lifecycle.
+   * @param signal - cancellation before retirement.
+   * @returns settlement after the maintenance claim and disposal have both finished.
+   */
+  async retireIdle(handle: AgentHandle, deletion: Deletion, signal: AbortSignal): Promise<void> {
+    const sessionId = handle.agent.id
+    let admission: Promise<{ disposal: Promise<void> }>
+    try {
+      admission = handle.agent.runMaintenance(async (activity) => {
+        await this.ctx.workspaceRegistry.checkSingleSessionDeletion(sessionId, signal)
+        signal.throwIfAborted()
+        if (activity.aborted) throw deleteUnavailable(sessionId, 'running')
+        if (this.idleOwner(sessionId) !== handle) throw deleteUnavailable(sessionId, 'stale-handle')
+        deletion.retiring = handle.agent.session
+        // Start teardown before yielding the phase. Disposal waits for this task to finish.
+        return { disposal: handle.dispose() }
+      })
+    } catch {
+      // Only failure to claim the idle phase throws synchronously.
+      throw deleteUnavailable(sessionId, 'running')
+    }
+    const { disposal } = await admission
+    await disposal
   }
 
   /**

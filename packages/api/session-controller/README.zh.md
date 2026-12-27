@@ -31,9 +31,9 @@ fork 保留包含截点的 `atSeq` 请求字段，并默认选择已完成轮次
 
 `session/delete` 只接受所有者提交的 `{ sessionId }`。先确认 `ctx.sessions.delete` 存在，且 `ctx.remoteAccess.source('session', sessionId, 'session/delete')` 允许该操作。直接调用 `ctx.sessions.delete(sessionId, signal?)`，无需打开会话。成功时返回 `{ ok: true, value: { deleted: true } }`。即使先收到回复，也要等到 `api-session/removed` 事件到达后再移除列表行。
 
-Host 阻止新的激活请求，等待已有的恢复、创建和 fork 操作完成，包括将会话加入 Workspace。它只释放自己取得的、仍与当前实例匹配的空闲 Agent。子代理会话即使已离线也不能单独删除。有子代理或侧边对话后代的会话也不能删除。Host 调用 [Workspace 注册表](../../workspace/workspace/README.zh.md) 的单会话操作，不会停止工作。注册表通过 `workspace/session-deleted` 通知已确认删除的会话。控制器只抑制本次操作所释放的会话实例的重复移除通知。
+Host 阻止新的激活请求，等待已有的恢复、创建和 fork 操作完成，包括将会话加入 Workspace。它只释放自己取得的、仍与当前实例匹配的空闲 Agent。取消等待会释放删除请求，之前的工作会继续进行。即使 Agent 显示空闲，正在执行的维护任务也会阻止删除。任一队列中有待处理的输入时，返回 `session/agent-busy`，原因为 `pending-input`。子代理会话即使已离线也不能单独删除。有子代理或侧边对话后代的会话也不能删除。Host 调用 [Workspace 注册表](../../workspace/workspace/README.zh.md) 的单会话操作，不会停止工作。注册表通过 `workspace/session-deleted` 通知已确认删除的会话。控制器只抑制本次操作所释放的会话实例的重复移除通知。确认删除后，控制器发送 `api-session/removed`，第二个参数为 `deleted`，其中也包括级联删除的子代理。Client 会忽略已移除会话迟到的列表、创建和 fork 回复。
 
-`session/delete-unavailable` 在 `details.sessionId` 中指明会话，原因可以是 `running`、`subagent-owned`、`foreign-agent`、`stale-handle`、`persistence-conflict` 或 `deleting`。冲突带有 `details.storageCode` 时，重试前应先检查存储。`session/delete-unsupported` 表示存储无法验证删除。目标有上述后代时返回 `gateway/bad-request`。只能在移除开始前取消操作。如果连接中断或收到 `gateway/internal`，重试前应检查 Host 日志并刷新列表。即使清理或注册表更新失败，历史也可能已被移除。
+`session/delete-unavailable` 在 `details.sessionId` 中指明会话，原因可以是 `running`、`subagent-owned`、`foreign-agent`、`stale-handle`、`persistence-conflict` 或 `deleting`。当 `details.storageCode` 为 `SESSION_DELETE_UNAVAILABLE` 时，请等待存储重启。收到其他存储错误码时，重试前应先检查存储。`session/delete-unsupported` 表示存储无法验证删除。目标有上述后代时返回 `gateway/bad-request`。只能在移除开始前取消操作。移除后的清理或注册表更新失败时，即使同时收到取消请求，原始端点也会返回 `deleted: false` 和恢复说明。`ctx.sessions.delete` 会将其报告为 `gateway/internal` 失败。如果因取消请求或断开连接而丢失回复，删除结果未知。回复丢失或收到 `gateway/internal` 时，重试前应检查 Host 日志并刷新列表。即使清理或注册表更新失败，历史也可能已被移除。
 
 提示重试按首次已提交入队记录中的请求标识去重，消息被领取或删除后仍然有效。异步附件准备结束后再次检查，因此并发重试只接受一条输入。接受确认入队，不代表执行或完成。
 

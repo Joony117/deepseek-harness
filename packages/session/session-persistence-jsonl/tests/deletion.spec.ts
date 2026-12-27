@@ -6,7 +6,7 @@
  */
 
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readFile, readdir, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -63,6 +63,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   }
   return {
     ...actual,
+    open: vi.fn(actual.open),
+    stat: vi.fn(actual.stat),
     rename: (async (from: string, to: string) => {
       if (refuse.rename) {
         refuse.rename = false
@@ -688,6 +690,31 @@ describe('verified JSONL deletion ownership', () => {
 })
 
 describe.each(['none', 'zstd'] as const)('verified generation checks (%s)', (compression) => {
+  it.each(['empty', 'ordinary'])('retains subagent ownership under a later %s generation', async (successor) => {
+    const root = await freshRoot()
+    const { persistence } = await mount(root, compression)
+    const raw = 'detached'
+    const prior = generationLogPath(root, '/work', id(raw), 3, compression)
+    const latest = logPath(root, '/work', id(raw), compression)
+    await mkdir(dirname(prior), { recursive: true })
+    const child = {
+      type: 'session', ...meta(raw), version: 3, origin: 'subagent', parentSession: 'gone', delegationDepth: 1,
+    }
+    const before = await physicalLine(JSON.stringify(child) + '\n', compression)
+    const after = successor === 'empty'
+      ? Buffer.alloc(0)
+      : await physicalLine(JSON.stringify({ type: 'session', ...meta(raw), delegationDepth: 0 }) + '\n', compression)
+    await writeFile(prior, before)
+    await writeFile(latest, after)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await using held = await persistence.reserveDeletion(id(raw), { verified: true })
+      expect(held.hasSubagentOrigin).toBe(true)
+    }
+    expect(await readFile(prior)).toEqual(before)
+    expect(await readFile(latest)).toEqual(after)
+    expect(migrations.prepared).toBe(0)
+  })
+
   it('checks all generations without migrating them and forgets the directory at rename', async () => {
     const root = await freshRoot()
     const { ctx, persistence } = await mount(root, compression)
@@ -869,6 +896,32 @@ describe('verified deletion paths and recovery', () => {
     expect(await readFile(join(path, 'sidecar'), 'utf8')).toBe('keep')
   })
 
+  it.skipIf(process.platform === 'win32').each(['lock', 'generation'])(
+    'refuses a FIFO %s without opening it and releases the claim for a retry', async (kind) => {
+      const { execFile } = await import('node:child_process')
+      const { promisify } = await import('node:util')
+      const root = await freshRoot()
+      const { persistence } = await mount(root)
+      await stored(persistence, 'fifo')
+      const log = logPath(root, '/work', id('fifo'), 'none')
+      const path = kind === 'lock' ? join(dirname(log), LEASE_FILENAME) : log
+      const original = path + '.saved'
+      await rename(path, original)
+      await promisify(execFile)('mkfifo', [path], { timeout: 2_000 })
+      // Keep a regression from blocking a worker thread on the real pipe.
+      vi.mocked(open).mockClear()
+      await vi.mocked(open).withImplementation(async () => { throw new Error('unexpected FIFO open') }, async () => {
+        const operation = kind === 'lock' ? removeVerified(persistence, 'fifo') : persistence.list({ forDeletion: true })
+        await expect(operation).rejects.toMatchObject({ code: 'SESSION_DELETE_UNSAFE' })
+        expect(open).not.toHaveBeenCalled()
+      })
+      await rm(path)
+      await rename(original, path)
+      expect(await readEvents(persistence, 'fifo')).toEqual(EVENTS)
+      await removeVerified(persistence, 'fifo')
+    },
+  )
+
   it('refuses a generation symlink even when its target has the expected identity', async (context) => {
     const root = await freshRoot()
     const { persistence } = await mount(root)
@@ -883,6 +936,11 @@ describe('verified deletion paths and recovery', () => {
       if (process.platform === 'win32' && (error as NodeJS.ErrnoException).code === 'EPERM') return context.skip()
       throw error
     }
+    vi.mocked(open).mockClear()
+    vi.mocked(stat).mockClear()
+    await expect(persistence.list({ forDeletion: true })).rejects.toMatchObject({ code: 'SESSION_DELETE_UNSAFE' })
+    expect(vi.mocked(open).mock.calls.some(([target]) => target === path)).toBe(false)
+    expect(vi.mocked(stat).mock.calls.some(([target]) => target === path)).toBe(false)
     await expect(removeVerified(persistence, 'linked-file')).rejects.toThrow(/not a regular file/)
     expect(await readFile(outside)).toEqual(before)
     expect(existsSync(path)).toBe(true)

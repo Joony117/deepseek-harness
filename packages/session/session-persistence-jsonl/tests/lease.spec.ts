@@ -66,7 +66,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }) as typeof actual.open,
     lstat: (async (path: unknown, ...rest: never[]) => {
       const at = String(path)
-      if (at.endsWith(LOCK)) {
+      // Inject churn only after the descriptor is locked, not on the pre-open check.
+      if (at.endsWith(LOCK) && rest.length > 0) {
         if (refuse.lockStat) {
           refuse.lockStat = false
           denied('lstat')

@@ -148,8 +148,8 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'session/delete-unavailable': {
       readonly sessionId: SessionId
       readonly reason: SessionDeleteRefusal
-      /** Verification failures requiring inspection before a retry. */
-      readonly storageCode?: 'SESSION_DELETE_CHANGED' | 'SESSION_DELETE_UNIDENTIFIED' | 'SESSION_DELETE_UNSAFE' | 'SESSION_DELETE_RESIDUE'
+      /** Storage diagnostics with specific recovery instructions. */
+      readonly storageCode?: 'SESSION_DELETE_UNAVAILABLE' | 'SESSION_DELETE_CHANGED' | 'SESSION_DELETE_UNIDENTIFIED' | 'SESSION_DELETE_UNSAFE' | 'SESSION_DELETE_RESIDUE'
     }
     'session/delete-unsupported': { readonly sessionId: SessionId }
     'session/agent-busy': { readonly reason: string }
@@ -321,11 +321,10 @@ export interface SessionDeleteRequest {
   readonly sessionId: SessionId
 }
 
-/** Storage and the Workspace registry confirmed the Session is absent. */
-export interface SessionDeleteValue {
-  /** True for a successful removal or a verified clean absence. */
-  readonly deleted: true
-}
+/** The Host reports incomplete removal in the reply even when cancellation raced cleanup. */
+export type SessionDeleteValue =
+  | { readonly deleted: true }
+  | { readonly deleted: false; readonly code: 'gateway/internal'; readonly message: string }
 
 /** Session prompt request. */
 export interface SessionPromptRequest {
@@ -693,8 +692,9 @@ declare module '@deepseek-ai/cordis' {
      * its permanent deletion. An owner deletion reports only the latter.
      * @mode emit
      * @param sessionId - removed Session identity.
+     * @param reason - permanent removal confirmed by the registry, omitted for lifecycle disposal.
      */
-    'api-session/removed'(sessionId: SessionId): void
+    'api-session/removed'(sessionId: SessionId, reason?: 'deleted'): void
     /**
      * One Agent changed running state.
      * @mode emit

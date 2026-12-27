@@ -82,17 +82,19 @@ JSONL fork 创建先等待本进程中的父写者存储其已接受的事件（
 
 卸载后端时，会先等待经由 `sessionPersistence` 注入所触发的消费者卸载，再移除实时事件监听器、排空并关闭剩余句柄。消费者必须在该注入作用域中注册清理；无依赖关系的作用域，以及显式关闭的 Session 或句柄，各自遵循其生命周期。通过代码挂载时，使用插件命名空间（`import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'`）调用 `ctx.plugin`，并通过 `ctx.sessionPersistence` 访问存储。
 
+<a id="deleting-a-session"></a>
+
 ### 删除会话
 
 `capabilities()` 同时报告 `delete` 和 `verifiedDelete`。两种模式都会在本地认领 id，并在删除前锁定已存储的会话。在项目目录内重命名一次，整个会话就会从查找结果中消失，包括所有代际和临时文件。删除不读取事件正文，也不影响复制了历史的 fork。
 
 普通的 `reserveDeletion(id)` 允许读取，也可用于修复无法读取的日志。如果所选日志的 header 可读但指向另一个会话，后端会拒绝删除。重命名后，后端先释放锁和认领，再移除目录。清理失败时，后端会记录警告。列出会话时，后端只会重试清理名为 `<encoded-id>~deleting-<12 位小写十六进制数>` 的普通残留目录。
 
-`reserveDeletion(id, { verified: true })` 遇到本地正在读取或迁移的会话时会返回 `SESSION_DELETE_LOADING`，并在持有预留期间阻止新的本地日志读取。它会拒绝链接形式的会话目录、非常规代际文件、重复的历史，以及没有规范代际文件的非空目录，即使目录内只剩一个锁文件。持有租约后，后端会核对当前和历史各代的 header，并在重命名前再次核对。只有零字节的代际文件可以没有可读的 header。不存在的 id 或空目录无需加锁，提交时仍会再次检查。调用方可在重命名开始前取消操作。
+`reserveDeletion(id, { verified: true })` 遇到本地正在读取或迁移的会话时会返回 `SESSION_DELETE_LOADING`，并在持有预留期间阻止新的本地日志读取。它会拒绝链接形式的会话目录、非常规代际文件、重复的历史，以及没有规范代际文件的非空目录，即使目录内只剩一个锁文件。持有租约后，后端会核对当前和历史各代的 header，并在重命名前再次核对。只有零字节的代际文件可以没有可读的 header。即使新一代为空或标明其他来源，预留也会通过 `hasSubagentOrigin` 记录旧代的子代理来源。不存在的 id 或空目录无需加锁，提交时仍会再次检查。调用方可在重命名开始前取消操作。
 
 带验证的删除会保留认领直到清理结束。重命名后若移除目录或释放锁失败，`SESSION_DELETE_INCOMPLETE` 表示历史已不可见。列出会话时，后端会保留名为 `<encoded-id>~verified-deleting-<12 位小写十六进制数>` 的目录，重启后也会保留。带验证的重试若发现匹配的残留目录，会返回 `SESSION_DELETE_RESIDUE`。请先检查剩余文件并排除 id 已被复用的可能，再手动处理残留。切勿自动恢复不完整的历史。
 
-POSIX 打开 `session.lock` 时不会截断文件，支持 `O_NOFOLLOW` 时会使用该标志，并通过 `lstat` 与已锁定的文件描述符核对身份。缺少此标志的 Worker 使用追加模式。Windows 使用命名信号量。这些检查以路径稳定为前提。外部进程并发替换路径仍可能引发竞态，重命名后的 POSIX 锁也无法保护原路径下新建的目录。
+`list({ forDeletion: true })` 读取选中代际的 header 前会用 `lstat` 拒绝非常规文件。POSIX 打开 `session.lock` 前先确认它是常规文件，加锁后再核对描述符与路径。原生环境使用 `O_NOFOLLOW` 和 `O_NONBLOCK` 打开文件，不会截断文件。只支持字符串标志的 Worker 使用追加模式。Windows 使用命名信号量。这些检查以路径稳定为前提。外部进程并发替换路径仍可能引发竞态，重命名后的 POSIX 锁也无法保护原路径下新建的目录。
 
 ### 读取日志
 

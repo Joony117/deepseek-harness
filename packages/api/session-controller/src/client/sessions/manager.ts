@@ -17,7 +17,7 @@ import type {
 import { mergeOrderedBaseline } from '../ordered-baseline.ts'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
-import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
+import { RemoteError, type RemoteFailure, type RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionListEntry, TitledSessionSummary } from './lineage.ts'
 import { flattenLineage } from './lineage.ts'
 // Type-only merge edge: the title domain's client-namespace outlet declares
@@ -109,6 +109,8 @@ export class SessionManager {
   private listInflight: Promise<void> | null = null
   /** Active list request's mutation log; its identity also fences completion after reconnect. */
   private listMutations: SessionListMutation[] | null = null
+  /** Each outstanding create or fork may learn its minted id only after a removal arrives. */
+  private readonly publicationRemovals = new Set<Set<SessionId>>()
   private readonly addresses = new Map<SessionId, SubagentAddress>()
   private readonly projectionLoads = new Map<SessionId, ProjectionLoad>()
   private readonly projectionInflight = new Map<SessionId, ProjectionInflight>()
@@ -435,7 +437,7 @@ export class SessionManager {
           // partial — only the keys its source holds — so an absent key never
           // clears; how the present keys merge depends on the block's kind.
           for (const s of result.value.items) {
-            if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
+            if (!removedSincePull.has(s.sessionId) && s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections)
           }
         } else {
           this.listState = 'error'
@@ -490,27 +492,7 @@ export class SessionManager {
     const payload = opts.workspaceId !== undefined
       ? { workspaceId: opts.workspaceId, ...shared }
       : { ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }), ...shared }
-    const result = await this.remote.session.create(payload)
-    if (result.ok) {
-      this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
-        sessionId: result.value.sessionId, updatedAt: Date.now(), running: false, blank: true,
-        ...(opts.cwd !== undefined ? { cwd: opts.cwd } : {}),
-      } })
-    } else {
-      const publishedSessionId = workspaceAttachSessionId(result.error)
-      // Publication precedes attachment. The error's id is a real Session,
-      // so expose it immediately as Ungrouped while the caller keeps the
-      // prompt buffer and decides whether to retry attachment.
-      if (publishedSessionId !== undefined) {
-        this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
-          sessionId: publishedSessionId,
-          updatedAt: Date.now(),
-          running: false,
-          blank: true,
-        } })
-      }
-    }
-    return result
+    return this.publishSession(() => this.remote.session.create(payload), opts.cwd)
   }
 
   /**
@@ -527,21 +509,35 @@ export class SessionManager {
     opts: { sessionId: SessionId; atSeq?: SessionSeq; allowMigration?: boolean },
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
     const source = this.summaries.find(s => s.sessionId === opts.sessionId)
-    const result = await this.remote.session.fork({
+    return this.publishSession(() => this.remote.session.fork({
       sessionId: opts.sessionId,
       ...opts.atSeq === undefined ? {} : { atSeq: opts.atSeq },
       ...opts.allowMigration === undefined ? {} : { allowMigration: opts.allowMigration },
-    })
-    const childId = result.ok
-      ? result.value.sessionId
-      : workspaceAttachSessionId(result.error)
-    if (childId !== undefined) {
-      this.recordMutation({ kind: 'placeholder', summary: { agentAvailable: true,
-        sessionId: childId, updatedAt: Date.now(), running: false, blank: true,
-        ...(source?.cwd !== undefined ? { cwd: source.cwd } : {}),
+    }), source?.cwd)
+  }
+
+  /** A delayed reply cannot publish a placeholder or open an already removed Session. */
+  private async publishSession(
+    call: () => Promise<RemoteResult<{ sessionId: SessionId }>>,
+    cwd?: string,
+  ): Promise<RemoteResult<{ sessionId: SessionId }>> {
+    const removed = new Set<SessionId>()
+    this.publicationRemovals.add(removed)
+    try {
+      const result = await call()
+      const sessionId = result.ok ? result.value.sessionId : workspaceAttachSessionId(result.error)
+      if (sessionId === undefined) return result
+      if (removed.has(sessionId)) {
+        return { ok: false, error: new RemoteError('session/not-found', 'This Session was removed before the reply arrived.', { sessionId }) }
+      }
+      this.recordMutation({ kind: 'placeholder', summary: {
+        agentAvailable: true, sessionId, updatedAt: Date.now(), running: false, blank: true,
+        ...(cwd === undefined ? {} : { cwd }),
       } })
+      return result
+    } finally {
+      this.publicationRemovals.delete(removed)
     }
-    return result
   }
 
   /**
@@ -550,8 +546,17 @@ export class SessionManager {
    * @param signal - optional cancellation before removal begins.
    * @returns confirmation or the Host refusal, without opening the Session.
    */
-  delete(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>> {
-    return this.remote.session.delete({ sessionId }, signal)
+  async delete(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>> {
+    const alreadyCancelled = signal?.aborted
+    const result = await this.remote.session.delete({ sessionId }, signal)
+    // A cancelled carrier can discard even a committed Host reply.
+    if (!result.ok && result.error.code === 'gateway/cancelled' && signal?.aborted && !alreadyCancelled) {
+      const message = 'Deletion request cancelled. History may already be gone. Refresh and check the Host log for incomplete cleanup before retrying.'
+      return { ok: false, error: new RemoteError(result.error.code, message, {}, { cause: result.error }) }
+    }
+    if (!result.ok || result.value.deleted) return result
+    const { code, message } = result.value
+    return { ok: false, error: new RemoteError(code, message, {}) }
   }
 
   /**
@@ -680,16 +685,24 @@ export class SessionManager {
   /**
    * Apply one Session removal forwarded through `ctx.remote.$on`.
    * @param sessionId - removed Session identity.
+   * @param reason - registry confirmation of permanent deletion, absent for lifecycle disposal.
    */
-  handleSessionRemoved(sessionId: SessionId): void {
-    const durableSubagent = this.subagentAddress(sessionId) !== undefined
-      || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent')
+  handleSessionRemoved(sessionId: SessionId, reason?: 'deleted'): void {
+    const durableSubagent = reason !== 'deleted' && (this.subagentAddress(sessionId) !== undefined
+      || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent'))
+    if (reason === 'deleted') {
+      this.addresses.delete(sessionId)
+      for (const store of this.projectionStores.values()) store.removeSubagent(sessionId)
+    }
+    if (!durableSubagent) {
+      for (const removed of this.publicationRemovals) removed.add(sessionId)
+    }
     this.recordMutation(durableSubagent
       ? { kind: 'status', sessionId, running: false, agentAvailable: false }
       : { kind: 'remove', sessionId })
     if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
     else this.sessions.get(sessionId)?.handleRemoved(true)
-    if (!durableSubagent) this.discardRemovedProjections(sessionId)
+    if (!durableSubagent) this.discardRemovedProjections(sessionId, reason)
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     this.projectionInflight.get(sessionId)?.controller.abort()
     this.projectionInflight.delete(sessionId)
@@ -701,10 +714,10 @@ export class SessionManager {
    * A resident Session and its subscribers hold the store, so it is emptied in place and deleted when
    * {@link drop} releases that Session.
    */
-  private discardRemovedProjections(sessionId: SessionId): void {
+  private discardRemovedProjections(sessionId: SessionId, reason?: 'deleted'): void {
     const store = this.projectionStores.get(sessionId)
     const catalog = store?.values().subagentCatalog
-    if (catalog !== undefined && catalog.length > 0) return
+    if (reason !== 'deleted' && catalog !== undefined && catalog.length > 0) return
     if (this.sessions.has(sessionId)) store?.clear()
     else this.projectionStores.delete(sessionId)
     this.notifier.markDirty()

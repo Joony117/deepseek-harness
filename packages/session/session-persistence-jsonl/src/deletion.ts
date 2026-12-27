@@ -52,6 +52,8 @@ export function isDeletionResidue(name: string): boolean {
 
 /** Checks retained by a verified reservation until the last cancellable step. */
 export interface JsonlDeletionVerification {
+  /** Whether any canonical header belongs to a subagent. */
+  readonly hasSubagentOrigin: boolean
   /** Acquisition signal, also checked immediately before the rename. */
   readonly signal: AbortSignal | undefined
   /** @returns resolution if the directory and every generation still match the reserved history. */
@@ -84,6 +86,11 @@ export interface JsonlDeletionOwner {
 
 /** {@link SessionDeletionReservation} over one JSONL session directory. */
 export class JsonlSessionDeletionReservation implements SessionDeletionReservation {
+  /** Includes superseded generations that ordinary metadata reads omit. */
+  get hasSubagentOrigin(): boolean {
+    return this.verification?.hasSubagentOrigin === true
+  }
+
   private state: 'held' | 'released' | 'deleted' = 'held'
   /** The in-flight deletion; `release` waits for it so the lock outlives the rename. */
   private deleting: Promise<void> | undefined

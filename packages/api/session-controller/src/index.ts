@@ -176,7 +176,7 @@ export class SessionController extends TypertRemoteService {
     })
     ctx.on('workspace/session-deleted', ({ sessionIds }) => {
       for (const id of new Set(sessionIds)) {
-        if (ctx.sessions.get(id) === undefined) ctx.emit('api-session/removed', id)
+        if (ctx.sessions.get(id) === undefined) ctx.emit('api-session/removed', id, 'deleted')
       }
     })
     const publishAgentAvailability = ({ agent }: { agent: Agent }): undefined => {
@@ -273,7 +273,7 @@ export class SessionController extends TypertRemoteService {
    * Permanently remove one owner-selected Session without stopping work or deleting descendants.
    * @param request - Session identity used for Gateway resource resolution.
    * @param signal - cancellation before storage removal.
-   * @returns confirmation after the registry has verified absence.
+   * @returns confirmed absence or a cleanup diagnostic if removal could not be reconciled.
    */
   @Remote('delete')
   async delete(request: SessionDeleteRequest, signal: AbortSignal): Promise<SessionDeleteValue> {

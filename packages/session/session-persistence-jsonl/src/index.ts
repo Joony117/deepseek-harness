@@ -725,7 +725,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
   /**
    * List every stored session visible to this process: materialized artifacts
    * plus this process's created-but-unmaterialized sessions.
-   * @param options - optional cancellation.
+   * @param options - optional cancellation and non-following deletion preflight.
    * @returns one snapshot per session, in no promised order.
    */
   async list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]> {
@@ -736,7 +736,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     // append lands mid-scan is then still in this snapshot (its artifact may
     // predate the scan), so create-to-list visibility never has a hole.
     const pending = [...this.tracker.pendingEntries()]
-    const { artifacts, revisions } = await this.listArtifacts(signal)
+    const { artifacts, revisions } = await this.listArtifacts(signal, options?.forDeletion)
     const corpusRevision = artifacts.some(artifact => artifact.sourceVersion < SESSION_FORMAT_VERSION)
       ? corpusDigest(revisions) : undefined
     for (const artifact of artifacts) {
@@ -814,11 +814,13 @@ export class JsonlSessionPersistence extends SessionPersistence {
           signal?.throwIfAborted()
           lease = await this.acquireLease(id, undefined, target.dir)
         }
-        const revision = await this.verifyDeletionTarget(id, target, signal)
+        const proof = await this.verifyDeletionTarget(id, target, signal)
         verification = {
           signal,
+          hasSubagentOrigin: proof.hasSubagentOrigin,
           verify: async () => {
-            if (await this.verifyDeletionTarget(id, target, signal) !== revision) {
+            const current = await this.verifyDeletionTarget(id, target, signal)
+            if (current.revision !== proof.revision || current.hasSubagentOrigin !== proof.hasSubagentOrigin) {
               throw new HarnessError(`Session "${id}" changed during deletion`, 'SESSION_DELETE_CHANGED')
             }
           },
@@ -910,32 +912,39 @@ export class JsonlSessionPersistence extends SessionPersistence {
     }
   }
 
+  private async deletionFileIdentity(path: string): Promise<JsonlPhysicalIdentity> {
+    const entry = await lstat(path, { bigint: true })
+    if (!entry.isFile()) {
+      throw new HarnessError(`Session generation "${path}" is not a regular file`, 'SESSION_DELETE_UNSAFE')
+    }
+    return entry
+  }
+
   /** Repeat discovery under the lease and at commit, including when the original lookup found no history. */
   private async verifyDeletionTarget(
     id: SessionId, target: DeletionTarget | undefined, signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<{ revision: string | undefined; hasSubagentOrigin: boolean }> {
     const current = await this.findDeletionTarget(id, signal)
     if (current?.dir !== target?.dir || current?.dev !== target?.dev || current?.ino !== target?.ino) {
       throw new HarnessError(`Session "${id}" changed during deletion`, 'SESSION_DELETE_CHANGED')
     }
-    if (current === undefined) return undefined
+    if (current === undefined) return { revision: undefined, hasSubagentOrigin: false }
+    let hasSubagentOrigin = false
     const revisions: Array<readonly [string, string]> = []
     for (const generation of current.generations) {
       signal?.throwIfAborted()
       const path = generation.sourcePath
-      const entry = await lstat(path, { bigint: true })
-      if (!entry.isFile()) {
-        throw new HarnessError(`Session generation "${path}" is not a regular file`, 'SESSION_DELETE_UNSAFE')
-      }
+      const entry = await this.deletionFileIdentity(path)
       const metadata = await this.readGenerationHeader(generation, id, signal)
       // A partial line or compressed frame also returns undefined. Only zero bytes carry no identity.
       if (metadata === undefined && entry.size > 0n) {
         throw new HarnessError(`Session generation header "${path}" cannot be parsed`, 'SESSION_DELETE_UNIDENTIFIED')
       }
+      if (metadata?.header.origin === 'subagent') hasSubagentOrigin = true
       revisions.push([path, fileRevision(entry)])
     }
     await this.checkDeletionDirectory(current)
-    return corpusDigest(revisions)
+    return { revision: corpusDigest(revisions), hasSubagentOrigin }
   }
 
   /**
@@ -1545,10 +1554,11 @@ export class JsonlSessionPersistence extends SessionPersistence {
   /**
    * Read every listed Session's generation header with one stat per generation.
    * @param signal - optional cancellation.
+   * @param forDeletion - require regular files before looking up or reading selected headers.
    * @returns the readable artifacts, and the revision of every generation
    *   (`missing` when it vanished) for {@link corpusDigest}.
    */
-  private async listArtifacts(signal?: AbortSignal): Promise<{
+  private async listArtifacts(signal?: AbortSignal, forDeletion = false): Promise<{
     artifacts: Array<GenerationHeader & { path: string; sourceVersion: number; identity: JsonlPhysicalIdentity }>
     revisions: Array<readonly [string, string]>
   }> {
@@ -1560,7 +1570,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
       signal?.throwIfAborted()
       let identity: JsonlPhysicalIdentity
       try {
-        identity = await stat(selected.sourcePath, { bigint: true })
+        identity = forDeletion
+          ? await this.deletionFileIdentity(selected.sourcePath)
+          : await stat(selected.sourcePath, { bigint: true })
       } catch (error: unknown) {
         signal?.throwIfAborted()
         if (!isENOENT(error)) throw error
