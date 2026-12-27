@@ -14,6 +14,9 @@ const DEFAULT_LOCAL_INSTRUCTION_FILE_CANDIDATES = ['AGENTS.local.md', 'CLAUDE.lo
 const DEFAULT_MAX_SOURCE_BYTES = 1_048_576
 const RESERVED_PATH_SEGMENTS = new Set(['', '.', '..'])
 
+/** When successful file operations may introduce nested workspace instructions. */
+export type NestedOnTouchPolicy = 'always' | 'once' | 'off'
+
 /** User-facing workspace instruction loader configuration. */
 export interface Config {
   /** Directory entries that identify the project root while walking upward from the current working directory. */
@@ -36,14 +39,22 @@ export interface Config {
    * under the same per-directory trimmed-content dedup; empty disables the overlay.
    */
   localInstructionFileCandidates?: string[]
+  /**
+   * Discover nested files on successful reads, writes and edits. `always` allows
+   * discovery after compaction, `once` remembers admitted scopes for this live
+   * session and checkout, and `off` skips discovery. Visible files still reconcile.
+   */
+  nestedOnTouch?: NestedOnTouchPolicy
 }
 
+/** Validate workspace instruction budgets, discovery settings and file-touch policy. */
 export const Config: z<Config> = z.object({
   projectRootMarkers: z.array(z.string()).default([...DEFAULT_PROJECT_ROOT_MARKERS]),
   maxBytes: z.number().required(),
   maxSourceBytes: z.number().step(1).min(1).default(DEFAULT_MAX_SOURCE_BYTES),
   instructionFileCandidates: z.array(z.string()).default([...DEFAULT_INSTRUCTION_FILE_CANDIDATES]),
   localInstructionFileCandidates: z.array(z.string()).default([...DEFAULT_LOCAL_INSTRUCTION_FILE_CANDIDATES]),
+  nestedOnTouch: z.union(['always', 'once', 'off']).default('always'),
 })
 
 /** Normalized instruction discovery configuration. */
@@ -59,6 +70,7 @@ export interface ResolvedDiscoveryConfig {
 export interface ResolvedConfig extends ResolvedDiscoveryConfig {
   maxBytes: number
   maxSourceBytes: number
+  nestedOnTouch: NestedOnTouchPolicy
 }
 
 /**
@@ -101,6 +113,7 @@ export function resolveConfig(config: Config): ResolvedConfig {
     }),
     maxBytes: config.maxBytes,
     maxSourceBytes: config.maxSourceBytes ?? DEFAULT_MAX_SOURCE_BYTES,
+    nestedOnTouch: config.nestedOnTouch ?? 'always',
   }
 }
 

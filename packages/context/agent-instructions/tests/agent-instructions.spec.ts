@@ -3,6 +3,7 @@ import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { chmod, mkdtemp, mkdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { createTestAgent, provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
+import * as nodePath from 'node:path'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -51,6 +52,7 @@ import {
   type InstructionVersionCache,
 } from '../src/state.ts'
 import { resolveConfig } from '../src/config.ts'
+import { inspectProjectInstructions, type ProjectSnapshotRequest } from '../src/snapshot.ts'
 import {
   AGENTS_GLOBAL_DIRECTORY,
   candidateScopeKey,
@@ -1855,6 +1857,13 @@ describe('workspace context request injection', () => {
     await expect(mountAgentInstructionsPlugin(ctx, {} as AgentInstructionsConfig)).rejects.toThrow(/maxBytes/)
   })
 
+  it('defaults to always and rejects unknown nestedOnTouch modes at load', () => {
+    expect(resolveConfig({ maxBytes: 1024 }).nestedOnTouch).toBe('always')
+    expect(AgentInstructions.Config({ maxBytes: 1024 }).nestedOnTouch).toBe('always')
+    const invalid = { maxBytes: 1024, nestedOnTouch: 'sometimes' }
+    expect(() => AgentInstructions.Config(invalid as AgentInstructionsConfig)).toThrow()
+  })
+
   it('mounts without requiring a filesystem provider', async () => {
     const ctx = new Context()
     provideWorkingDirectoryFixture(ctx)
@@ -2600,7 +2609,7 @@ describe('workspace context request injection', () => {
     }
   })
 
-  it('enters the baseline right after the claimed prompt in the first pre-step without queuing another step', async () => {
+  it('enters the baseline before the first prompt on an empty surface without queuing another step', async () => {
     const root = await tempRepo()
     const home = await tempRepo()
     try {
@@ -2626,9 +2635,9 @@ describe('workspace context request injection', () => {
       expect(decision).toMatchObject({ kind: 'enter' })
       if (decision.kind !== 'enter') throw new Error('workspace baseline was rejected')
       expect(decision.messages).toHaveLength(2)
-      expect(decision.messages[0]).toBe(prompt)
-      expect(decision.messages[1]?.source).toMatchObject({ kind: 'agent-instructions', baseline: true })
-      expect(blocksText(decision.messages[1]?.content)).toContain('Instructions from: AGENTS.md')
+      expect(decision.messages[0]?.source).toMatchObject({ kind: 'agent-instructions', baseline: true })
+      expect(blocksText(decision.messages[0]?.content)).toContain('Instructions from: AGENTS.md')
+      expect(decision.messages[1]).toBe(prompt)
       expect(agent.inbox.nextStep).toHaveLength(0)
     } finally {
       vi.unstubAllEnvs()
@@ -5473,7 +5482,7 @@ describe('dynamic nested workspace context injection', () => {
     }
   })
 
-  it('re-arms a nested instruction after compaction removes its context message from the surface', async () => {
+  it.each([undefined, 'always', 'once'] as const)('handles a compacted nested instruction with nestedOnTouch %s', async (policy) => {
     const root = await tempRepo()
     const home = await tempRepo()
     try {
@@ -5483,7 +5492,7 @@ describe('dynamic nested workspace context injection', () => {
       const ctx = new Context()
       provideWorkingDirectoryFixture(ctx)
       pinHarnessHome(home)
-      await mountFileToolsAndAgentInstructions(ctx, { maxBytes: 65536 })
+      await mountFileToolsAndAgentInstructions(ctx, { maxBytes: 65536, ...policy === undefined ? {} : { nestedOnTouch: policy } })
       const agent = await stubAgent(root)
       const first = await executeToolFixture(ctx, {
         signal: testToolSignal,
@@ -5500,6 +5509,8 @@ describe('dynamic nested workspace context injection', () => {
         arguments: { file_path: join('pkg', 'deep', 'file.txt') },
         agent,
       })
+      await syncAgentInstructions(ctx, agent)
+      expect(agent.inbox.nextStep).toEqual([])
 
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: 'compacted summary' }],
@@ -5520,7 +5531,12 @@ describe('dynamic nested workspace context injection', () => {
       expect(first.additionalContexts).toBeUndefined()
       expect(visibleBeforeCompact.additionalContexts).toBeUndefined()
       expect(afterCompact.additionalContexts).toBeUndefined()
-      expect(blocksText(((await syncedAgentInstructions(ctx, agent))).content)).toContain('nested package rule')
+      await syncAgentInstructions(ctx, agent)
+      if (policy === 'once') {
+        expect(agent.inbox.nextStep).toEqual([])
+      } else {
+        expect(blocksText(agent.inbox.nextStep[0]?.content)).toContain('nested package rule')
+      }
     } finally {
       vi.unstubAllEnvs()
       await rm(root, { recursive: true, force: true })
@@ -6364,6 +6380,128 @@ describe('workspace context inbox synchronization', () => {
     value: null,
   }
 
+  it('skips descendant discovery in off mode while loading and reconciling the baseline', async () => {
+    const ctx = new Context()
+    const root = resolve('off-mode-workspace')
+    provideWorkingDirectoryFixture(ctx)
+    try {
+      pinHarnessHome(join(root, '.dsh'))
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      const baseline = join(root, 'AGENTS.md')
+      const nested = join(root, 'pkg/AGENTS.md')
+      fs.entries.set(join(root, '.git'), { type: 'directory' })
+      fs.entries.set(baseline, { type: 'file', content: 'root rule' })
+      fs.entries.set(nested, { type: 'file', content: 'nested rule' })
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536, nestedOnTouch: 'off' })
+      const agent = await stubAgent(root)
+      await appendAdditionalContexts(ctx, agent)
+      expect(blocksText(agent.session.deriveMessages()[0]?.content)).toContain('root rule')
+      for (const name of ['read', 'edit', 'write']) {
+        ctx.emit('tools/result', stubToolExecution({
+          signal: testToolSignal, agent, name, callId: brandString<ToolCallId>(name),
+          arguments: { file_path: join('pkg', 'file.txt') },
+        }), acceptedResult)
+      }
+      await syncAgentInstructions(ctx, agent)
+      expect(agent.inbox.nextStep).toEqual([])
+      expect(fs.readTargets).toEqual([baseline])
+      fs.entries.set(baseline, { type: 'file', content: 'updated root' })
+      expect(blocksText((await syncedAgentInstructions(ctx, agent)).content)).toContain('updated root')
+    } finally {
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('counts only admitted nested files and still reconciles visible edits, removals and new candidates', async () => {
+    const ctx = new Context()
+    const root = resolve('once-workspace')
+    provideWorkingDirectoryFixture(ctx)
+    try {
+      pinHarnessHome(join(root, '.dsh'))
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      const file = join(root, 'pkg/AGENTS.md')
+      fs.entries.set(join(root, '.git'), { type: 'directory' })
+      fs.entries.set(file, { type: 'file', content: 'before admission' })
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536, nestedOnTouch: 'once' })
+      const agent = await stubAgent(root)
+      const touch = (name: string, id: string): void => {
+        ctx.emit('tools/result', stubToolExecution({
+          signal: testToolSignal, agent, name, callId: brandString<ToolCallId>(id),
+          arguments: { file_path: join('pkg', 'file.txt') },
+        }), acceptedResult)
+      }
+      touch('read', 'first')
+      await syncAgentInstructions(ctx, agent)
+      expect(blocksText(claimInbox(agent, 'next-step')[0]?.content)).toContain('before admission')
+      // A discarded claim never became a user/message.
+      touch('read', 'retry')
+      touch('write', 'before-claim')
+      await appendAdditionalContexts(ctx, agent)
+      expect(blocksText(agent.session.deriveMessages()[0]?.content)).toContain('before admission')
+      fs.entries.set(file, { type: 'file', content: 'after admission' })
+      touch('edit', 'edit-visible')
+      const update = await syncedAgentInstructions(ctx, agent)
+      expect(update.source).toMatchObject({ changes: [{ action: 'replace' }] })
+      expect(blocksText(update.content)).toContain('after admission')
+      await appendAdditionalContexts(ctx, agent)
+      fs.entries.delete(file)
+      fs.entries.set(join(root, 'pkg/AGENTS.local.md'), { type: 'file', content: 'new overlay' })
+      const delta = await syncedAgentInstructions(ctx, agent)
+      expect(delta.source).toMatchObject({ changes: [{ action: 'remove' }, { action: 'set' }] })
+      expect(blocksText(delta.content)).toContain('new overlay')
+    } finally {
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('isolates once by Session, host and absolute checkout even for identical relative paths', async () => {
+    const ctx = new Context()
+    const root = resolve('first-checkout')
+    let cwd = root
+    let host: ToolHostTarget | undefined
+    ctx.provide('workingDirectory', { ensure: async () => cwd, host: () => host })
+    try {
+      pinHarnessHome(join(root, '.dsh'))
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      ctx.provide('execHosts', {
+        handle: (id: string) => id,
+        define: () => (_id: string, request: ProjectSnapshotRequest) =>
+          inspectProjectInstructions(request, { files: fs, path: nodePath }),
+      })
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536, nestedOnTouch: 'once' })
+      const agent = await stubAgent(root)
+      const project = async (subject: Agent, id: string): Promise<void> => {
+        fs.entries.set(join(cwd, '.git'), { type: 'directory' })
+        fs.entries.set(join(cwd, 'pkg/AGENTS.md'), { type: 'file', content: id })
+        ctx.emit('tools/result', stubToolExecution({
+          signal: testToolSignal, agent: subject, name: 'read', callId: brandString<ToolCallId>(id),
+          arguments: { file_path: join('pkg', 'file.txt') }, ...host === undefined ? {} : { host },
+        }), acceptedResult)
+        const seq = (await appendAdditionalContexts(ctx, subject))!
+        expect(blocksText(subject.session.deriveMessages().at(-1)?.content)).toContain(id)
+        subject.session.append('user/message', createUserMessage({
+          content: [{ type: 'text', text: 'summary' }], source: checkpointSource(id),
+        }), { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] })
+      }
+      await project(agent, 'first')
+      await project(await stubAgent(root), 'another-session')
+      cwd = resolve('second-checkout')
+      await project(agent, 'another-checkout')
+      host = { id: brandString<ToolHostId>('build'), cwd }
+      await project(agent, 'selected-host')
+      host = { id: brandString<ToolHostId>('test'), cwd }
+      await project(agent, 'another-host')
+    } finally {
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('keeps one reusable desired context when recovery contains an exact duplicate', async () => {
     const root = await tempRepo()
     const home = await tempRepo()
@@ -6471,7 +6609,7 @@ describe('workspace context inbox synchronization', () => {
     }
   })
 
-  it('keeps a completed tool projection when a later pre-step aborts', async () => {
+  it.each([undefined, 'once'] as const)('keeps a completed tool projection when a later pre-step aborts with policy %s', async (policy) => {
     const root = await tempRepo()
     const home = await tempRepo()
     const ctx = new Context()
@@ -6483,7 +6621,7 @@ describe('workspace context inbox synchronization', () => {
       fs.entries.set(join(root, 'a/AGENTS.md'), { type: 'file', content: 'restored A' })
       fs.entries.set(join(root, 'b/AGENTS.md'), { type: 'file', content: 'restored B' })
       pinHarnessHome(home)
-      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536 })
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536, ...policy === undefined ? {} : { nestedOnTouch: policy } })
       const agent = await stubAgent(root)
       const first = stubToolExecution({
         signal: testToolSignal,
@@ -6609,6 +6747,8 @@ describe('workspace context inbox synchronization', () => {
       const agent = await stubAgent(join(root, 'pkg'))
       await syncedAgentInstructions(ctx, agent)
       const claimed = claimInbox(agent, 'next-step')
+      const prompt = createUserMessage({ content: [{ type: 'text', text: 'review the file' }], source: { kind: 'user' } })
+      claimed.push(prompt)
       await write(join(root, 'pkg/AGENTS.md'), 'new claimed rule with more detail')
       const downstream = { kind: 'enter' as const, messages: claimed }
 
@@ -6618,10 +6758,11 @@ describe('workspace context inbox synchronization', () => {
       )
 
       if (decision.kind !== 'enter') throw new Error('offline correction was rejected')
-      expect(decision.messages).toHaveLength(2)
+      expect(decision.messages).toHaveLength(3)
       expect(decision.messages[0]).toBe(claimed[0])
       expect(blocksText(decision.messages[0]?.content)).toContain('old claimed rule')
       expect(blocksText(decision.messages[1]?.content)).toContain('new claimed rule with more detail')
+      expect(decision.messages[2]).toBe(prompt)
       expect(agent.inbox.nextStep).toHaveLength(0)
     } finally {
       vi.unstubAllEnvs()

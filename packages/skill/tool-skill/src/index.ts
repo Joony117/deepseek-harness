@@ -7,12 +7,13 @@
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type {} from '@deepseek-ai/dsh-exec-host-policy'
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
-import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionSeq, type UserMessage } from '@deepseek-ai/dsh-session'
+import { defineTool, ToolArgsError, type ToolExecution, type ToolExecutionResult } from '@deepseek-ai/dsh-tools'
+import { createUserMessage, type ContentBlock, type Message, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import { SessionSeq, type SessionLogOffset, type ToolResultMessage, type UserMessage } from '@deepseek-ai/dsh-session'
 import {
   escapeText,
   isModelInvocable,
@@ -20,13 +21,16 @@ import {
   isUserInvocable,
   renderSkillContent,
   SkillError,
+  type SkillDefinition,
   type SkillInvocationSource,
   type SkillResourceBase,
   type SkillSummary,
   type SkillViewOptions,
 } from '@deepseek-ai/dsh-skill'
 
+/** Plugin name used by the loader. */
 export const name = 'tool-skill'
+/** Services required for catalog discovery and skill loading. */
 export const inject = ['agents', 'tools', 'skills', 'workingDirectory']
 
 const DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH = 500
@@ -78,21 +82,134 @@ export interface Config {
   catalogDescriptionMaxLength?: number
   /** Exact skill names omitted from this tool's catalog, named loads and user invocations. */
   excludedSkills?: string[]
+  /** Shorten repeated direct tool results while the same full skill remains visible. Defaults to false. */
+  dedupeVisibleSkills?: boolean
 }
 
 /** Validate and default the model-facing skill catalog configuration. */
 export const Config: z<Config> = z.object({
   catalogDescriptionMaxLength: z.number().default(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH),
   excludedSkills: z.array(z.string()).default([]),
+  dedupeVisibleSkills: z.boolean().default(false),
 })
 
+const ALREADY_VISIBLE = 'The full instructions for this skill are already visible above.'
+
+type SkillValue = Pick<SkillDefinition, 'name' | 'provider' | 'resourceBase' | 'content'>
+
+/** A call ID alone identifies neither the tool nor the requested skill. */
+function visibleCall(messages: readonly Message[], callId: ToolCallId, name: string) {
+  let call: Message['id'] | undefined
+  let result: ToolResultMessage | undefined
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      for (const block of message.content) {
+        if (block.type !== 'tool-call' || block.id !== callId) continue
+        if (call !== undefined || block.name !== 'skill' || !isDeepStrictEqual(JSON.parse(block.arguments), { name })) return
+        call = message.id
+      }
+    } else if (message.role === 'tool' && message.toolCallId === callId) {
+      if (call === undefined || result !== undefined || message.source.callId !== callId || message.isError !== false) return
+      result = message
+    }
+  }
+  if (call !== undefined) return { call, result }
+}
+
+/** Only the current plugin instance can attest to the lookup behind a projected result. */
+class VisibleSkillLoads {
+  private readonly executing = new WeakMap<ToolExecution, {
+    value: SkillValue; lookup: SkillLookup; skills: SkillSummary[]; skill: SkillDefinition
+  }>()
+  private readonly full = new WeakMap<Agent, Map<string, { call: Message['id']; callId: ToolCallId; identity: string }>>()
+  private readonly pending = new WeakMap<Agent, { from: SessionLogOffset; notices: Map<ToolCallId, ToolResultMessage> }>()
+
+  record(exec: ToolExecution, lookup: SkillLookup, skills: SkillSummary[], skill: SkillDefinition, value: SkillValue): void {
+    const { agent } = exec
+    if (agent === undefined || exec.toolStep?.agent !== agent || exec.parent !== undefined || exec.rootCallId !== exec.callId) return
+    this.executing.set(exec, { value, lookup, skills, skill })
+  }
+
+  finalize(exec: ToolExecution, result: ToolExecutionResult): ContentBlock[] | undefined {
+    const load = this.executing.get(exec)
+    this.executing.delete(exec)
+    const { agent, callId } = exec
+    if (load === undefined || agent === undefined || result.isError || exec.signal.aborted) return
+    const { value, lookup, skills, skill } = load
+    if (!isDeepStrictEqual(result.value, value)
+      || !isDeepStrictEqual(result.content, [{ type: 'text', text: renderSkillContent(value) }])) return
+    const messages = agent.session.deriveMessages()
+    const current = visibleCall(messages, callId, value.name)
+    if (current === undefined || current.result !== undefined) return
+    const identity = JSON.stringify([
+      lookup.host, lookup.cwd, lookup.hostIsOnlyMachine, lookup.switchable,
+      skill.provider, skill.source, skill.path, skill.resourceBase, skill.invocation,
+      createHash('sha256').update(value.content).digest('hex'),
+    ])
+    // Keep at most one call per currently listed name in this Agent's scope.
+    let calls = this.full.get(agent)
+    if (calls === undefined) {
+      calls = new Map()
+      this.full.set(agent, calls)
+    } else {
+      const names = new Set(skills.map(entry => entry.name))
+      for (const name of calls.keys()) if (!names.has(name)) calls.delete(name)
+    }
+    const prior = calls.get(value.name)
+    if (prior?.identity === identity) {
+      const previous = visibleCall(messages, prior.callId, value.name)
+      if (previous?.call === prior.call && previous.result !== undefined
+        && isDeepStrictEqual(previous.result.content, result.content)) {
+        let batch = this.pending.get(agent)
+        if (batch === undefined) {
+          batch = { from: agent.session.seq, notices: new Map() }
+          this.pending.set(agent, batch)
+        }
+        batch.notices.set(callId, previous.result)
+        return [{ type: 'text', text: ALREADY_VISIBLE }]
+      }
+    }
+    calls.set(value.name, { call: current.call, callId, identity })
+    return undefined
+  }
+
+  /** Compaction between result settlement and the next step can leave a notice without its full body. */
+  async reconcile(agent: Agent, signal: AbortSignal): Promise<void> {
+    const batch = this.pending.get(agent)
+    if (batch === undefined) return
+    const { session } = agent
+    const visible = new Set(session.deriveMessages())
+    for (const [id, original] of batch.notices) {
+      if (visible.has(original)) batch.notices.delete(id)
+    }
+    if (batch.notices.size > 0) {
+      const events = await session.readEvents(batch.from)
+      signal.throwIfAborted()
+      for (const event of events) {
+        if (event.type !== 'tool/result' || event.surfaceOp !== 'append' || !session.surface.nodes.includes(event.seq)) continue
+        const message = event.data.message
+        const original = batch.notices.get(message.toolCallId)
+        if (original === undefined || message.isError !== false || session.deriveEventMessage(event) !== message
+          || !isDeepStrictEqual(message.content, [{ type: 'text', text: ALREADY_VISIBLE }])) continue
+        session.append('tool/result', {
+          ...event.data, message: { ...message, content: original.content },
+        }, {
+          surfaceOp: { op: 'replace', startSeq: event.seq, endSeq: event.seq }, sourceEventSeqs: [event.seq],
+        })
+      }
+    }
+    this.pending.delete(agent)
+  }
+}
+
 /**
- * Register the model-facing skill loader and its visibility-matched
- * durable session catalog. The catalog is emitted only when the calling agent
- * resolves this plugin's exact tool registration; a restriction or scoped
- * same-name shadow therefore removes both the schema and its call guidance.
+ * Register the loader, explicit invocations and durable catalog. Agents in
+ * this scope retain catalog guidance when they restrict or shadow the tool.
+ * @param ctx - plugin context that owns registrations and live lookup state.
+ * @param config - catalog, exclusion and duplicate-result settings.
  */
 export function apply(ctx: Context, config: Config = {}): void {
+  const visibleLoads = config.dedupeVisibleSkills === true ? new VisibleSkillLoads() : undefined
   const catalogDescriptionMaxLength = config.catalogDescriptionMaxLength ?? DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH
   assertPositiveInteger('catalogDescriptionMaxLength', catalogDescriptionMaxLength, 3)
 
@@ -184,8 +301,9 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!isSkillName(args.name)) {
         throw new ToolArgsError([`invalid skill name "${args.name}"`])
       }
-      const lookup = exec.agent === undefined ? { signal: exec.signal, switchable: false } : await lookupFor(exec.agent, exec.signal)
-      const summary = (await ctx.skills.list(lookup)).find(skill => skill.name === args.name && usable(lookup, skill))
+      const lookup: SkillLookup = exec.agent === undefined ? { signal: exec.signal, switchable: false } : await lookupFor(exec.agent, exec.signal)
+      const skills = await ctx.skills.list(lookup)
+      const summary = skills.find(skill => skill.name === args.name && usable(lookup, skill))
       if (!summary || excludedSkills.has(args.name)) {
         throw new SkillError(`skill "${args.name}" is unknown or no longer available`, 'SKILL_NOT_FOUND')
       }
@@ -199,11 +317,21 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!isModelInvocable(skill)) {
         throw new SkillError(`skill "${args.name}" is not available for model invocation`, 'SKILL_NOT_MODEL_INVOCABLE')
       }
-      return {
+      const value = {
         name: skill.name,
         provider: skill.provider,
         ...located(skill.resourceBase, lookup),
         content: skill.content,
+      }
+      if (exec.definition === skillTool) visibleLoads?.record(exec, lookup, skills, skill, value)
+      return value
+    },
+    finalizeContent(exec, result) {
+      try {
+        return visibleLoads?.finalize(exec, result)
+      } catch (_error: unknown) {
+        // Unreadable history or ambiguous arguments leave the policy's result intact.
+        return undefined
       }
     },
     presentCall(args) {
@@ -216,11 +344,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   // the model. Register before the catalog listener so the returning waterfall appends the requested
   // instructions after the catalog. Leave unknown tokens untouched.
   ctx.on('agent/pre-step', async (
-    { agent, messages, signal },
+    { agent, messages, signal, step },
     next,
   ): Promise<PreStepDecision> => {
     const decision = await next()
-    if (decision.kind === 'reject') return decision
+    if (decision.kind === 'reject' || (step === 1 && messages.length > 0 && decision.messages.length === 0)) return decision
     const names = invokedSkillNames(messages).filter(name => !excludedSkills.has(name))
     if (names.length === 0) return decision
     signal.throwIfAborted()
@@ -248,12 +376,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   // tool's registration scope: every Agent under it receives the catalog, including one whose
   // scope restricts or shadows the tool.
   ctx.on('agent/pre-step', async (
-    { agent, signal },
+    { agent, messages, signal, step },
     next,
   ): Promise<PreStepDecision> => {
     const decision = await next()
-    if (decision.kind === 'reject') return decision
+    if (decision.kind === 'reject' || (step === 1 && messages.length > 0 && decision.messages.length === 0)) return decision
     signal.throwIfAborted()
+    if (visibleLoads !== undefined) await visibleLoads.reconcile(agent, signal)
     const lookup = await lookupFor(agent, signal)
     const snapshot = await ctx.skills.snapshot(lookup)
     signal.throwIfAborted()
@@ -277,12 +406,12 @@ export function apply(ctx: Context, config: Config = {}): void {
     const catalog = history.published
       ? renderCatalogUpdate(entries, incomplete)
       : renderCatalogMessage(entries, incomplete)
-    return {
-      ...decision,
-      messages: existing === undefined
-        ? [...decision.messages, catalog]
-        : decision.messages.map(message => message.id === existing.message.id ? catalog : message),
+    if (existing !== undefined) {
+      const replaced = decision.messages.map(message => message.id === existing.message.id ? catalog : message)
+      return { ...decision, messages: replaced }
     }
+    const at = agent.session.surface.nodes.length === 0 ? 0 : decision.messages.length
+    return { ...decision, messages: decision.messages.toSpliced(at, 0, catalog) }
   })
 }
 

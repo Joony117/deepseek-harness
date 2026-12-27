@@ -49,6 +49,7 @@ import {
 } from './snapshot.ts'
 
 export { Config, name }
+export type { NestedOnTouchPolicy } from './config.ts'
 /** Services required by workspace instruction projection. */
 export const inject = ['agents', 'workingDirectory']
 export {
@@ -86,7 +87,14 @@ interface BaselinePreparation {
   readonly identity: string
   /** Handle of the execution host whose checkout the load read; undefined for this machine's. */
   readonly host: string | undefined
+  readonly cwd: string
+  readonly projectRoot: string
   readonly excludedScopes: ReadonlySet<string>
+  /** Only `once` tracks proposed messages separately from their durable admission. */
+  readonly nested?: {
+    readonly admitted: Set<string>
+    readonly proposed: Map<UserMessage['id'], ReadonlySet<string>>
+  }
 }
 
 function expectedRelativeRoot(
@@ -175,6 +183,11 @@ function filePathFromExecution(exec: ToolExecution): string | undefined {
   return filePath.length > 0 ? filePath : undefined
 }
 
+/**
+ * Register baseline reconciliation and projection of successful file touches.
+ * @param ctx - plugin context that owns the listeners and live session state.
+ * @param config - instruction discovery, byte budgets and nested file policy.
+ */
 export function apply(ctx: Context, config: Config): void {
   const resolved: ResolvedConfig = resolveConfig(config)
   const instructionVersions: InstructionVersionCache = new WeakMap()
@@ -232,9 +245,10 @@ export function apply(ctx: Context, config: Config): void {
     // The project chain follows the checkout the Session's tool calls target; user-global files come from ctx.fs and,
     // while that execution host is the agent's only machine, also from its home directory.
     const host = ctx.workingDirectory.host(agent.session)
-    // A preparation and the cached file versions describe one host's files, so neither outlives a host switch.
+    const cwd = host === undefined ? await ctx.workingDirectory.ensure(agent, signal) : host.cwd
+    // The portable baseline identity can match in two different checkouts.
     let prepared = baselinePreparations.get(agent.session)
-    if (prepared?.host !== host?.id) {
+    if (prepared !== undefined && (prepared.host !== host?.id || prepared.cwd !== cwd)) {
       baselinePreparations.delete(agent.session)
       prepared = undefined
     }
@@ -246,8 +260,9 @@ export function apply(ctx: Context, config: Config): void {
     if (execHostPolicy !== undefined && canSwitchHosts === true) {
       hosts = { userGlobal: execHostPolicy.localAlias, project: host?.id ?? execHostPolicy.localAlias }
     }
-    const touchedPaths = touches.filter(touch => inCheckout(touch, host)).map(touch => touch.path)
-    const cwd = host === undefined ? await ctx.workingDirectory.ensure(agent, signal) : host.cwd
+    const touchedPaths = resolved.nestedOnTouch === 'off'
+      ? []
+      : touches.filter(touch => inCheckout(touch, host)).map(touch => touch.path)
     const request = buildSnapshotRequest(
       agent,
       resolved,
@@ -283,10 +298,25 @@ export function apply(ctx: Context, config: Config): void {
       }
     }
     const projectRoot = snapshot.projectRoot
+    if (prepared !== undefined && prepared.projectRoot !== projectRoot) {
+      baselinePreparations.delete(agent.session)
+      instructionVersions.delete(agent.session)
+      prepared = undefined
+    }
     const projectFileSystem = snapshotFileSystem(snapshot)
     const userGlobalFileSystem = host === undefined ? snapshotFileSystem(snapshot, fileSystem) : fileSystem
     const identity = workspaceBaselineIdentity(resolved, cwd, projectRoot)
     if (touchedPaths.length === 0 && pending.length > 0 && prepared?.identity === identity) return pending[0]
+    let nested = prepared?.nested
+    if (resolved.nestedOnTouch === 'once') {
+      nested ??= { admitted: new Set(), proposed: new Map() }
+      // A cancelled proposal or a replaced inbox entry may never commit.
+      for (const id of nested.proposed.keys()) {
+        if (!claimed.some(message => message.id === id) && !pending.some(message => message.id === id)) {
+          nested.proposed.delete(id)
+        }
+      }
+    }
     const visibleBaseline = visibleBaselineSource(agent, authorityMessages)
     const baselinePresent = visibleBaseline !== undefined
     const keepVisibleBaseline = visibleBaseline?.baselineIdentity === identity
@@ -331,7 +361,10 @@ export function apply(ctx: Context, config: Config): void {
         }
       }
       excludedBaselineScopes = excludedScopes
-      nextPreparation = { identity, host: host?.id, excludedScopes }
+      nextPreparation = {
+        identity, host: host?.id, cwd, projectRoot, excludedScopes,
+        ...nested === undefined ? {} : { nested },
+      }
       let versionStates = instructionVersions.get(agent.session)
       if (versionStates === undefined && baseline.versions.size > 0) {
         versionStates = new Map()
@@ -376,6 +409,7 @@ export function apply(ctx: Context, config: Config): void {
         scopeMessages: pending,
         includeBaselineScopes: keepVisibleBaseline,
         ...keepVisibleBaseline ? { excludedBaselineScopes } : {},
+        ...nested === undefined ? {} : { suppressedNestedScopes: nested.admitted },
         touchedPaths,
         projectRoot,
         hosts,
@@ -393,7 +427,7 @@ export function apply(ctx: Context, config: Config): void {
     }
     if (nextPreparation !== undefined) baselinePreparations.set(agent.session, nextPreparation)
     if (content.length === 0) return undefined
-    return createUserMessage({
+    const message = createUserMessage({
       content,
       source: {
         kind: 'agent-instructions',
@@ -403,6 +437,10 @@ export function apply(ctx: Context, config: Config): void {
         changes,
       },
     })
+    if (update?.nestedScopes !== undefined && update.nestedScopes.size > 0) {
+      nested?.proposed.set(message.id, update.nestedScopes)
+    }
+    return message
   }
 
   const syncInbox = (agent: Agent, claimed: readonly UserMessage[], desired: UserMessage | undefined): void => {
@@ -481,6 +519,16 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   ctx.on('session/event', (session, event) => {
+    if (event.type === 'user/message' && event.surfaceOp === 'append' && event.data.source.kind === 'agent-instructions') {
+      const nested = baselinePreparations.get(session)?.nested
+      const scopes = nested?.proposed.get(event.data.id)
+      if (nested === undefined || scopes === undefined) return
+      nested.proposed.delete(event.data.id)
+      for (const change of event.data.source.changes) {
+        if (change.action !== 'remove' && scopes.has(change.scope)) nested.admitted.add(change.scope)
+      }
+      return
+    }
     if (event.type !== 'step/end') return
     const pending = stepTouches.get(session)
     if (pending === undefined) return
@@ -509,14 +557,17 @@ export function apply(ctx: Context, config: Config): void {
     if (desired === undefined || decision.messages.some(message => sameContextPayload(message, desired))) {
       return decision
     }
-    // Fold the context right after the claimed batch, so the direct prompt
-    // precedes it and the driver-appended runtime context follows it.
-    const lastClaimedIndex = decision.messages.findLastIndex(message => messages.includes(message))
-    const entered = decision.messages.toSpliced(lastClaimedIndex + 1, 0, desired)
+    // Fresh instructions precede the prompt but must follow any claimed
+    // instructions they correct. Later updates follow the claimed batch.
+    const fresh = agent.session.surface.nodes.length === 0
+    const at = decision.messages.findLastIndex(message => messages.includes(message)
+      && (!fresh || isAgentInstructionsMessage(message))) + 1
+    const entered = decision.messages.toSpliced(at, 0, desired)
     return { ...decision, messages: entered }
   })
 
   ctx.on('tools/result', (exec: ToolExecution, result: ToolExecutionResult) => {
+    if (resolved.nestedOnTouch === 'off') return
     const touches = executionTouches.get(exec.token) ?? []
     executionTouches.delete(exec.token)
     if (!result.isError && exec.agent !== undefined && !exec.signal.aborted) {

@@ -56,6 +56,7 @@ export interface Config {
   maxSourceBytes?: number
   instructionFileCandidates?: string[]
   localInstructionFileCandidates?: string[]
+  nestedOnTouch?: 'always' | 'once' | 'off'
 }
 ```
 
@@ -66,6 +67,9 @@ export interface Config {
 | `projectRootMarkers` | `['.git']` | 标记项目根目录的目录名 |
 | `instructionFileCandidates` | `['AGENTS.md', 'CLAUDE.md']` | 每个项目目录中加载的基础文件名 |
 | `localInstructionFileCandidates` | `['AGENTS.local.md', 'CLAUDE.local.md']` | 在基础文件之后加载的本地 overlay 文件名 |
+| `nestedOnTouch` | `'always'` | 控制成功调用 `read`、`write` 或 `edit` 后是否发现嵌套目录中的指令文件 |
+
+`always` 允许后续文件操作重新引入因压缩而移除的指令。`once` 在指令消息提交后记住嵌套目录和候选文件名的组合。待处理或已取消的提案不计入记录。新建 Session 实例、重新加载插件或切换执行宿主、工作目录或项目根目录都会重置记录。`off` 跳过由文件操作触发的发现。所有模式都会加载基线，并核对可见或已领取的指令文件的变更和移除。
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-agent-instructions)是每个受支持字段及其 JSDoc 的穷尽式真源。
 
@@ -103,7 +107,7 @@ export interface Config {
 
 ### 主要流程
 
-在会话第一次符合条件的 `agent/pre-step`，插件组合基线并把它折入进入步骤的批次、紧随已领取的消息之后。成功的第一方 `read`、`write`、`edit` 调用贡献的 touch 会沿父级执行 token 逐层上浮；当外层步骤进入持久历史后，一次投影会把可见会话状态与 inbox 对账，并排入新增、替换或移除。路径与 digest 都未变的内容绝不重复注入。发现跟随结构化文件系统活动，而非 shell 导航，因为每次本地 shell 调用都启动新进程，解析任意 shell 语法不是可靠的文件系统 seam。
+会话的可见历史为空时，`agent/pre-step` 将基线放在提示之前。更正消息紧随它所取代的已领取指令。可见历史非空时，更新放在已领取的批次之后。启用发现时，成功的文件操作会沿父级执行 token 逐层上报。外层步骤提交后，插件将可见指令与 inbox 核对，并将新增、替换或移除消息加入队列。未变化的可见文件无需重复发送。shell 目录切换不会触发发现。
 
 ### 不变式
 

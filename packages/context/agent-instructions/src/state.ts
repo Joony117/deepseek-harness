@@ -40,6 +40,7 @@ import {
   type InstructionHosts,
 } from './render.ts'
 
+/** Plugin name used by the loader and instruction messages. */
 export const name = 'agent-instructions'
 
 /** Durable producer, file, and reconciliation facts for one workspace context. */
@@ -86,6 +87,8 @@ export interface InstructionVersionUpdate {
 export interface ReconciledInstructionContext {
   context: UserMessage
   versionUpdates: InstructionVersionUpdate[]
+  /** In once mode, non-baseline scopes whose file content survived the rendering budget. */
+  nestedScopes?: ReadonlySet<string>
 }
 
 function agentInstructionsHook(text: string, changes: AgentInstructionChange[]): UserMessage {
@@ -274,6 +277,8 @@ export async function reconcileInstructionContext(
     touchedPaths: readonly string[]
     includeBaselineScopes: boolean
     excludedBaselineScopes?: ReadonlySet<string>
+    /** Previously admitted nested files in this checkout, including ones compacted away. */
+    suppressedNestedScopes?: ReadonlySet<string>
     projectRoot?: string
     /** Host names that instruction headings give; undefined gives none. */
     hosts?: InstructionHosts | undefined
@@ -321,6 +326,14 @@ export async function reconcileInstructionContext(
   }
   for (const touchedPath of options.touchedPaths) {
     for (const dir of descendantDirsBetween(cwd, touchedPath)) addProjectScopes(scopes, dir)
+  }
+  // Visible and claimed instructions still need updates and removal notices.
+  if (options.suppressedNestedScopes !== undefined) {
+    for (const scope of scopes) {
+      if (!baselineScopes.has(scope) && !effective.has(scope) && options.suppressedNestedScopes.has(scope)) {
+        scopes.delete(scope)
+      }
+    }
   }
 
   const versions = versionStatesFor(session, versionCache)
@@ -486,5 +499,10 @@ export async function reconcileInstructionContext(
   return {
     context: agentInstructionsHook(rendered.text, rendered.changes),
     versionUpdates: retainedInstructionVersionUpdates(versionUpdates, rendered.changes),
+    ...resolved.nestedOnTouch === 'once' ? {
+      nestedScopes: new Set(rendered.changes
+        .filter(change => change.action !== 'remove' && !baselineScopes.has(change.scope))
+        .map(change => change.scope)),
+    } : {},
   }
 }

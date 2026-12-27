@@ -35,7 +35,7 @@ skill 发现、目录更新与显式 skill 调用均使用 Session 的当前工�
 
 ### 挂载与配置
 
-与 skill 注册表和至少一个提供方一起加载该插件。唯一配置项限制目录中渲染的规范化描述长度。
+与 skill 注册表和至少一个提供方一起加载该插件。
 
 ```yaml
 - name: '@deepseek-ai/dsh-skill'
@@ -47,6 +47,7 @@ skill 发现、目录更新与显式 skill 调用均使用 Session 的当前工�
 |---|---|---|
 | `catalogDescriptionMaxLength` | `500` | 会话目录中渲染的规范化描述最大长度；最小为 3 |
 | `excludedSkills` | `[]` | 此工具按确切名称排除的 Skill，对会话目录、按名加载和用户的 `/name` 调用均生效 |
+| `dedupeVisibleSkills` | `false` | 当相同的完整结果仍然可见时，缩短模型再次直接调用工具所看到的结果 |
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-tool-skill)是每个受支持字段的穷尽式真源。
 
@@ -59,7 +60,7 @@ skill 发现、目录更新与显式 skill 调用均使用 Session 的当前工�
 
 ### 可观察的成功与失败
 
-加载列出的 skill 会返回其完整指令；无论加载来自工具还是用户的显式调用，模型看到的都是同一种规范形态。无效名称会报告 `Error: invalid arguments: invalid skill name "<name>"`，未知名称会报告该 skill 未知或已不可用，被禁用模型调用的 skill 会报告其不可用于模型调用。如果从未发布过目录，并且发现完整且不存在模型可调用 skill，则会整体省略目录；目录发布后，删除全部 skill 会改为追加空目录来停用旧名称。限制 `skill` 工具或注册了自己的 `skill` 的作用域，仍会收到本插件的目录。
+默认情况下，工具和用户的显式调用都会返回完整指令。无效名称会报告 `Error: invalid arguments: invalid skill name "<name>"`，未知名称会报告该 skill 未知或已不可用，被禁用模型调用的 skill 会报告其不可用于模型调用。如果从未发布过目录，并且发现完整且不存在模型可调用 skill，则会整体省略目录。目录发布后，删除全部 skill 会追加空目录来停用旧名称。限制 `skill` 工具或注册了自己的 `skill` 的作用域，仍会收到本插件的目录。
 
 -----
 
@@ -154,7 +155,7 @@ A user may also invoke a skill directly; its <skill_content> block then appears 
 
 #### KV Cache 影响
 
-初始持久目录追加在现有可重用前缀之后。动态变更作为该目录之后的仅追加历史，因此较早的可重用 token 保持不变，每条新追加的目录和后续轮次都会形成新的后缀。新建或恢复的实例如果 digest 发生变化，可能会从新追加的目录位置起影响缓存重用。
+会话的可见历史为空时，初始目录位于提示之前。已有历史时，新目录追加到该批次之后。已为本步骤提议的目录会原位更新。显式 `/name` 调用的指令位于提示和目录之后。
 
 ### 工具 schema
 
@@ -175,6 +176,8 @@ A user may also invoke a skill directly; its <skill_content> block then appears 
 #### 模型看到什么
 
 成功调用使用下方结果模板，以及提供方管理的资源指引、目录资源指引、URL 资源指引或不透明资源指引。模型可以切换宿主时，目录资源指引的第一行以 `on host "<host>"` 结尾，结果值的 `resourceBase.host` 保存该宿主名称。
+
+启用 `dedupeVisibleSkills: true` 后，模型再次直接调用工具时可能收到“The full instructions for this skill are already visible above.”。插件会核对当前会话中的先前调用和完整结果，包括 skill 名称、提供方、检出目录和资源基址。插件仍会加载 skill、检查权限并返回完整的结构化值。正文发生变化、先前的结果被裁剪或插件重新实例化时，工具会返回完整结果。显式 `/name` 调用和程序内调用仍会得到完整指令。
 
 ##### Skill 结果模板
 
@@ -224,7 +227,7 @@ Load referenced resources only as needed.
 
 #### KV Cache 影响
 
-仅追加；新可见内容位于可重用请求前缀之后，不会使现有 KV Cache 条目失效。
+工具结果通常追加到历史中。如果压缩在下一次预步骤检查前移除了所引用的正文，插件会在原位置将仍然可见的提示替换成完整结果。
 
 ### 工具错误
 

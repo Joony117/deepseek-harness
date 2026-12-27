@@ -14,6 +14,7 @@ import type {
   AgentOptions,
   AgentSetup,
   AgentStartRequest,
+  PreStepDecision,
   SessionStartSource,
   ModelSelectionProjectionState,
 } from '@deepseek-ai/dsh-agent'
@@ -386,6 +387,18 @@ export class AgentLoop extends Service {
           detachAgent = loopCtx.agents.enter(agent)
           await loopCtx.agents.announce(agent, source, abort.signal)
           assertLive()
+          // Run inside the context providers so each sees the driver's proposed
+          // position. Leave a rewritten batch and all inherited history alone.
+          agent.ctx.on('agent/pre-step', async ({ agent: subject, messages }, next): Promise<PreStepDecision> => {
+            const fresh = subject === agent && session.surface.nodes.length === 0
+            const decision = await next()
+            if (!fresh || decision.kind === 'reject' || messages.length === 0
+              || decision.messages.length !== messages.length + 1) return decision
+            const snapshot = decision.messages.at(-1)
+            if (snapshot?.source.kind !== 'runtime-context' || snapshot.source.form !== 'snapshot'
+              || !messages.every((message, index) => decision.messages[index] === message)) return decision
+            return { ...decision, messages: [snapshot, ...messages] }
+          })
           ready = true
           callerSignal?.removeEventListener('abort', onCallerAbort)
           return { agent, dispose }

@@ -35,7 +35,7 @@ Use it when agents should discover and load skills during a session. Skip it whe
 
 ### Mount and configure
 
-Load the plugin together with the skill registry and at least one provider. The only configuration caps the normalized description length rendered in the catalog.
+Load the plugin together with the skill registry and at least one provider.
 
 ```yaml
 - name: '@deepseek-ai/dsh-skill'
@@ -47,6 +47,7 @@ Load the plugin together with the skill registry and at least one provider. The 
 |---|---|---|
 | `catalogDescriptionMaxLength` | `500` | Maximum normalized description length rendered in the session catalog; minimum 3 |
 | `excludedSkills` | `[]` | Exact skill names this tool omits from the session catalog, named loads and user `/name` invocations |
+| `dedupeVisibleSkills` | `false` | Shorten a repeated direct model call when its full, identical result is still visible |
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-tool-skill) is the exhaustive source for every accepted field.
 
@@ -59,7 +60,7 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 
 ### Observable success and failures
 
-Loading a listed skill returns its full instructions; the model sees one canonical shape whether the load came from the tool or from a user's explicit invocation. An invalid name reports `Error: invalid arguments: invalid skill name "<name>"`, an unknown name reports the skill is unknown or no longer available, and a skill disabled for model invocation reports it is not available for model invocation. The catalog is omitted entirely when no catalog was ever published and discovery is complete with no model-invocable skills; after a catalog has been published, removing every skill instead appends an empty catalog that retires older names. A scope that restricts the `skill` tool, or registers its own `skill`, still receives this plugin's catalog.
+By default, both the tool and a user's explicit invocation return the full instructions. An invalid name reports `Error: invalid arguments: invalid skill name "<name>"`, an unknown name reports the skill is unknown or no longer available, and a skill disabled for model invocation reports it is not available for model invocation. The catalog is omitted entirely when no catalog was ever published and discovery is complete with no model-invocable skills. After publication, removing every skill appends an empty catalog that retires older names. A scope that restricts the `skill` tool, or registers its own `skill`, still receives this plugin's catalog.
 
 -----
 
@@ -154,7 +155,7 @@ Repeated input cost scales with skill count and `catalogDescriptionMaxLength`; n
 
 #### KV Cache effect
 
-The initial durable catalog is appended after the existing reusable prefix. Dynamic changes are append-only history after that catalog, so earlier reusable tokens stay intact while each newly appended catalog and later turns form a new suffix. A new or resumed instance with a changed digest may affect cache reuse from the newly appended catalog position.
+On an empty conversation surface the initial catalog precedes the prompts. With existing history a new catalog follows the batch. A catalog already proposed for the step is updated in place. Explicit `/name` instructions follow the prompts and the catalog.
 
 ### Tool schema
 
@@ -175,6 +176,8 @@ Prefix-stable while the tool definition and visibility are unchanged. Shadowing,
 #### What the model sees
 
 A successful call uses the result template and the provider-managed, directory, URL, or opaque resource guidance below. While the model can switch hosts, the first line of the directory guidance ends with `on host "<host>"`, and the result value's `resourceBase.host` holds that host name.
+
+With `dedupeVisibleSkills: true`, a repeated direct model call can return “The full instructions for this skill are already visible above.” The plugin checks the earlier call and complete result in the current conversation, including the skill name, provider, checkout and resource base. It still loads the skill, checks permissions and returns the full structured value. A changed body, a pruned result or a new plugin instance requires a full result. Explicit `/name` invocations and calls inside programs keep their full instructions.
 
 ##### Skill result template
 
@@ -224,7 +227,7 @@ Loaded instructions are data-dependent tool-result tokens, resent on later steps
 
 #### KV Cache effect
 
-Append-only; newly visible content follows the reusable request prefix and does not invalidate existing KV-cache entries.
+Tool results normally append to history. If compaction removes the referenced body before the next pre-step, the plugin replaces the still-visible notice with the full result at the same position.
 
 ### Tool errors
 

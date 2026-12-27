@@ -56,6 +56,7 @@ export interface Config {
   maxSourceBytes?: number
   instructionFileCandidates?: string[]
   localInstructionFileCandidates?: string[]
+  nestedOnTouch?: 'always' | 'once' | 'off'
 }
 ```
 
@@ -66,6 +67,9 @@ export interface Config {
 | `projectRootMarkers` | `['.git']` | Directory names that mark the project root |
 | `instructionFileCandidates` | `['AGENTS.md', 'CLAUDE.md']` | Base file names loaded in each project directory |
 | `localInstructionFileCandidates` | `['AGENTS.local.md', 'CLAUDE.local.md']` | Local overlay file names loaded after the base files |
+| `nestedOnTouch` | `'always'` | Controls discovery of nested files after successful `read`, `write` and `edit` calls |
+
+`always` allows a later touch to restore instructions removed by compaction. `once` remembers each nested directory and candidate filename after its instruction message commits. A pending or cancelled proposal does not count. The record resets on a new Session instance, plugin reload or change of execution host, working directory or project root. `off` skips discovery from file touches. All modes load the baseline and reconcile changes and removals for visible or claimed files.
 
 The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-agent-instructions) is the exhaustive source for every accepted field and its JSDoc.
 
@@ -103,7 +107,7 @@ The plugin is built on one principle: workspace instructions are durable convers
 
 ### Main flow
 
-At the first eligible `agent/pre-step` of a session, the plugin composes the baseline and folds it into the entering batch right after the claimed messages. Successful first-party `read`, `write`, and `edit` calls contribute touches that bubble up through parent execution tokens; once the enclosing step is durable, a projection reconciles the visible session state against the inbox and queues additions, replacements, or removals. An unchanged path with an unchanged digest is never injected again. Discovery follows structured filesystem activity rather than shell navigation, because each local shell call starts a fresh process and parsing arbitrary shell syntax is not a reliable filesystem seam.
+On an empty conversation surface, `agent/pre-step` places the baseline before the prompt. A correction follows any claimed instructions it supersedes. On a nonempty surface, updates follow the claimed batch. When discovery is enabled, successful file touches propagate through parent execution tokens. Once the enclosing step commits, the plugin reconciles visible instructions with the inbox and queues additions, replacements or removals. Unchanged visible files need no repeated message. Shell navigation does not trigger discovery.
 
 ### Invariants
 

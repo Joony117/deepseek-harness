@@ -89,12 +89,12 @@ it('continues the parent through default Messages after a reasoning-bearing cont
       stopReason: 'completed', senderSessionId: started.childId,
     })
     const noticeWithContext = [
-      ...closingContent,
       {
         type: 'text',
         text: '<system-reminder>\nThe following information describes your current session:\n\n'
           + `Current working directory: ${JSON.stringify(process.cwd())}.\n</system-reminder>`,
       },
+      ...closingContent,
     ]
     expect(requests[1]?.body).toMatchObject({ messages: [{ role: 'user', content: noticeWithContext }] })
 

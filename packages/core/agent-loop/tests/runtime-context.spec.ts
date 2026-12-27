@@ -6,7 +6,10 @@ import { type SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
 import { RuntimeContextProjection } from '../src/runtime-context.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import {
+  createLiveSession, MemorySessionDataService, mountAgentLoopTestDependencies, mountAgentLoopTestHarness,
+} from '@deepseek-ai/dsh-agent-loop-testkit'
+import { MockAdapter, textResponse } from './mock-adapter.ts'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface MessageSourceMap {
@@ -37,6 +40,76 @@ function contextMessage(text: string, contributions?: readonly ContextSnapshotSe
     source: contributions === undefined ? { kind: SOURCE } : { kind: SOURCE, form: 'snapshot', sections: contributions },
   })
 }
+
+describe('runtime context admission', () => {
+  async function loop() {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await mountAgentLoopTestDependencies(ctx)
+    const driver = await mountAgentLoopTestHarness(ctx)
+    const adapter = new MockAdapter(Array.from({ length: 4 }, () => textResponse('done')))
+    ctx.llm.registerAdapter(['mock'], adapter)
+    const create = (id: string) => driver.create(brandString<SessionId>(id), { provider: 'mock', model: 'mock' })
+    return { ctx, create, adapter }
+  }
+
+  function prompt(text: string) {
+    return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+  }
+
+  it('commits the same leading snapshot for distinct prompts and appends only changed facts later', async () => {
+    const { ctx, create, adapter } = await loop()
+    let fact = 'retained'
+    ctx.systemPrompt.context({ name: 'fact', order: 0, text: () => fact })
+    const first = await create('first')
+    const second = await create('second')
+    for (const agent of [first, second]) {
+      agent.followup(prompt(agent.id))
+      await agent.whenIdle()
+      const users = adapter.requests.at(-1)?.messages.filter(message => message.role === 'user')
+      expect(users).toEqual(agent.session.deriveMessages().filter(message => message.role === 'user'))
+      const events = await agent.session.readEvents()
+      expect(events.flatMap(event => event.type === 'user/message' ? [event.data] : [])).toEqual(users)
+      expect(users?.map(message => message.source?.kind)).toEqual([SOURCE, 'user'])
+      expect(users?.map(message => message.content)).toEqual([
+        [{ type: 'text', text: INITIAL }], [{ type: 'text', text: agent.id }],
+      ])
+    }
+    first.followup(prompt('unchanged'))
+    await first.whenIdle()
+    fact = 'next'
+    first.followup(prompt('changed'))
+    await first.whenIdle()
+    const users = adapter.requests[3]?.messages.filter(message => message.role === 'user')
+    expect(users?.map(message => message.source?.kind)).toEqual([SOURCE, 'user', 'user', 'user', SOURCE])
+    expect(users?.at(-1)?.content).toEqual([{ type: 'text', text: UPDATED }])
+    expect(first.session.deriveMessages().filter(message => message.role === 'user')).toEqual(users)
+  })
+
+  it('keeps tail placement on inherited history and respects an explicit pre-step rewrite', async () => {
+    const { ctx, create, adapter } = await loop()
+    ctx.systemPrompt.context({ name: 'fact', order: 0, text: () => 'retained' })
+    const seeded = await create('inherited')
+    seeded.session.append('user/message', prompt('inherited'), { surfaceOp: 'append' })
+    seeded.followup(prompt('follow-up'))
+    await seeded.whenIdle()
+    expect(adapter.requests[0]?.messages.filter(message => message.role === 'user')
+      .map(message => message.source?.kind)).toEqual(['user', 'user', SOURCE])
+
+    const fresh = await create('rewritten')
+    const replacement = prompt('replaced')
+    fresh.ctx.on('agent/pre-step', async (_input, next) => {
+      const decision = await next()
+      if (decision.kind === 'reject') return decision
+      return { ...decision, messages: [replacement, ...decision.messages.slice(1)] }
+    })
+    fresh.followup(prompt('original'))
+    await fresh.whenIdle()
+    const users = adapter.requests[1]?.messages.filter(message => message.role === 'user')
+    expect(users?.map(message => message.source?.kind)).toEqual(['user', SOURCE])
+    expect(users?.[0]).toEqual(replacement)
+  })
+})
 
 describe('RuntimeContextProjection', () => {
   it('restores the latest visible owned snapshot and ignores other sessions', async () => {

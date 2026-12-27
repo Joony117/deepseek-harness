@@ -1,14 +1,15 @@
 import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished } from 'vitest'
 import { createUnpublishedSession, MemorySessionDataService, unsupportedModel, provideWorkingDirectoryFixture, unsupportedInbox } from '@deepseek-ai/dsh-agent-loop-testkit'
+import assert from 'node:assert/strict'
 import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import { createUserMessage, type ToolCallId, type Message } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, type ToolCallId, type Message } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed, MessageSource } from '@deepseek-ai/dsh-llm'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import {
@@ -17,6 +18,7 @@ import {
 import type { Session } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 import AgentRegistry, { agentEvents, type Agent, type PreStepDecision } from '@deepseek-ai/dsh-agent'
 import SkillRegistry, { type SkillSummary } from '@deepseek-ai/dsh-skill'
@@ -144,7 +146,7 @@ function sessionAgent(session: Session, id = 'tool-skill-agent'): Agent {
   return agent
 }
 
-function openMessageTurn(session: Session, turn = 1): void {
+function openMessageTurn(session: Agent['session'], turn = 1): void {
   session.append('turn/start', { turn })
   session.append('user/message', createUserMessage({
     content: [{ type: 'text', text: `turn ${turn}` }],
@@ -515,13 +517,7 @@ describe('dsh-tool-skill', () => {
 
     expect(prefix).toEqual([
       {
-        id: expect.any(String) as unknown,
-        role: 'user',
-        content: [{ type: 'text', text: 'later contribution' }],
-        source: { kind: 'later-contribution' },
-      },
-      {
-        id: expect.any(String) as unknown,
+        id: expect.any(String) as Message['id'],
         role: 'user',
         source: {
           kind: 'skill-catalog',
@@ -550,8 +546,14 @@ describe('dsh-tool-skill', () => {
           ].join('\n'),
         }],
       },
+      {
+        id: expect.any(String) as Message['id'],
+        role: 'user',
+        content: [{ type: 'text', text: 'later contribution' }],
+        source: { kind: 'later-contribution' },
+      },
     ])
-    const rendered = JSON.stringify(prefix[1])
+    const rendered = JSON.stringify(prefix[0])
     expect(rendered).not.toContain('whenToUse')
     expect(rendered).not.toContain('secret-source')
     expect(rendered).not.toContain('/secret/path')
@@ -1336,6 +1338,134 @@ describe('dsh-tool-skill', () => {
   })
 })
 
+describe('repeated direct skill loads', () => {
+  const notice = [{ type: 'text', text: 'The full instructions for this skill are already visible above.' }]
+
+  async function fixture(config: toolSkill.Config = { dedupeVisibleSkills: true }) {
+    const home = await tempDir('visible-skill')
+    let host: string | undefined
+    const ctx = await setup(home, config, () => host === undefined ? undefined : { id: host, cwd: home })
+    onTestFinished(() => ctx.fiber.dispose())
+    const agent = await agentForCwd(ctx, home)
+    const { session } = agent
+    openMessageTurn(session)
+    const install = (content: string, provider = 'example') => ctx.skills.register({
+      name: 'demo', description: 'Example', source: 'runtime', provider, content,
+      resourceBase: { kind: 'url', url: 'https://skills.example.test/demo' },
+    })
+    const remove = install('First body.')
+    let step = 0
+    const run = async (...ids: string[]) => {
+      const calls = ids.map(id => ({
+        type: 'tool-call' as const, name: 'skill', id: brandString<ToolCallId>(id), arguments: '{"name":"demo"}',
+      }))
+      const log = { turn: 1, step: ++step }
+      session.append('assistant/message', {
+        ...log, stream: [], message: createAssistantMessage({ content: calls, source: { provider: 'mock', model: 'mock' } }),
+      }, { surfaceOp: 'append' })
+      const batch = await ctx.tools.execute({
+        calls, log, signal: testToolSignal, agent, toolStep: ToolStep.capture(ctx.tools, agent),
+      })
+      return batch.results.map(outcome => outcome.result)
+    }
+    const compactFirst = async () => {
+      const first = (await session.readEvents()).find(event => event.type === 'tool/result')
+      assert(first !== undefined, 'missing first tool result')
+      session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'summary' }], source: checkpointSource('first-skill'),
+      }), { surfaceOp: { op: 'replace', startSeq: first.seq, endSeq: first.seq }, sourceEventSeqs: [first.seq] })
+    }
+    return { ctx, agent, session, run, install, remove, compactFirst, switchHost: (id: string) => { host = id } }
+  }
+
+  it('returns both complete bodies by default', async () => {
+    const { run } = await fixture({})
+    const [first, second] = await run('first', 'again')
+    expect(JSON.stringify(first?.content)).toContain('First body.')
+    expect(second).toEqual(first)
+  })
+
+  it('shortens only settled, visible repeats while retaining the structured value and both call IDs', async () => {
+    const { ctx, agent, session, run, compactFirst } = await fixture()
+    const observed: string[] = []
+    ctx.on('tools/result', (_exec, result) => { observed.push(JSON.stringify(result.content)) })
+    const [first, second] = await run('first', 'again')
+    expect(first?.isError).toBe(false)
+    expect(second).toEqual({ ...first, content: notice })
+    expect(second?.value).toMatchObject({ name: 'demo', content: 'First body.' })
+    expect(observed).toEqual([JSON.stringify(first?.content), JSON.stringify(notice)])
+    expect(session.deriveMessages().flatMap(message => message.role === 'tool' ? [message.toolCallId] : []))
+      .toEqual(['first', 'again'])
+    await fireStep(ctx, agent, 1, 2)
+    await compactFirst()
+    const [reload] = await run('reload')
+    expect(reload).toEqual(first)
+  })
+
+  it('restores the notice as a full result if pre-step compaction removed its reference', async () => {
+    const { ctx, agent, session, run, compactFirst } = await fixture()
+    const [first] = await run('first')
+    const [again] = await run('again')
+    expect(again?.content).toEqual(notice)
+    await compactFirst()
+    await fireStep(ctx, agent, 1, 3)
+    expect(session.deriveMessages().filter(message => message.role === 'tool')).toMatchObject([
+      { toolCallId: 'again', content: first?.content, isError: false },
+    ])
+  })
+
+  it('rechecks body, provider and selected host even when their rendered resource hints match', async () => {
+    const { run, install, remove, switchHost } = await fixture()
+    await run('first')
+    remove()
+    const uninstall = install('Changed body.')
+    const [edited] = await run('edited')
+    expect(JSON.stringify(edited?.content)).toContain('Changed body.')
+    uninstall()
+    install('Changed body.', 'other')
+    const [changed] = await run('changed-provider')
+    expect(changed?.content).toEqual(edited?.content)
+    expect(changed?.value).toMatchObject({ provider: 'other' })
+    switchHost('build')
+    const [remote] = await run('changed-host')
+    expect(remote?.content).toEqual(edited?.content)
+    const [repeat] = await run('same-host')
+    expect(repeat?.content).toEqual(notice)
+  })
+
+  it('keeps complete results outside a model step and when a call ID is ambiguous', async () => {
+    const { ctx, agent, run } = await fixture()
+    const [first] = await run('first')
+    const standalone = await executeToolFixture(ctx, {
+      signal: testToolSignal, callId: brandString<ToolCallId>('standalone'), name: 'skill', arguments: { name: 'demo' }, agent,
+    })
+    expect(standalone.content).toEqual(first?.content)
+    const [ambiguous] = await run('first')
+    expect(ambiguous).toEqual(first)
+  })
+
+  it('ignores failures and user invocations and preserves edits made by policy', async () => {
+    const { ctx, agent, session, run } = await fixture()
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.callId === 'blocked') return { kind: 'block' as const, feedback: [{ type: 'text' as const, text: 'blocked' }] }
+      if (exec.callId === 'short') return { kind: 'accept' as const, content: [{ type: 'text' as const, text: 'short' }] }
+      return next()
+    })
+    const [blocked] = await run('blocked')
+    expect(blocked?.isError).toBe(true)
+    const gesture = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '/demo' }] })
+    const invoked = await proposeStep(ctx, agent, [gesture])
+    assert(invoked.kind === 'enter', 'expected skill invocation')
+    for (const message of invoked.messages) session.append('user/message', message, { surfaceOp: 'append' })
+    const [first, shortened] = await run('first-success', 'short')
+    expect(JSON.stringify(first?.content)).toContain('First body.')
+    expect(shortened?.content).toEqual([{ type: 'text', text: 'short' }])
+    const explicit = await proposeStep(ctx, agent, [gesture])
+    assert(explicit.kind === 'enter', 'expected repeated invocation')
+    expect(explicit.messages.at(-1)?.content).toEqual(first?.content)
+  })
+})
+
 describe('user-explicit invocation injection', () => {
   async function writePolicySkill(root: string, name: string, description: string, policy: string, body: string): Promise<void> {
     const dir = join(root, name)
@@ -1364,10 +1494,15 @@ describe('user-explicit invocation injection', () => {
     for (const name of ['visible', 'hidden']) {
       ctx.skills.register({ name, description: name, source: 'runtime', content: name })
     }
-    const decision = await proposeStep(ctx, await agentForCwd(ctx, home), [gesture('/hidden /visible')])
+    const agent = await agentForCwd(ctx, home)
+    const decision = await proposeStep(ctx, agent, [gesture('/hidden /visible')])
     if (decision.kind !== 'enter') throw new Error('expected enter')
     expect(decision.messages.flatMap(({ source }) => source.kind === 'skill-invocation' ? [source.name] : [])).toEqual(['visible'])
     expect(decision.messages.flatMap(({ source }) => source.kind === 'skill-catalog' ? source.entries.map(entry => entry.name) : [])).toEqual(['visible'])
+    const excluded = await executeToolFixture(ctx, {
+      signal: testToolSignal, callId: brandString<ToolCallId>('excluded'), name: 'skill', arguments: { name: 'hidden' }, agent,
+    })
+    expect(excluded.error?.info?.code).toBe('SKILL_NOT_FOUND')
   })
 
   it('rejects invalid excluded skill names at startup', async () => {
@@ -1381,12 +1516,9 @@ describe('user-explicit invocation injection', () => {
     const second = gesture('plain follow-up prose')
     const decision = await proposeStep(ctx, agent, [first, second])
     if (decision.kind !== 'enter') throw new Error('expected enter')
-    const kinds = decision.messages.map(message => (message.source as { kind: string }).kind)
-    // Background injections (the catalog here) sit between the claimed batch
-    // and the invoked body: the material the model must act on comes last.
-    expect(kinds.slice(0, 2)).toEqual(['user', 'user'])
-    expect(kinds.at(-1)).toBe('skill-invocation')
-    expect(kinds.indexOf('skill-catalog')).toBeLessThan(kinds.indexOf('skill-invocation'))
+    expect(decision.messages.map(message => message.source.kind)).toEqual([
+      'skill-catalog', 'user', 'user', 'skill-invocation',
+    ])
     const injection = decision.messages.at(-1)!
     expect(injection.source).toMatchObject({ kind: 'skill-invocation', name: 'hidden-demo', form: 'instructions' })
     const block = injection.content[0]
@@ -1455,16 +1587,19 @@ describe('user-explicit invocation injection', () => {
     expect(injections).toHaveLength(1)
   })
 
-  it('passes a downstream reject through both pre-step listeners untouched', async () => {
-    const { ctx, agent } = await invokeHarness()
-    const signal = new AbortController().signal
-    const decision = await agentEvents(ctx, agent).waterfall(
-      'agent/pre-step',
-      { modelSelection: { provider: 'mock', model: 'mock' }, messages: [gesture('/hidden-demo blocked step')], turn: 1, step: 1, signal },
-      () => Promise.resolve({ kind: 'reject' as const }),
-    )
-    expect(decision).toEqual({ kind: 'reject' })
-  })
+  it.each([{ kind: 'reject' }, { kind: 'enter', messages: [] }] satisfies PreStepDecision[])(
+    'preserves a downstream $kind decision without adding a catalog or gesture to a blocked first batch',
+    async (downstream) => {
+      const { ctx, agent } = await invokeHarness()
+      const signal = new AbortController().signal
+      const decision = await agentEvents(ctx, agent).waterfall(
+        'agent/pre-step',
+        { modelSelection: { provider: 'mock', model: 'mock' }, messages: [gesture('/hidden-demo blocked step')], turn: 1, step: 1, signal },
+        () => Promise.resolve(downstream),
+      )
+      expect(decision).toBe(downstream)
+    },
+  )
 
   it('scans only text blocks of a user message', async () => {
     const { ctx, agent } = await invokeHarness()
