@@ -47,6 +47,7 @@
 .iconButton:focus-visible,
 .headerActionList button:focus-visible,
 .searchButton:focus-visible,
+.bulkButton:focus-visible,
 .clearButton:focus-visible {
   outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -2px;
@@ -309,6 +310,57 @@
   .clearButton:hover {
     background: var(--dsw-alias-interactive-bg-hover);
   }
+}
+
+/* The existing section header owns the height, padding and scroll position. */
+.bulkBar {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.bulkButton:disabled,
+.bulkBar .clearButton:disabled {
+  cursor: default;
+  color: var(--dsw-alias-label-dimmed);
+}
+
+.bulkCount {
+  flex: 1;
+  min-width: 3em;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.bulkButton {
+  flex: none;
+  border: none;
+  border-radius: var(--dsw-radius-sm);
+  padding: 4px 8px;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .bulkButton:enabled:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.bulkDeleteButton {
+  color: var(--dsw-alias-state-error-primary);
 }
 
 /* Rail variant (own .rail class from the wide owner prop — the region never
@@ -673,6 +725,14 @@
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-state-error-primary);
+}
+
+.deleteTargets {
+  margin: 0;
+  padding-inline-start: 18px;
+  max-height: 25vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 
 .deleteAction:not(:disabled) {

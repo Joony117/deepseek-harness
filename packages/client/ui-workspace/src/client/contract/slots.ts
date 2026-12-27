@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type { EmptyWorkspaceOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionSearchFrame, SessionSearchStreamRequest } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionDeleteRefusal } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
 import type {
   EnvironmentResource, EnvironmentView, SessionActivity, WorkspaceId, WorkspaceView,
@@ -381,6 +382,14 @@ export type WorkspaceBrowserInjected = {
   unarchiveSession: (sessionId: SessionId) => Promise<void>
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>
+  /** Archive in order, reporting running Sessions separately from other failures. */
+  archiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
+  /** Restore in order and report failures together. */
+  unarchiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
+  /** Whether the connected Session service implements deletion. */
+  canDelete: boolean
+  /** Recheck one confirmed target. Only the Host removal event removes its row. */
+  deleteSession: SessionDeleteConfirmInjected['deleteSession']
 }
 
 /** The browser's declared viewing store handle, shared with the row actions that write view state. */
@@ -423,6 +432,12 @@ export type RowToast =
    * a report can be searched by it — and any other failure's own message.
    */
   | { kind: 'createFailed'; message: string }
+  /** Some sessions in a bulk archive were still running and were skipped. */
+  | { kind: 'bulkArchiveSkipped'; count: number }
+  /** Some sessions in a bulk archive failed for a reason other than running work. */
+  | { kind: 'bulkArchiveFailed'; count: number }
+  /** Some sessions in a bulk unarchive failed. */
+  | { kind: 'bulkUnarchiveFailed'; count: number }
 
 /** The notice on display; `seq` keys remounts so a repeated notice restarts its hold. */
 export type RowToastState = RowToast & { seq: number }
@@ -501,6 +516,45 @@ export interface SessionArchiveConfirmInjected {
   stopAndArchiveSession: (sessionId: SessionId) => Promise<void>
 }
 
+/** Delete action share: the row only raises the request; the dialog entry confirms it. */
+export interface DeleteSessionInjected {
+  /** Check current list membership, capability and the target's deletion grant. */
+  canDeleteSession: (sessionId: SessionId) => boolean
+  /** Ask for confirmation with the row's current title. */
+  requestSessionDelete: (sessionId: SessionId, displayTitle: string) => void
+}
+
+/** One pending request, independent of changes to the main Session. */
+export interface SessionDeleteConfirmRequest {
+  /** Session to delete. */
+  sessionId: SessionId
+  /** The row's display title, named in the dialog. */
+  displayTitle: string
+}
+
+/**
+ * Why one delete did not durably remove the Session. A refusal is an answer,
+ * not a fault, so it resolves; the surviving row stays listed.
+ */
+export interface SessionDeleteFailure {
+  /** Host refusal code, or `unsupported` for a backend without deletion. Absent for a transport/backend failure. */
+  reason?: SessionDeleteRefusal | 'unsupported'
+  /** Diagnostic text; shown when no reason code is present. */
+  message: string
+}
+
+/** Confirmation and submission of one pending deletion. */
+export interface SessionDeleteConfirmInjected {
+  hooks: {
+    /** The delete asked for, until the dialog consumes or cancels it. */
+    deleteRequest: HostObservable<SessionDeleteConfirmRequest | null>
+  }
+  /** Settle only the request the dialog displayed. */
+  settleSessionDelete: (request: SessionDeleteConfirmRequest) => void
+  /** Resolve without a failure only after the Host confirms durable absence. */
+  deleteSession: (sessionId: SessionId) => Promise<SessionDeleteFailure | undefined>
+}
+
 /** Fork action share. */
 export interface ForkSessionInjected {
   /** Fork a Session at its last completed turn; the child arrives through the Host list. */
@@ -572,6 +626,13 @@ export type SessionArchiveConfirmProps =
   & PropsLocale<'workspace'>
   & Omit<SessionArchiveConfirmInjected, 'hooks'>
   & PropsHooks<SessionArchiveConfirmInjected['hooks']>
+
+/** Props of the delete dialog entry in `shell.overlay`. */
+export type SessionDeleteConfirmProps =
+  PropsRuntime<'shell.overlay'>
+  & PropsLocale<'workspace'>
+  & Omit<SessionDeleteConfirmInjected, 'hooks'>
+  & PropsHooks<SessionDeleteConfirmInjected['hooks']>
 
 /** Props of the existing overlay's keyed notice dispatcher. */
 export type RowToastProps =

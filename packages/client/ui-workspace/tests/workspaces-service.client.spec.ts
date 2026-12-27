@@ -182,6 +182,7 @@ class FakeSessions implements ISessions {
   declare readonly scope: ISessions['scope']
   declare readonly scopeOf: ISessions['scopeOf']
   declare readonly sessionOf: ISessions['sessionOf']
+  declare readonly delete?: NonNullable<ISessions['delete']>
 
   constructor(initial: SessionListState) {
     this.list = new MutableSource(initial)

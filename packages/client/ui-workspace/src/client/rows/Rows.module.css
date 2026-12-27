@@ -367,6 +367,17 @@
   background-color: var(--dsw-alias-interactive-bg-hover);
 }
 
+.sessionRow.multiSelected {
+  background-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent);
+  box-shadow: inset 2px 0 0 var(--dsw-alias-state-business-primary);
+}
+
+@media (hover: hover) {
+  .sessionRow.multiSelected:hover {
+    background-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 20%, transparent);
+  }
+}
+
 /* Session drag insert marker: a leading chevron and 2px rule between rows,
    absolutely positioned so it neither resembles a row border nor changes layout. */
 .sessionRow.dropBefore,

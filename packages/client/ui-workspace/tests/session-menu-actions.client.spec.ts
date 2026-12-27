@@ -23,6 +23,7 @@ function bench() {
     items: [], pinnedSessionIds: [], archivedSessionIds: [], state: 'idle', phase: 'ready', error: null,
   })
   ctx.provide('workspaces', { list } as never)
+  ctx.provide('sessions', { list: createSnapshotStore({}) } as never)
   const status = provideSessionStatus(ctx)
   const permissions = new Map<string, ReturnType<typeof createSnapshotStore<boolean>>>()
   const access = (action: string) => {
@@ -32,6 +33,7 @@ function bench() {
   }
   ctx.provide('remoteAccess', { source: (_kind: string, _id: string, action: string) => access(action) } as never)
   const actions = { pinSession: vi.fn(), unpinSession: vi.fn(), archiveSession: vi.fn(), unarchiveSession: vi.fn(),
+    requestSessionDelete: vi.fn(), canDeleteSession: () => access('session/delete').getSnapshot(),
     forkSession: vi.fn(), requestSessionRename: vi.fn(), copySessionId: vi.fn(async () => {}), markSession: vi.fn() }
   const fiber = ctx.plugin({ apply: (plugin: Context) => { registerSessionMenus(plugin, actions) } })
   const target = { kind: 'session' as const, value: { sessionId: brandString<SessionId>('background'), displayTitle: 'Background' } }
@@ -51,8 +53,10 @@ it('preserves built-in order, groups, icons, command identities, and captured ac
     ['session.read-state/mark', 'Mark as unread', true, 'session.toggleRead', undefined, undefined],
     ['session.fork/fork', 'Fork session', true, 'session.fork', undefined, undefined],
     ['session.id/copy', 'Copy Session ID', true, undefined, true, undefined],
+    ['session.delete/delete', 'Delete session', true, undefined, undefined, undefined],
     ['session.archive/archive', 'Archive session', true, 'session.archive', true, true],
   ])
+  expect(views.find(item => item.id === 'session.delete/delete')?.danger).toBe(true)
   menu.dispose()
   for (const id of views.map(item => item.id)) b.open().select(id)
   expect(b.actions.pinSession).toHaveBeenCalledWith('background')
@@ -60,6 +64,7 @@ it('preserves built-in order, groups, icons, command identities, and captured ac
   expect(b.actions.markSession).toHaveBeenCalledWith('background', true)
   expect(b.actions.forkSession).toHaveBeenCalledWith('background')
   expect(b.actions.copySessionId).toHaveBeenCalledWith('background')
+  expect(b.actions.requestSessionDelete).toHaveBeenCalledWith('background', 'Background')
   expect(b.actions.archiveSession).toHaveBeenCalledWith('background')
   const unpin = b.open()
   b.list.set({ ...b.list.getSnapshot(), pinnedSessionIds: [b.target.value.sessionId] })
@@ -82,10 +87,13 @@ it('reacts to permission and locale updates, prevents withdrawn actions, and dis
   const menu = b.open()
   b.access('session/rename').set(false)
   b.access('session/fork').set(false)
+  b.access('session/delete').set(false)
   b.access('workspace/archiveSession').set(false)
   b.access('workspace/pinSession').set(false)
   b.access('sessionStatus/mark').set(false)
   expect(menu.source.getSnapshot().map(item => item.id)).toEqual(['session.id/copy'])
+  menu.select('session.delete/delete')
+  expect(b.actions.requestSessionDelete).not.toHaveBeenCalled()
   menu.select('session.rename/rename')
   expect(b.actions.requestSessionRename).not.toHaveBeenCalled()
   b.locale.setLocale('zh')

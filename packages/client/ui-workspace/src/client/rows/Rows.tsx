@@ -413,6 +413,13 @@ export function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
   )
 }
 
+/** Keyboard and pointer modifiers for selecting Session rows. */
+export type RowClickModifiers = Pick<MouseEvent, 'shiftKey' | 'ctrlKey' | 'metaKey'>
+
+function selectionGesture(event: RowClickModifiers): boolean {
+  return event.ctrlKey || event.metaKey || event.shiftKey
+}
+
 /**
  * One top-level 32px session row: leading 16px cell (status dot, or the
  * leading seat while the row's primary state is idle), title, relative time or
@@ -423,6 +430,8 @@ export function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
  * The row accepts Tab focus and opens with unmodified Enter or Space; descendant controls
  * handle their own activation without opening the row.
  * @param props.node - derived session node.
+ * @param props.multiSelected - batch membership, absent outside a batch.
+ * @param props.onSelectionClick - toggle or extend a range without opening a Session.
  * @param props.currentId - selected session id (row highlight).
  * @param props.now - epoch ms for relative-time formatting.
  * @param props.onOpen - open a session by id.
@@ -442,7 +451,7 @@ export function SessionHoverContent({ node, cwd, now, renderSlot, t }: {
  */
 export function SessionNodeItem({
   node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuOpener,
-  useContextMenu, onReveal, drag, home, useSessionAccess, t,
+  useContextMenu, onReveal, drag, home, useSessionAccess, t, multiSelected, onSelectionClick,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
   renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
@@ -450,6 +459,8 @@ export function SessionNodeItem({
   node: SessionNode
   currentId: string | undefined
   now: number
+  multiSelected?: boolean | undefined
+  onSelectionClick?: ((id: SessionNode['id'], modifiers: RowClickModifiers) => void) | undefined
   onOpen: (id: SessionNode['id']) => void
   /** Open the rename dialog from a title double-click (id + current title); see the function JSDoc for the press precondition. */
   onRenameRequest: (id: SessionNode['id'], currentTitle: string) => void
@@ -499,6 +510,10 @@ export function SessionNodeItem({
     onReveal(node)
   }, [node, onReveal])
   const armRename = useCallback((e: MouseEvent<HTMLSpanElement>): void => {
+    if (selectionGesture(e) || e.altKey || e.button !== 0) {
+      disarmRename()
+      return
+    }
     if (e.detail !== 1) return
     renameArmed.current = true
     // One shared function and options: repeated presses add one listener.
@@ -508,26 +523,49 @@ export function SessionNodeItem({
     e.stopPropagation()
     if (!renameArmed.current) return
     renameArmed.current = false
+    if (selectionGesture(e) || e.altKey) return
     onRenameRequest(node.id, row.title)
   }, [node.id, onRenameRequest, row.title])
+  const select = row.blank ? undefined : onSelectionClick
+  const selectRow = ({ shiftKey, ctrlKey, metaKey }: RowClickModifiers): void => {
+    select?.(node.id, { shiftKey, ctrlKey, metaKey })
+  }
   const ownRow = (
     <div
       ref={rowRef}
       data-row-key={`session:${node.id}`}
       className={clsx(
         css.sessionRow, selected && css.selected, menuOpen && css.menuOpen,
-        row.archived && css.archived,
+        row.archived && css.archived, multiSelected && css.multiSelected,
         drag?.marker === 'before' && css.dropBefore, drag?.marker === 'after' && css.dropAfter,
       )}
       role="treeitem"
-      aria-selected={selected}
+      aria-selected={multiSelected ?? selected}
+      aria-current={selected ? 'page' : undefined}
       aria-description={row.archived ? t('toast.archivedNotOpenable') : undefined}
       tabIndex={0}
 
-      onClick={() => { onOpen(node.id) }}
+      onMouseDown={(event) => {
+        if (select === undefined || event.button !== 0 || event.altKey || !selectionGesture(event)) return
+        event.preventDefault()
+        event.currentTarget.focus({ preventScroll: true })
+      }}
+      onClick={(event) => {
+        if (event.button !== 0 || event.defaultPrevented) return
+        if (select !== undefined && !event.altKey && selectionGesture(event)) {
+          event.preventDefault()
+          selectRow(event)
+        } else onOpen(node.id)
+      }}
       {...getTriggerProps(row.blank ? undefined : { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } }, { onKeyDown: (event) => {
         if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
-        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+        if (event.altKey || event.nativeEvent.isComposing || event.defaultPrevented) return
+        if (selectionGesture(event)) {
+          if (event.key !== ' ' || select === undefined) return
+          event.preventDefault()
+          if (!event.repeat) selectRow(event)
+          return
+        }
         event.preventDefault()
         onOpen(node.id)
       } }, menuOpener)}
@@ -598,7 +636,7 @@ export function SessionNodeItem({
           row.action entry act without also opening the row, so an entry's
           button needs no propagation handling of its own. */}
       {!row.blank && (
-        <span className={css.rowActions} onClick={(e) => { e.stopPropagation() }}>
+        <span className={css.rowActions} onMouseDown={(e) => { e.stopPropagation() }} onClick={(e) => { e.stopPropagation() }}>
           {renderFactorySlot('contextMenu.button', {
             target: { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } },
             label: t('actions.session.aria', { name: title }),

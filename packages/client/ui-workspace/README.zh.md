@@ -11,11 +11,13 @@ kind: "package-reference"
 
 ## 概述
 
-本包让用户浏览分组或扁平的 Session 列表、为新 Session 选择 Workspace，并通过添加、编辑（名称和目录）、重排序、搜索、fork、归档和删除 Workspace 来管理 Workspace 与 Session。客户端插件通过 slot 列表扩展 Session 行菜单及其悬停按钮。待处理交互显示为警告点，subagent 与 side 来源的 Session 保持隐藏。处于空闲状态且未归档、其 Session 有活动定时任务的 Session 行会显示时钟标记，其悬浮卡片会列出这些任务。规范化后仍有差异的路径会保留为独立 Workspace。添加 Workspace 或目录需要组合目录选择器。
+本包让用户浏览分组或扁平的 Session 列表、为新 Session 选择 Workspace，并通过添加、编辑（名称和目录）、重排序、搜索、fork、归档、确认删除 Session 和移除 Workspace 来管理 Workspace 与 Session。客户端插件通过 slot 列表扩展 Session 行菜单及其悬停按钮。待处理交互显示为警告点，subagent 与 side 来源的 Session 保持隐藏。处于空闲状态且未归档、其 Session 有活动定时任务的 Session 行会显示时钟标记，其悬浮卡片会列出这些任务。规范化后仍有差异的路径会保留为独立 Workspace。添加 Workspace 或目录需要组合目录选择器。
 
 ## 目录
 
 - [使用本包](#use-this-package)
+  - [会话多选](#session-multiselect)
+  - [清空对话命令（`/clear`）](#clear-command)
 - [理解实现](#understand-the-implementation)
 - [进一步探索](#further-exploration)
 - [模型体验](#model-experience)
@@ -82,6 +84,8 @@ Host 不监视目录，所以由对话框去问。可以调用 `workspace/checkR
 
 Session 行内的 Rename 操作打开一个以该行显示标题预填的对话框；确认未修改的标题是有意允许的——这正是把当前自动标题钉住、不再被重新生成覆盖的手势。双击标题也会打开 Rename；对于未归档 Session，先发生的点击会打开其对话。当浏览器或桌面外壳不把激活未聚焦窗口的那次点击传递给页面时，下一次点击不会打开 Rename。Rename 使用临时 `workspaceOperation` reference，并等待首次历史打开。行内 Fork 正常读取普通冷历史。Host 报告源会话需要迁移时，应用级 Toast 提供打开该会话的操作；该操作仅导航，不重试 fork。成功的 fork 在源会话最后一个已完成轮次处创建分支，通过 Session Controller 递增继承的持久化标题，不 retain 子会话、不打开其历史，也不改变选择。Workspace 行内的 Delete 操作会打开确认框，说明保留边界；成功后该分组被移除，其 Session 则留在 Ungrouped 下。内置菜单使用结构化贡献，参见 [Session 行动作](#session-row-actions)。
 
+若客户端支持删除会话且有该会话的 `session/delete` 权限，行菜单会显示“删除会话”。确认框会列出会话名称，提交时会再次检查权限。删除会永久移除会话记录，无法撤销。只有收到 Host 的 `api-session/removed` 事件后，该行才会消失。若想保留恢复的机会，请使用归档。
+
 对静止的 Session，Archive 不经确认对话框直接提交，并保留 Session 的记账位置。仍有工作在跑的 Session 是唯一会先询问的情形：Host 拒绝普通归档并列出这些工作，侧栏随即打开"停止并归档"对话框，按族列出——进行中的回合、运行中的子代理、后台任务、定时提醒，各带名称——并写明恢复路径；确认后请 Host 按停止按钮同样的方式停止这些工作，归档集合持久化后即完成归档，停止在后台收敛；取消则让 Session 继续运行并保持可见。视图选项以一组显式三选一控制显隐：隐藏已归档（默认项）隐藏已归档 Session，全部对话（显示已归档）将其纳入列表，仅显示已归档则隐藏普通 Session，并丢弃没有归档 Session 的 Workspace；树形分组下，被丢弃 Workspace 的子级挂到最近一个仍显示的祖先下。可见的归档行置灰，并提供无障碍说明，告知取消归档后才能打开；Rename、Fork 与取消归档仍然可用。归档成功后的提示提供"撤销"动作，并在归档行仍被隐藏时附带"筛选已归档会话"动作，后者直接把筛选切到全部对话（显示已归档）；停止并归档显示同样的提示但措辞不同，撤销只恢复 Session，不会让被停止的工作继续。取消归档移除归档标记，但不恢复置顶，也不改变保存的位置。列表为空时显示居中的"图标在上、文字在下"占位；仅显示已归档视图用自己的文案（暂无已归档会话），并附"查看其他会话"文字按钮，点击把筛选切回隐藏已归档。
 
 会话更新时间使用 tertiary 文本色，包括已归档行。标题宽于所在行时，静止状态以省略号裁切。把指针停在行上，标题会滚动到远端——例如 fork 递增后的标题——并在揭示时不显示省略号；指针离开后标题回到开头。
@@ -89,6 +93,22 @@ Session 行内的 Rename 操作打开一个以该行显示标题预填的对话�
 快捷键速查提供新建会话、搜索会话、添加工作区、重命名会话、分叉会话、归档会话和切换已读/未读。桌面默认使用平台的主修饰键，搜索为 Mod+K；Windows 和 macOS Web 使用[快捷键服务的平台默认值](../shortcuts/README.zh.md)；Linux Web 在用户配置前不绑定这些命令。按钮提示和会话行菜单显示当前有效绑定。点击菜单项操作该行，按快捷键操作主会话。Desktop 和 Windows/macOS Web 的重命名均使用 Mod+Alt+G，将 Mod+Shift+R 留给浏览器刷新。导航抽屉允许这些命令，其他对话框遵循命令的模态限制。重命名要求主区域正在显示非空会话，且没有其他模态对话框遮挡；切换到其他主面板后，后台保留的会话不可作为重命名目标。其他 Windows 和 macOS Desktop 绑定也可从终端输入区域和模态对话框中执行；其他环境遵循命令的区域和模态限制。搜索和重命名的打开请求归本包管理，输入草稿保留在浏览器中。目录选择或工作区接纳尚未结束时，目录选择器拒绝重复打开。分叉捕获主视图已持有并发起历史打开的会话，保留自动迁移；它使用与行菜单相同的 Host 操作选择最近已完成轮次，不读取更早的 Client 历史。没有会话或会话为空时不可用；没有已完成轮次的源会话由 Host 拒绝。快捷键分叉被拒绝时保留当前选择、显示本地化提示，并允许重试；非预期失败还会保留诊断日志。该提示共用应用级 Workspace 通知通道：只显示最新提示，移除浏览区域不会关闭它。
 
 切换已读/未读在 macOS 的 Desktop 和 Web 中使用 Command+Shift+U，在 Windows 使用 Control+Shift+U；Linux 默认不绑定，可自行配置。快捷键操作主区域显示的非空会话，要求阅读状态已同步且具有操作权限；切换到其他主面板或打开模态对话框时不可用。菜单操作始终针对所在行。成功修改及并发导致的过期请求都不弹提示，只有保存失败时显示 toast。
+
+<a id="session-multiselect"></a>
+### 会话多选
+
+展开侧栏后，按住 Ctrl（macOS 上用 Command）点击会话行即可切换选中状态。用 Tab 聚焦行后，也可以按 Ctrl 或 Command 加空格。按住 Shift 点击或按 Shift 加空格，可从上次操作的行到目标行连续选择，包含两端。再次按住 Shift 选择会调整同一范围。若没有起点，则从当前可见的会话行开始。若当前行也不可用，则只选目标行。
+
+范围遵循屏幕上的行顺序。折叠分组、收起更多行或改变筛选条件时，隐藏的行会退出选择。空白的“新建会话”行和搜索结果不能参与多选或作为起点。普通点击会清除选择并尝试打开该行。点击清除按钮或按 Escape 也可清除选择。若菜单或对话框先处理了 Escape，则保留选择。
+
+多选工具栏在原区头显示数量和所有选中会话均获授权的操作。仅选择已归档会话时可取消归档。若混合选择，则执行归档。批量归档会跳过正在运行的会话并继续处理其余会话。若同时出现跳过和其他失败，最后显示失败提示。
+
+删除前请核对确认框中的每个名称。同名会话还会显示 ID。取消确认会保留选择。若部分删除失败，确认框会逐条显示原因，只有失败且仍可见的会话保留选中状态。再次确认只会重试这些会话。
+
+<a id="clear-command"></a>
+### 清空对话命令（`/clear`）
+
+命令界面可用时，拥有 `session/create` 权限的用户可在所属 Workspace 中使用 `/clear` 打开空白会话。未分组的会话和子代理会话不可用。从已有对话执行时，会保留原对话和另一空白会话的草稿。从空白会话执行时，只有在导航返回同一会话、编辑器绑定未变且草稿没有新修改时，才会清空该草稿。
 
 ### 待处理交互
 
@@ -100,7 +120,7 @@ Session 行渲染运行时的实时 `pendingInteraction` 分类：审批显示**
 
 工作区标题的右键和省略号共用本包声明的 `workspace` 右键操作对象。**编辑工作区…**（action id 为 `workspace.edit`，具有 `workspace/rename` 权限时提供）打开[编辑工作区对话框](#workspace-folders)，删除打开其确认对话框；两者在打开前都再次检查操作权限，删除还会再次检查工作区是否存在。本机目录显示由 [ui-open-in-app](../ui-open-in-app/README.zh.md) 提供。没有修改权限时仍可使用本机和插件菜单操作。打开菜单不改变展开状态或选中的会话。
 
-会话行通过 [ui-context-menu](../ui-context-menu/README.zh.md) 在右键与省略号按钮间共享现有操作贡献。操作对象固定为被点击的会话，不改变选中状态；`sidebar.workspaces.session.menu.item` 仍是组件扩展位置。内置分组依次为置顶、重命名、分叉；复制 Session ID 和可选的本机目录显示；归档，复制 Session ID 与归档之前各有一条分割线。Session Header 的更多菜单也在导出操作之后提供复制 Session ID；两个入口复制同一 id，并显示相同反馈。
+会话行通过 [ui-context-menu](../ui-context-menu/README.zh.md) 在右键与省略号按钮间共享现有操作贡献。操作对象固定为被点击的会话，不改变选中状态；`sidebar.workspaces.session.menu.item` 仍是组件扩展位置。内置操作依次为置顶、重命名、已读／未读、分叉、复制 Session ID、删除会话、可选的本机目录定位和归档。复制 Session ID 与归档之前各有一条分割线。本包在 Session Header 的更多菜单中仅提供复制 Session ID，位置在导出操作之后。两个入口复制同一 id，并显示相同反馈。
 
 -----
 
@@ -108,7 +128,7 @@ Session 行渲染运行时的实时 `pendingInteraction` 分类：审批显示**
 
 `mainView` 引用保留 `conversation` 子要素。主视图离开一个非空白、未归档的 Session 时，导航先以不带子要素的 `recentViews` 引用保留它，因此其历史仍已加载，切回时无需再请求历史，而 Conversation 组装在重新显示前停止。运行中、等待用户或完成未读的最近访问会话始终保留且不计数；其余最近访问会话最多保留 `recentViewLimit` 个（默认 10），不含主视图 Session。`recentViewLimit` 是插件 Host `Config` 的 volatile 字段，在其 `cordis.yml` 行中设置，并经 [Client Modules](../modules/README.zh.md#synced-plugin-configuration) 同步到浏览器；修改后无需刷新页面即生效，按新上限释放或保留最近访问会话，已释放的 Session 不会回来。浏览器收到值之前，所有计数的最近访问会话都会保留。超出时先释放最早离开的未置顶会话，再释放最早离开的置顶会话；被释放的最近访问会话只有在主视图再次离开该 Session 时才会回来。Session 回到主视图、被移除或归档，或插件卸载时，会释放其最近访问引用。
 
-Session 行与 Workspace 行的可用操作来自浏览器根的访问 Hook：`useWorkspaceAccess` 门控 Workspace 的新建、编辑（`workspace/rename`）、删除与排序动作，`useSessionAccess` 门控 Session 行的重命名、分叉、重排拖拽、置顶、归档与取消归档动作，以及搜索结果的恢复控件。被拒绝的动作不渲染，但每个发往 Host 的请求仍以其授权为准。编辑工作区对话框读取 `useRemoteAccess` 来判断 `workspace/updateEnvironment`，这个调用不指向任何 Workspace。Ungrouped 标题行不提供新建会话，因为它没有可在其中新建会话的后备 Workspace。启动恢复会 retain 主 reference，不改变已选面板，也不取消后续导航。归档主 Session 会释放其 reference 并清除主选择。选择失败时保留当前全局面板。主视图显示子代理 Session 时，其在列表中最近的非子代理祖先行显示为选中。Session 行读取 `usePanelInfo`，在全局面板活跃时不显示 Session 选中样式；仅把焦点移到搜索框或目录选择器不会离开该面板。
+Session 行与 Workspace 行的可用操作来自浏览器根的访问 Hook：`useWorkspaceAccess` 门控 Workspace 的新建、编辑（`workspace/rename`）、删除与排序动作，`useSessionAccess` 门控 Session 行的重命名、分叉、重排拖拽、置顶、删除、归档与取消归档动作，以及搜索结果的恢复控件。被拒绝的动作不渲染，但每个发往 Host 的请求仍以其授权为准。编辑工作区对话框读取 `useRemoteAccess` 来判断 `workspace/updateEnvironment`，这个调用不指向任何 Workspace。Ungrouped 标题行不提供新建会话，因为它没有可在其中新建会话的后备 Workspace。启动恢复会 retain 主 reference，不改变已选面板，也不取消后续导航。归档主 Session 会释放其 reference 并清除主选择。选择失败时保留当前全局面板。主视图显示子代理 Session 时，其在列表中最近的非子代理祖先行显示为选中。Session 行读取 `usePanelInfo`，在全局面板活跃时隐藏当前会话标记，保留多选标记；仅把焦点移到搜索框或目录选择器不会离开该面板。
 
 导航和启动恢复通过所选 Session 的 `follow` 获取投影，不会另行刷新该 Session 或其父会话的投影；例外是恢复已保存的空白会话时先重新加载该 Session 的投影，因为列表中的值是缓存提示，Host 非正常退出后可能落后于其日志。
 
@@ -134,7 +154,7 @@ Workspace 和 Session 的启动基线均就绪后，空安装环境调用 `works
 
 在支持悬停的设备上，鼠标移入 Session 行、通过键盘聚焦行或其操作按钮、打开行菜单，都会用操作按钮替代时间、尾部图标和置顶标记。鼠标点击不会让按钮在指针移出后仍然显示。内置 Session 和 Workspace 行操作按钮使用 24px 点击热区，通过补偿外边距保留紧凑的布局占位与图标位置。两类行均通过共享 `contextMenu.button` Factory 传入捕获的操作对象、本地化标签与 `size: 'row'`，菜单触发按钮因此使用相同的行内几何尺寸。浏览器将标准 `renderFactorySlot` 经分组及扁平列表传给行组件；每行向其手势触发器和按钮传入同一个 opener id，仅当 `ctx.contextMenus.opener` 为该 id 时才保持操作区可见并抑制悬浮卡片；从其他界面为同一 Session 或 Workspace 打开的菜单不改变该行。
 
-Session 行可通过 Tab 聚焦，使用不带修饰键的 Enter 或空格打开；Tab 也可移到行内操作按钮，组合键则继续交由全局快捷键处理。
+Tab 可聚焦 Session 行及行内操作按钮。Enter 或空格打开当前行。Ctrl 或 Command 加空格以及 Shift 加空格用于选择聚焦的可选行，其余组合键仍可触发全局快捷键。
 
 客户端调用方可以在 `uiWorkspace.startSession` 的第二参数中传入 `prompt`、`whenDraftExists` 与 `clearPreviousDraft`。提示词仅接受普通文字；结构化草稿由内部恢复和工作区携带流程处理。空稿直接采用提示词。目标已有文字或附件时，`whenDraftExists: 'keep'`（默认）保留原稿，`'replace'` 只用提示词替换目标 Session 的文字和内联引用、无提示词时清空，`'append'` 在原有文字之后另起段落追加提示词；附件在各种情况下都保留。只有未传 `whenDraftExists` 时，`clearPreviousDraft: true` 才等同 `'replace'`。在异步创建前捕获选项值，在导航提交前应用到准确保留的 binding。已被后续操作取代的导航不写内容；输入处于提交阻塞状态时拒绝准备并保留原选择。无论是否传入选项，都按上文所述选择并打开空白 Session，因此新会话会回到其未发送的草稿。[ui-conversation](../ui-conversation/README.zh.md) 说明输入 owner 的草稿持久化与恢复流程。
 
@@ -146,6 +166,8 @@ Session 行可通过 Tab 聚焦，使用不带修饰键的 Enter 或空格打开
 
 <a id="header-actions"></a>
 ### 区头 action
+
+多选时，工具栏会临时替换宽侧栏区头的内容，列表位置不变。打开搜索或添加工作区时会恢复普通区头。
 
 宽侧栏的区头紧接在**添加工作区**按钮之后渲染 root 作用域的 `sidebar.workspaces.header.action` 列表。这个列表的存在，只是为了让实验包能够提供自己添加工作区的方式，而本包无需了解它；它不构成随附某个控件的承诺，目前也没有任何正式包注册条目，因此区头与没有该列表时相同。它供以本机目录流之外的途径添加工作区的包使用，例如添加另一台机器上的文件夹。条目拥有自己的控件以及它打开的每个对话框。它在区头中只渲染一个按钮，别无其他：共享的 `Button`，内含一个 16px 的图标，带有 `aria-label`，并包在提示显示于其下方的共享 `Tooltip` 中。区头为该按钮提供与自身按钮相同的尺寸、颜色、悬停填充和焦点环。它的 owner props `WorkspaceHeaderActionOwnerProps` 包含 `busy` 和 `addWorkspace(path)`。区头的目录流打开期间，或某个目录正在被接纳期间，`busy` 为 true，条目在此期间禁用自己的按钮。`addWorkspace` 为本机上已存在的目录添加工作区，方式与区头处理所选目录时相同：创建 Workspace（该目录已是 Workspace 时则找到它），在其中打开一个新 Session，保留已有的空白 Session 及其草稿，并且在 Host 应答之前区头保持 busy。同一时间只有一个交互在添加工作区，因此在区头的目录流打开期间，或某个目录正在被接纳期间，调用会被拒绝。Workspace 已添加并且已请求其 Session 后，promise 解析为 true。它在两种情况下解析为 false：Host 拒绝了该目录，此时文件夹错误对话框显示这一失败，且不带**重新选择**；或者调用被拒绝且没有改变任何内容，原因是另一个交互正在进行，或侧栏的浏览区域没有渲染。它从不 reject。只有注册了条目时，区头才在一个单独的元素中渲染该列表，因此没有条目的组合保持区头的 DOM 结构不变；在没有条目渲染出内容期间，区头的布局与没有该列表时相同。展开的搜索会把这些 action 连同区头自己的按钮一起隐藏，折叠栏则不渲染它们。该列表不依赖目录流：在目录流是操作系统选择器的组合中，或在没有目录流的组合中，条目同样显示。
 
@@ -186,7 +208,7 @@ function WorkspaceField({ label, renderFactorySlot }: PropsRenderFactories & { l
 <a id="session-row-actions"></a>
 ### Session 行 action
 
-内置 Session 菜单动作通过 `ctx.contextMenus` 注册结构化贡献：置顶（100）、重命名（200）、已读／未读（250）、分支（300）、复制 ID（450）和归档（600）。本机目录定位由 ui-open-in-app 提供（500）。重命名、已读／未读、分支和归档关联已有命令 ID，以显示实时快捷键；点击仍针对捕获的 Session 调用现有业务回调。置顶和归档同时保留悬停按钮 Slot 条目。
+内置 Session 菜单动作通过 `ctx.contextMenus` 注册结构化贡献：置顶（100）、重命名（200）、已读／未读（250）、分支（300）、复制 ID（450）、删除会话（475）和归档（600）。本机目录定位由 ui-open-in-app 提供（500）。重命名、已读／未读、分支和归档关联已有命令 ID，以显示实时快捷键；点击仍针对捕获的 Session 调用现有业务回调。置顶和归档同时保留悬停按钮 Slot 条目。
 
 旧 `sidebar.workspaces.session.menu.item` Slot 保留给外部 React 条目，提供 `sessionId`、`displayTitle` 和用于关闭菜单的 `useMenuOpenState`。旧条目保持彼此顺序，集中显示在归档之前；其 priority 不再替换内置数据动作。新贡献使用[菜单服务](../ui-context-menu/README.zh.md)。内置动作在菜单打开时持续响应权限和置顶／归档状态；阅读动作还会响应未读提醒和同步就绪状态。对话框与提示仍为应用级浮层。
 
@@ -242,7 +264,7 @@ export const inject = ['slots', 'locale']
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.locale.register(NS, { en, zh }), 'acme-session-actions: dictionaries')
 
-  // Order 500 places the row after the shipped Archive (400); `separatorBefore` opens the plugin group.
+  // Order 500 places this entry between Delete (475) and Archive (600).
   ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.register({
     name: 'sidebar.workspaces.session.menu.item',
     id: 'acme.export-session',
@@ -260,6 +282,8 @@ export function apply(ctx: Context): void {
 动态加载的 browser half 采用同一套组件协议，能拿到哪些模块取决于它走哪条 lane。Module Loader 包（`factory(require)`，即真实 Loader/Web fixture 那种）把 `@deepseek-ai/dsh-client-ui-primitives` 当作隐式 baseline external：通过 loader 的 `require` 解析 `MenuItemButton`，不要把 primitive 列为运行时依赖或打包另一份副本，仅在源码编译需要其类型时声明开发依赖。`cordis-client-runner` 闭包（生成的 Client Slot catalog 面向的读者）无法 import 任何东西：它用 `React.createElement` 渲染自己的 `role="menuitem"` `<button>`，样式经 `styles.insert` 注入，并通过同一个 `useMenuOpenState` hook 关闭菜单，catalog 里的示例就是这个写法。
 
 ### 视图状态
+
+多选的会话 ID、范围起点和删除确认仅保存在当前浏览组件中。收起侧栏或进入搜索会清除选择。
 
 Workspace 与 Session 行高均为 32px，共用 16px 前置单元和 6px 标签间距，行尾内边距为 8px。分组内 Session 行、平铺列表和搜索结果的行间距为 2px，Workspace 分组间距保持 4px。操作中心相距 28px，24px 热区之间保留 4px 间隔。内置行操作图标统一为 14px，SVG 外框之间保留 14px。时间标签的尾部外边距为 -1px，工作区区头标签的左偏移为 -1px。展开侧栏的工具栏为收起的搜索、视图和添加控件单独保留 1px 尾部内边距；区头标签与展开搜索框保留各自的对齐方式。Session 插入标记补偿两侧透明边框，不移动行内容。Session 标题与静止态时间标签之间保留 12px 间距，标题区域与第一个操作 SVG 外框之间保留 14px。
 
@@ -297,6 +321,8 @@ Workspace 与 Session 悬浮卡片会复制对应行被截断的值：激活 Wor
 
 客户端 `workspace/archive-notice` 瀑布为现有归档提示提供本地化的后续文本与色调。已接纳的后台操作失败时，`workspace/archive-followup-failed` 替换该提示；已宣告的后续工作未执行即结束时，`workspace/archive-followup-settled` 恢复普通提示；两者都保留撤销和归档筛选操作。「归档所有会话」只提示归档数量，随后以本次归档的 id 发出 `workspace/sessions-archived`；监听方通过 `workspace/archive-followup-failed` 按会话报告后续失败。
 
+批量归档和取消归档按会话分别提交，成功时不显示提示。跳过和失败的数量通过同一提示区显示。多选操作不会触发整个工作区的 `workspace/sessions-archived` 事件，也不提供整批撤销。
+
 <a id="model-experience"></a>
 ## 模型体验
 
@@ -315,7 +341,7 @@ Workspace 与 Session 悬浮卡片会复制对应行被截断的值：激活 Wor
 
 - **没有模糊内容搜索或事件深链接**：内容后端把每个词按大小写折叠后的子串匹配，加引号的词按整个短语匹配；选择结果会打开 Session，而不是匹配的事件。
 - **新 Session 可能短暂出现在 Ungrouped 下**：Host 在工作区内创建 Session 时，先通告 Session，再提交工作区成员变化，两条流到达客户端的先后没有保证，因此 fork 或新会话可能在成员关系到达之前短暂列在 Ungrouped 下。fork 行也可能在本浏览器保存其位置之前，先出现在分组末尾。
-- **没有 Session 删除**：会话可以归档但绝不会被删除；已归档的行通过「已归档会话」视图筛选与搜索结果中的取消归档操作原位恢复，删除 Workspace 注册记录不会删除 Session。
+- **会话删除限制** — 会话正在运行、归子代理管理、存在依赖会话或存储后端不支持删除时，Host 可能拒绝请求。侧栏不会级联删除。遇到存储错误时，请先检查 Host 诊断信息，再决定是否重试。移除 Workspace 注册记录会保留其会话。
 - **待处理的用户交互不会聚合到折叠的分组上**：折叠分组内正在等待的行不会点亮分组头指示，只有展开该分组后才可见。
 - **树形列表键盘导航尚不完整**：Workspace 行和搜索结果行不接受 Tab 聚焦，浏览器树形列表也未实现方向键导航。
 - **只能浏览工作目录**：文件树、`@` 文件引用、轮次变更和 Git 面板只显示 Session 的工作目录；[会话面板](../ui-session-panel/README.zh.md)写出 Session 创建时所在的目录，并把工作区的其余目录列在它之后，不显示其中的内容。

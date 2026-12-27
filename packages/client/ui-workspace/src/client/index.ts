@@ -5,6 +5,7 @@
  */
 import { IconEditOutlineRegular, IconTrashOutlineRegular, IconPinFillRegular, IconPinOutlineRegular, IconUnarchiveOutlineRegular, IconArchiveOutlineRegular, IconBranchOutlineRegular, IconCopyOutlineRegular, IconMailReadOutlineRegular, IconMailUnreadOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { SessionMenu } from './session-actions/SessionMenu.tsx'
+import type {} from '@deepseek-ai/dsh-client-commands/client'
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
 import type { Context } from '@deepseek-ai/cordis'
@@ -35,6 +36,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import {
   type ArchiveSessionInjected, type DirectoryFlowSlotName, type EditProjectDialogInjected, type ForkSessionInjected,
   menuOpenStateFactory, type PinSessionInjected, type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
+  type SessionDeleteConfirmInjected, type SessionDeleteConfirmRequest,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
   type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
 } from './contract/slots.ts'
@@ -45,6 +47,7 @@ import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
 import { derive } from './session-actions/derived.ts'
+import { SessionDeleteConfirmDialog } from './session-actions/DeleteSession.tsx'
 import { registerSessionMenus } from './session-actions/context-menus.tsx'
 import { PinSessionRowButton } from './session-actions/PinSession.tsx'
 import { SessionRenameDialog } from './session-actions/RenameSession.tsx'
@@ -218,6 +221,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   // its bound hook.
   const renameRequest = derive(shortcutControls.state, state => state.renameTarget)
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null)
+  const deleteRequest = createSnapshotStore<SessionDeleteConfirmRequest | null>(null)
   const requestSessionRename = shortcutControls.rename
   const unarchiveSession = (sessionId: SessionId): void => {
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
@@ -306,6 +310,40 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     },
   })
   const renameInjected = (): RenameSessionInjected => ({ requestSessionRename })
+  const listedSession = (sessionId: SessionId) => {
+    const { phase, ids, byId } = sessions.list.getSnapshot()
+    const summary = byId[sessionId]
+    if (phase !== 'ready' || !ids.includes(sessionId) || summary === undefined
+      || summary.origin === 'subagent' || summary.origin === 'side' || sessions.subagentAddress(sessionId) !== undefined) return
+    return summary
+  }
+  const canDeleteSession = (id: SessionId): boolean => sessions.delete !== undefined
+    && listedSession(id)?.blank === false && ctx.remoteAccess.source('session', id, 'session/delete').getSnapshot()
+  const requestSessionDelete = (sessionId: SessionId, displayTitle: string): void => {
+    if (deleteRequest.getSnapshot() === null && canDeleteSession(sessionId)) deleteRequest.set({ sessionId, displayTitle })
+  }
+  // Success does not change the list. api-session/removed may arrive before or after this reply.
+  const deleteSession: SessionDeleteConfirmInjected['deleteSession'] = async (sessionId) => {
+    if (sessions.delete === undefined || !canDeleteSession(sessionId)) {
+      return { message: ctx.locale.bind(NS)('delete.reason.stale-handle') }
+    }
+    const result = await sessions.delete(sessionId)
+    if (result.ok) return undefined
+    const { error } = result
+    if (error.code === 'session/delete-unavailable' && error.details.storageCode === undefined) {
+      return { reason: error.details.reason, message: error.message }
+    }
+    if (error.code === 'session/delete-unsupported') return { reason: 'unsupported', message: error.message }
+    // Storage diagnostics and gateway failures can require inspection before another attempt.
+    return { message: error.message }
+  }
+  const deleteConfirmInjected = (): SessionDeleteConfirmInjected => ({
+    hooks: { deleteRequest },
+    settleSessionDelete: (request) => {
+      if (deleteRequest.getSnapshot() === request) deleteRequest.set(null)
+    },
+    deleteSession,
+  })
   const renameDialogInjected = (): SessionRenameDialogInjected => ({
     hooks: { renameRequest },
     settleSessionRename: shortcutControls.closeRename,
@@ -399,6 +437,84 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
         run: () => { archiveAllSessions(workspaceId) } }]
     },
   }), 'workspace: archive sessions menu action')
+  ctx.inject(['commandUi'], (scope) => {
+    scope.remoteAccess.whenAccess('session/create', () => {
+      let active = true
+      const clearTarget = (id: SessionId) => {
+        const snapshot = workspaces.list.getSnapshot()
+        if (!active || snapshot.phase !== 'ready' || snapshot.state !== 'idle') return
+        const session = listedSession(id)
+        const workspaceId = snapshot.items.find(item => item.sessionIds.includes(id))?.workspaceId
+        if (session === undefined || workspaceId === undefined
+          || !scope.remoteAccess.source('workspace', workspaceId, 'session/create').getSnapshot()) return
+        return { workspaceId, blank: session.blank }
+      }
+      const dispose = scope.commandUi.register({
+        name: 'clear',
+        label: () => scope.locale.bind(NS)('command.clear'),
+        description: () => scope.locale.bind(NS)('command.clearDescription'),
+        available: session => clearTarget(session.sessionId) !== undefined,
+        ui: {
+          kind: 'action',
+          run: ({ sessionId }) => {
+            const target = clearTarget(sessionId)
+            if (target === undefined) return
+            if (!target.blank) {
+              uiWorkspace.startSession(target.workspaceId)
+              return
+            }
+            // The Host may pick a different blank. The original composer can also change while connecting.
+            const binding = sessions.binding(sessionId)
+            const input = scope.get('conversation')?.input
+            if (binding === undefined || input === undefined) {
+              notify({ kind: 'createFailed', message: scope.locale.bind(NS)('draft.initializationFailed') })
+              return
+            }
+            const editor = input.for(binding.ctx)
+            const revision = editor.state.getSnapshot().draftRev
+            void uiWorkspace.openWorkspace(target.workspaceId, (resolved) => {
+              if (resolved !== sessionId || sessions.binding(sessionId) !== binding) return
+              const current = clearTarget(sessionId)
+              if (!current?.blank || current.workspaceId !== target.workspaceId
+                || editor.state.getSnapshot().draftRev !== revision) return
+              if (input.requestDraftInitialization(binding, { whenDraftExists: 'replace' }) === 'blocked') {
+                const message = scope.locale.bind(NS)('draft.initializationFailed')
+                notify({ kind: 'createFailed', message })
+                throw /* plain-error: Abort navigation before publishing a blocked draft. */ new Error(message)
+              }
+            }).catch((reason: unknown) => { console.warn('new session failed:', reason) })
+          },
+        },
+      })
+      return () => { active = false; dispose() }
+    })
+  })
+
+  const setSessionsArchived = async (sessionIds: readonly SessionId[], archive: boolean): Promise<void> => {
+    const action = archive ? 'workspace/archiveSession' : 'workspace/unarchiveSession'
+    let skipped = 0
+    let failed = 0
+    for (const id of new Set(sessionIds)) {
+      const snapshot = workspaces.list.getSnapshot()
+      if (snapshot.phase !== 'ready' || snapshot.state !== 'idle' || listedSession(id)?.blank !== false
+        || !ctx.remoteAccess.source('session', id, action).getSnapshot()) {
+        failed += 1
+        continue
+      }
+      try {
+        if (archive) await uiWorkspace.archiveSession(id)
+        else await uiWorkspace.unarchiveSession(id)
+      } catch (reason: unknown) {
+        if (archive && activeSessionRefusal(reason) !== undefined) skipped += 1
+        else {
+          console.warn(archive ? 'session archive rejected:' : 'session unarchive rejected:', reason)
+          failed += 1
+        }
+      }
+    }
+    if (skipped > 0) notify({ kind: 'bulkArchiveSkipped', count: skipped })
+    if (failed > 0) notify({ kind: archive ? 'bulkArchiveFailed' : 'bulkUnarchiveFailed', count: failed })
+  }
   const browserInjected = (): WorkspaceBrowserInjected => ({
     settleWorkspaceAction: () => { workspaceActionRequest.set(null) },
     // Explicit group actions keep their target; unscoped New Session inherits
@@ -414,6 +530,10 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
     },
     unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
+    archiveSessions: ids => setSessionsArchived(ids, true),
+    unarchiveSessions: ids => setSessionsArchived(ids, false),
+    canDelete: sessions.delete !== undefined,
+    deleteSession,
     createWorkspace: input => workspaces.create(input),
     requestSearch: shortcutControls.search,
     requestAddWorkspace: shortcutControls.add,
@@ -455,7 +575,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   }, SessionMenu))
   registerSessionMenus(ctx, {
     ...pinInjected(), ...archiveInjected(), ...renameInjected(), ...forkInjected(), ...sessionIdInjected(),
-    markSession,
+    markSession, requestSessionDelete, canDeleteSession,
   })
   ctx.slots.inject('sidebar.workspaces.session.row.action', function* () {
     yield ctx.slots.register({ name: 'sidebar.workspaces.session.row.action', id: 'archive', order: 100, locale: NS, inject: archiveInjected }, ArchiveSessionRowButton)
@@ -470,6 +590,9 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.session-archive', locale: NS, inject: archiveConfirmInjected,
     }, SessionArchiveConfirmDialog)
+    yield ctx.slots.register({
+      name: 'shell.overlay', id: 'workspace.session-delete', locale: NS, inject: deleteConfirmInjected,
+    }, SessionDeleteConfirmDialog)
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.row-toast', inject: rowToastInjected,
       children: { 'workspace.toast': { kind: 'keyed', scope: 'root' } },

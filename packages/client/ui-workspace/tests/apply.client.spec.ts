@@ -12,6 +12,7 @@ import type {
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { HostObservable, PropsRenderSlots, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { CommandContribution } from '@deepseek-ai/dsh-client-commands/client'
 import type { ShortcutCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
 import { RemoteError, StaticRemoteAccess, syncedConfig, TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
@@ -20,6 +21,7 @@ import type { WorkspaceBrowserInjected, WorkspacePickerInjected } from '@deepsee
 import {
   type ArchiveSessionInjected, type EditProjectDialogInjected, menuOpenStateFactory, type PinSessionInjected,
   type RowToastInjected, type SessionArchiveConfirmInjected, type SessionRenameDialogInjected,
+  type SessionDeleteConfirmInjected,
   type WorkspaceViewStoreHandle,
 } from '../src/client/contract/slots.ts'
 import { EditProjectDialog } from '../src/client/EditProjectDialog.tsx'
@@ -27,6 +29,7 @@ import { WorkspaceBrowser } from '../src/client/rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from '../src/client/session-actions/ArchiveSession.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
+import { SessionDeleteConfirmDialog } from '../src/client/session-actions/DeleteSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
 import type { ArchiveToastInjected, ToastDisplayInjected } from '../src/client/contract/toast.ts'
 import { WorkspacePicker } from '../src/client/WorkspacePicker.tsx'
@@ -70,7 +73,7 @@ const workspaceState = (
 
 const ALLOWED: HostObservable<boolean> = createSnapshotStore(true)
 
-async function bench(access: 'fake' | 'static' = 'fake') {
+async function bench(access: 'fake' | 'static' = 'fake', allows: (action: string) => boolean = () => true, hasDelete = true) {
   const ctx = new Context()
   const commands = new Map<string, ShortcutCommand>()
   ctx.provide('shortcuts', {
@@ -89,7 +92,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   const accessSource = vi.fn((_kind: string, _id: string, _action: string): HostObservable<boolean> => ALLOWED)
   const stopGuard = vi.fn()
   const whenResourceAccess = vi.fn((): () => void => stopGuard)
-  if (access === 'static') new StaticRemoteAccess(ctx)
+  if (access === 'static') new StaticRemoteAccess(ctx, allows)
   else ctx.provide('remoteAccess', { source: accessSource, whenAccess: vi.fn(() => () => {}), whenResourceAccess })
   const create = vi.fn<IWorkspaces['create']>(async input => ({
     workspaceId: 'ws-new' as WorkspaceId, defaultEnvironmentId: eid('env-ws-new'), path: input.path,
@@ -167,8 +170,10 @@ async function bench(access: 'fake' | 'static' = 'fake') {
     insertSessionBefore: vi.fn(async () => ({})),
   } as never)
   const createSession = vi.fn<ISessions['create']>(async () => sid('created'))
+  const remove = vi.fn<NonNullable<ISessions['delete']>>(async () => ({ ok: true, value: { deleted: true } }))
   ctx.provide('sessions', {
     list: { getSnapshot: () => sessionSnapshot, subscribe },
+    ...hasDelete ? { delete: remove } : {},
     create: createSession,
     retain,
     using,
@@ -193,7 +198,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
   ctx.provide('locale', locale)
   return {
     ctx, slots: ctx.get('slots') as SlotRegistry, locale, create, rename, updateEnvironment, checkResources, createSession, commands, accessSource,
-    whenResourceAccess, stopGuard, status,
+    whenResourceAccess, stopGuard, status, remove,
     retain, using, selectPanel, searchStream, renameSession, binding, fork, pickDirectory, pinSession, unpinSession,
     workspacesSubscribe, initializeDefault, history, scope, sessionOf,
     setWorkspaces: (snapshot: WorkspaceSnapshot): void => { workspaceSnapshot = snapshot },
@@ -333,7 +338,7 @@ describe('ui-workspace apply', () => {
     // The row actions follow the browser's own declaration, whenever it lands.
     expect(after.slots.entries(MENU_ITEM)).toHaveLength(0)
     expect(after.slots.entries(ROW_ACTION)).toHaveLength(2)
-    expect(after.slots.entries('shell.overlay')).toHaveLength(4)
+    expect(after.slots.entries('shell.overlay')).toHaveLength(5)
   })
 
   it('declares the two Session row lists and registers the shipped actions and overlay surfaces into them', async () => {
@@ -359,6 +364,7 @@ describe('ui-workspace apply', () => {
     expect(rows('shell.overlay')).toEqual([
       ['workspace.session-rename', undefined, SessionRenameDialog, 'workspace'],
       ['workspace.session-archive', undefined, SessionArchiveConfirmDialog, 'workspace'],
+      ['workspace.session-delete', undefined, SessionDeleteConfirmDialog, 'workspace'],
       ['workspace.row-toast', undefined, RowActionToast, undefined],
       ['workspace.edit-project', undefined, EditProjectDialog, 'workspace'],
     ])
@@ -373,7 +379,8 @@ describe('ui-workspace apply', () => {
     expect(b.slots.entries('workspace.toast').map(row => row.options.key)).toEqual([
       'readingFailed',
       'sessionIdCopied', 'sessionIdCopyFailed', 'pinFailed', 'unpinFailed', 'archivedNotOpenable',
-      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'forkRequiresOpen', 'archived', 'stoppedAndArchived',
+      'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'forkRequiresOpen',
+      'bulkArchiveSkipped', 'bulkArchiveFailed', 'bulkUnarchiveFailed', 'archived', 'stoppedAndArchived',
       'workspaceSessionsArchived', 'workspaceSessionsActive', 'workspaceSessionsArchiveFailed',
     ])
     for (const registration of b.slots.entries('workspace.toast')) {
@@ -617,6 +624,92 @@ describe('ui-workspace apply', () => {
     }
     // A rejected archive raises no notice.
     expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'archived', sessionId: 'one', seq: 1 })
+  })
+
+  it('bulk archives every target silently when nothing refuses', async () => {
+    const b = await bench()
+    b.setSessions(sessionState([summary('one', 3), summary('two', 2), summary('busy', 1)]))
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
+    const archiveSession = vi.spyOn(b.ctx.uiWorkspace, 'archiveSession').mockResolvedValue(undefined)
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+
+    await browser.archiveSessions([sid('one'), sid('two')])
+    expect(archiveSession.mock.calls).toEqual([['one'], ['two']])
+    expect(toast.hooks.toast.getSnapshot()).toBeNull()
+  })
+
+  it('bulk archive skips running sessions, logs other failures, and reports each count once', async () => {
+    const b = await bench()
+    b.setSessions(sessionState([summary('one', 3), summary('two', 2), summary('busy', 1)]))
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
+    const refusal = Object.assign(new Error('workspace session archive failed: workspace/session-active: active'), {
+      name: 'WorkspaceArchiveError',
+      rpcError: new RemoteError('workspace/session-active', 'active', { sessionId: sid('busy'), activity: [{ kind: 'turn' as const }] }),
+    })
+    const otherFailure = new Error('archive exploded')
+    const archiveSession = vi.spyOn(b.ctx.uiWorkspace, 'archiveSession')
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(refusal)
+      .mockRejectedValueOnce(otherFailure)
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await browser.archiveSessions([sid('one'), sid('busy'), sid('two')])
+      expect(archiveSession.mock.calls).toEqual([['one'], ['busy'], ['two']])
+      // The non-activity failure is a console diagnostic, not a skip.
+      expect(warn).toHaveBeenCalledWith('session archive rejected:', otherFailure)
+    } finally {
+      warn.mockRestore()
+    }
+    // The running refusal reports first (seq 1); the unexpected failure lands
+    // last and keeps the visible slot (seq 2).
+    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkArchiveFailed', count: 1, seq: 2 })
+  })
+
+  it('bulk archive reports unexpected failures alone when nothing refuses as running', async () => {
+    const b = await bench()
+    b.setSessions(sessionState([summary('one', 3), summary('two', 2), summary('busy', 1)]))
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
+    const archiveSession = vi.spyOn(b.ctx.uiWorkspace, 'archiveSession')
+      .mockRejectedValueOnce(new Error('disk exploded'))
+      .mockRejectedValueOnce(new Error('disk exploded again'))
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await browser.archiveSessions([sid('one'), sid('two')])
+    } finally {
+      warn.mockRestore()
+    }
+    expect(archiveSession.mock.calls).toEqual([['one'], ['two']])
+    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkArchiveFailed', count: 2, seq: 1 })
+  })
+
+  it('bulk unarchive reports every refusal as one counted toast', async () => {
+    const b = await bench()
+    b.setSessions(sessionState([summary('one', 3), summary('two', 2), summary('busy', 1)]))
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
+    const failure = new Error('gone')
+    const unarchiveSession = vi.spyOn(b.ctx.uiWorkspace, 'unarchiveSession')
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(undefined)
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      await browser.unarchiveSessions([sid('one'), sid('two')])
+      expect(unarchiveSession.mock.calls).toEqual([['one'], ['two']])
+      expect(warn).toHaveBeenCalledWith('session unarchive rejected:', failure)
+    } finally {
+      warn.mockRestore()
+    }
+    expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'bulkUnarchiveFailed', count: 1, seq: 1 })
   })
 
   it('turns the Host\'s running-work refusal into the stop-and-archive confirmation, which archives with stopActivity', async () => {
@@ -1025,7 +1118,7 @@ describe('ui-workspace apply', () => {
     await fiber.await()
     expect(b.slots.entries(MENU_ITEM)).toHaveLength(0)
     expect(b.slots.entries(ROW_ACTION)).toHaveLength(2)
-    expect(b.slots.entries('shell.overlay')).toHaveLength(4)
+    expect(b.slots.entries('shell.overlay')).toHaveLength(5)
     await fiber.dispose()
     expect(b.slots.entries('sidebar.workspaces')).toHaveLength(0)
     expect(b.slots.entries('conversation.hero.workspace')).toHaveLength(0)
@@ -1363,5 +1456,223 @@ describe('Edit workspace wiring', () => {
     await expect(b.dialog.saveProject(workspace('alpha', ['blank']), { resources: dirs('/missing') })).rejects.toThrow('not a directory')
     await settled()
     expect(b.createSession).not.toHaveBeenCalled()
+  })
+})
+
+describe('confirmed Session deletion', () => {
+  async function setup(hasDelete = true) {
+    const b = await bench('fake', () => true, hasDelete)
+    onTestFinished(() => b.ctx.fiber.dispose())
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
+    const confirm = faceOf(entry(b.slots, 'shell.overlay', 'workspace.session-delete')) as SessionDeleteConfirmInjected
+    const browser = faceOf(b.slots.entries('sidebar.workspaces')[0]!) as WorkspaceBrowserInjected
+    const id = sid('one')
+    b.setSessions(sessionState([summary('one', 2), { ...summary('blank', 1), blank: true }]))
+    const open = (sessionId = id) => b.ctx.contextMenus.resolve({
+      kind: 'session', value: { sessionId, displayTitle: 'Captured' },
+    })
+    return { ...b, id, open, browser, confirm }
+  }
+
+  it('offers no deletion without the capability, a live ordinary row and the target grant', async () => {
+    const absent = await setup(false)
+    expect(absent.browser.canDelete).toBe(false)
+    expect(absent.open().source.getSnapshot().some(item => item.danger)).toBe(false)
+    expect(await absent.browser.deleteSession(absent.id)).toBeDefined()
+    expect(absent.remove).not.toHaveBeenCalled()
+
+    const b = await setup()
+    expect(b.open(sid('blank')).source.getSnapshot().some(item => item.danger)).toBe(false)
+    expect(b.open(sid('gone')).source.getSnapshot().some(item => item.danger)).toBe(false)
+    b.accessSource.mockImplementation((_kind, id, action) => createSnapshotStore(id !== b.id || action !== 'session/delete'))
+    expect(b.open().source.getSnapshot().some(item => item.danger)).toBe(false)
+  })
+
+  it('captures a single target without retaining it and rechecks access at submission', async () => {
+    const b = await setup()
+    const granted = createSnapshotStore(true)
+    b.accessSource.mockImplementation((_kind, id, action) => id === b.id && action === 'session/delete' ? granted : ALLOWED)
+    b.open().select('session.delete/delete')
+    const request = b.confirm.hooks.deleteRequest.getSnapshot()!
+    expect(request).toEqual({ sessionId: b.id, displayTitle: 'Captured' })
+    expect(b.remove).not.toHaveBeenCalled()
+    granted.set(false)
+    expect(await b.confirm.deleteSession(request.sessionId)).toBeDefined()
+    expect(b.remove).not.toHaveBeenCalled()
+    granted.set(true)
+    expect(await b.confirm.deleteSession(request.sessionId)).toBeUndefined()
+    expect(b.remove).toHaveBeenCalledExactlyOnceWith(b.id)
+    expect(b.retain).not.toHaveBeenCalled()
+    expect(b.ctx.sessions.list.getSnapshot().ids).toContain(b.id)
+    b.confirm.settleSessionDelete(request)
+    expect(b.confirm.hooks.deleteRequest.getSnapshot()).toBeNull()
+    b.open().select('session.delete/delete')
+    b.confirm.settleSessionDelete(request)
+    expect(b.confirm.hooks.deleteRequest.getSnapshot()).toBeTruthy()
+  })
+
+  it('keeps verification and gateway diagnostics verbatim and localizes only ordinary refusals', async () => {
+    const b = await setup()
+    const sessionId = b.id
+    for (const reason of ['running', 'subagent-owned', 'foreign-agent', 'stale-handle', 'persistence-conflict', 'deleting'] as const) {
+      b.remove.mockResolvedValueOnce({
+        ok: false, error: new RemoteError('session/delete-unavailable', 'refused', { sessionId, reason }),
+      })
+      expect(await b.confirm.deleteSession(sessionId)).toEqual({ reason, message: 'refused' })
+    }
+    b.remove.mockResolvedValueOnce({
+      ok: false, error: new RemoteError('session/delete-unsupported', 'unsupported', { sessionId }),
+    })
+    expect(await b.browser.deleteSession(sessionId)).toEqual({ reason: 'unsupported', message: 'unsupported' })
+    for (const storageCode of ['SESSION_DELETE_CHANGED', 'SESSION_DELETE_UNIDENTIFIED', 'SESSION_DELETE_UNSAFE', 'SESSION_DELETE_RESIDUE'] as const) {
+      b.remove.mockResolvedValueOnce({
+        ok: false, error: new RemoteError('session/delete-unavailable', 'Inspect storage first.', {
+          sessionId, reason: 'persistence-conflict', storageCode,
+        }),
+      })
+      expect(await b.browser.deleteSession(sessionId)).toEqual({ message: 'Inspect storage first.' })
+    }
+    for (const error of [
+      new RemoteError('gateway/bad-request', 'Other histories would be affected.', {}),
+      new RemoteError('gateway/internal', 'History may be gone.', {}),
+      new RemoteError('gateway/cancelled', 'Cancelled.', {}),
+    ]) {
+      b.remove.mockResolvedValueOnce({ ok: false, error })
+      expect(await b.browser.deleteSession(sessionId)).toEqual({ message: error.message })
+    }
+  })
+
+  it('checks every archive target immediately before acting and counts a revoked grant once', async () => {
+    const b = await setup()
+    b.setSessions(sessionState([summary('one', 2), summary('two', 1)]))
+    const granted = createSnapshotStore(true)
+    b.accessSource.mockImplementation((_kind, id, action) =>
+      id === 'two' && action === 'workspace/archiveSession' ? granted : ALLOWED)
+    const archive = vi.spyOn(b.ctx.uiWorkspace, 'archiveSession').mockImplementation(async () => { granted.set(false) })
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    await b.browser.archiveSessions([b.id, sid('two'), sid('two')])
+    expect(archive).toHaveBeenCalledExactlyOnceWith(b.id)
+    expect(toast.hooks.toast.getSnapshot()).toMatchObject({ kind: 'bulkArchiveFailed', count: 1 })
+  })
+})
+
+describe('the optional /clear action', () => {
+  async function setup(allows: (action: string) => boolean = () => true) {
+    const b = await bench('static', allows)
+    onTestFinished(() => b.ctx.fiber.dispose())
+    const dispose = vi.fn()
+    const register = vi.fn((_command: CommandContribution) => dispose)
+    b.ctx.provide('commandUi', { register } as never)
+    const state = createSnapshotStore({ draftRev: 1 })
+    const binding = { ...b.binding('blank'), ctx: b.ctx }
+    b.binding.mockReturnValue(binding)
+    const prepare = vi.fn((): 'applied' | 'blocked' => 'applied')
+    b.ctx.provide('conversation', { input: { for: () => ({ state }), requestDraftInitialization: prepare } } as never)
+    declare(b.slots, 'shell.overlay')
+    const fiber = b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 }))
+    await fiber.await()
+    await settled()
+    b.setWorkspaces(workspaceState([workspace('alpha', ['one', 'blank', 'other']), workspace('beta', ['two'])]))
+    const blank = { ...summary('blank', 2), blank: true, cwd: '/projects/alpha' }
+    const other = { ...blank, id: sid('other') }
+    b.setSessions(sessionState([blank, other, summary('one', 1), summary('loose', 3)]))
+    const clear = register.mock.calls[0]?.[0]
+    const run = (id: string): void => {
+      if (clear?.ui.kind !== 'action') throw new Error('expected the clear action')
+      clear.ui.run({ sessionId: sid(id) })
+    }
+    return { ...b, clear, run, dispose, fiber, state, prepare, bound: binding, blank, other }
+  }
+
+  it('follows the creation grant and checks workspace membership and Session identity again on run', async () => {
+    const denied = await setup(action => action !== 'session/create')
+    expect(denied.clear).toBeUndefined()
+    const b = await setup()
+    expect(b.clear?.name).toBe('clear')
+    expect(b.clear?.label?.()).toBe('清空对话')
+    expect(b.clear?.description?.()).toBe('在当前工作区打开一个新的空白会话')
+    b.locale.setLocale('en')
+    expect(b.clear?.label?.()).toBe('Clear conversation')
+    expect(b.clear?.available({ sessionId: sid('one') })).toBe(true)
+    expect(b.clear?.available({ sessionId: sid('loose') })).toBe(false)
+    expect(b.clear?.available({ sessionId: sid('two') })).toBe(false)
+    b.run('loose')
+    b.setWorkspaces({ ...workspaceState([workspace('alpha', ['one'])]), state: 'loading' })
+    b.run('one')
+    expect(b.clear?.available({ sessionId: sid('one') })).toBe(false)
+    b.setWorkspaces(workspaceState([workspace('alpha', ['one'])]))
+    vi.spyOn(b.ctx.sessions, 'subagentAddress').mockReturnValue({
+      parentSessionId: sid('parent'), childSessionId: sid('one'), mode: 'unknown',
+    })
+    expect(b.clear?.available({ sessionId: sid('one') })).toBe(false)
+    b.run('one')
+    expect(b.createSession).not.toHaveBeenCalled()
+    await b.fiber.dispose()
+    expect(b.dispose).toHaveBeenCalledOnce()
+    expect(b.clear?.available({ sessionId: sid('one') })).toBe(false)
+  })
+
+  it('rechecks the workspace grant independently of global registration', async () => {
+    const b = await setup()
+    vi.spyOn(b.ctx.remoteAccess, 'source').mockImplementation((kind, id, action) =>
+      createSnapshotStore(kind !== 'workspace' || id !== 'alpha' || action !== 'session/create'))
+    expect(b.clear?.available({ sessionId: sid('one') })).toBe(false)
+    b.run('one')
+    expect(b.createSession).not.toHaveBeenCalled()
+  })
+
+  it('opens the real invoker’s Workspace while keeping the blank draft', async () => {
+    const b = await setup()
+    b.createSession.mockResolvedValueOnce(sid('blank'))
+    b.run('one')
+    await settled()
+    expect(b.createSession).toHaveBeenCalledExactlyOnceWith({ workspaceId: 'alpha', sessionId: 'blank' })
+    expect(b.prepare).not.toHaveBeenCalled()
+    expect(b.selectPanel).toHaveBeenCalledWith(null)
+  })
+
+  it('replaces only the invoking blank on its original binding', async () => {
+    const b = await setup()
+    b.createSession.mockResolvedValueOnce(sid('blank'))
+    b.run('blank')
+    await settled()
+    expect(b.prepare).toHaveBeenCalledExactlyOnceWith(b.bound, { whenDraftExists: 'replace' })
+  })
+
+  it.each(['different first blank', 'host declined reuse', 'later edit', 'new binding', 'no longer blank'])(
+    'preserves the draft after a delayed connection with %s', async (change) => {
+      const b = await setup()
+      if (change === 'different first blank') b.setSessions(sessionState([b.other, b.blank]))
+      const opening = Promise.withResolvers<SessionId>()
+      b.createSession.mockReturnValueOnce(opening.promise)
+      b.run('blank')
+      if (change === 'later edit') b.state.set({ draftRev: 2 })
+      if (change === 'new binding') b.binding.mockReturnValue({ ...b.bound })
+      if (change === 'no longer blank') b.setSessions(sessionState([summary('blank', 1)]))
+      let resolved = sid('blank')
+      if (change === 'different first blank') resolved = sid('other')
+      if (change === 'host declined reuse') resolved = sid('new')
+      opening.resolve(resolved)
+      await settled()
+      expect(b.selectPanel).toHaveBeenCalledWith(null)
+      expect(b.prepare).not.toHaveBeenCalled()
+    },
+  )
+
+  it('reports a blocked draft before navigation takes effect', async () => {
+    const b = await setup()
+    b.prepare.mockReturnValue('blocked')
+    b.createSession.mockResolvedValueOnce(sid('blank'))
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      b.run('blank')
+      await settled()
+      expect(b.selectPanel).not.toHaveBeenCalled()
+      expect(toast.hooks.toast.getSnapshot()).toMatchObject({ kind: 'createFailed' })
+    } finally {
+      warn.mockRestore()
+    }
   })
 })

@@ -46,12 +46,13 @@ afterEach(() => {
   else Object.defineProperty(HTMLElement.prototype, 'animate', originalAnimate)
 })
 
-function rows(keys: readonly string[], options: { ready?: boolean; resetKey?: string; suffix?: string } = {}) {
+function rows(keys: readonly string[], options: { ariaMultiselectable?: boolean; ready?: boolean; resetKey?: string; suffix?: string } = {}) {
   return <div style={{ position: 'relative' }}>
     <AnimatedRows
       className="rows"
       role="tree"
       label="Sessions"
+      {...options.ariaMultiselectable === undefined ? {} : { ariaMultiselectable: options.ariaMultiselectable }}
       rowKeys={keys}
       ready={options.ready ?? true}
       resetKey={options.resetKey ?? 'manual'}
@@ -83,6 +84,17 @@ function naturalHeightRows(tree: HTMLElement, top = 0): void {
 }
 
 describe('AnimatedRows', () => {
+  it('only marks the live tree as multiselectable when requested', () => {
+    const view = render(rows(['a', 'b']))
+    const tree = screen.getByRole('tree')
+    expect(tree.hasAttribute('aria-multiselectable')).toBe(false)
+    arm()
+    view.rerender(rows(['a'], { ariaMultiselectable: true }))
+    expect(screen.getByRole('tree')).toBe(tree)
+    expect(tree.getAttribute('aria-multiselectable')).toBe('true')
+    expect(screen.getAllByRole('treeitem').map(row => row.textContent)).toEqual(['a'])
+  })
+
   it('settles initial arrivals and glides a subsequent pin reorder', () => {
     const view = render(rows(['a']))
     view.rerender(rows(['a', 'b']))

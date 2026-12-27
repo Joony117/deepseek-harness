@@ -1655,3 +1655,101 @@ it.each([['未命名', t], ['Untitled', tEn]])('labels unnamed search results as
   fireEvent.click(screen.getByText(label))
   expect(onOpen).toHaveBeenCalledWith(result.id)
 })
+
+describe('multiselect row interactions', () => {
+  const node: SessionNode = {
+    id: sid('row-1'), title: 'First', blank: false, running: false, failed: false,
+    runningSubagentCount: 0, completed: false, updatedAt: 0, pinned: false, archived: false,
+  }
+
+  it('routes modifier clicks to the selection handler and plain clicks to open', () => {
+    const onOpen = vi.fn()
+    const onSelectionClick = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen}
+      onSelectionClick={onSelectionClick} t={t} />)
+    const row = screen.getByRole('treeitem')
+    fireEvent.click(row, { shiftKey: true })
+    expect(onSelectionClick).toHaveBeenCalledExactlyOnceWith(node.id, { shiftKey: true, ctrlKey: false, metaKey: false })
+    expect(onOpen).not.toHaveBeenCalled()
+    fireEvent.click(row, { ctrlKey: true })
+    expect(onSelectionClick).toHaveBeenLastCalledWith(node.id, { shiftKey: false, ctrlKey: true, metaKey: false })
+    fireEvent.click(row, { metaKey: true })
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+    fireEvent.click(row)
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+  })
+
+  it('falls back to open for modifier clicks without a selection handler', () => {
+    const onOpen = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen} t={t} />)
+    fireEvent.click(screen.getByRole('treeitem'), { ctrlKey: true })
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+  })
+
+  it('marks multiselect rows without opening them and keeps keyboard opens plain', () => {
+    const onOpen = vi.fn()
+    const view = render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen}
+      multiSelected t={t} />)
+    const row = screen.getByRole('treeitem')
+    expect(row.getAttribute('aria-selected')).toBe('true')
+    // A modifier click without a selection handler still opens: selection is opt-in per browser.
+    fireEvent.click(row, { ctrlKey: true })
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+    // Keyboard open stays a plain open even while the row is part of a selection.
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(onOpen).toHaveBeenCalledTimes(2)
+    view.rerender(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen} t={t} />)
+    expect(screen.getByRole('treeitem').getAttribute('aria-selected')).toBe('false')
+  })
+
+  it('toggles and ranges the selection with Space plus a modifier, keeping plain Space an open', () => {
+    const onOpen = vi.fn()
+    const onSelectionClick = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen}
+      onSelectionClick={onSelectionClick} t={t} />)
+    const row = screen.getByRole('treeitem')
+    fireEvent.keyDown(row, { key: ' ', ctrlKey: true })
+    expect(onSelectionClick).toHaveBeenCalledExactlyOnceWith(node.id, { shiftKey: false, ctrlKey: true, metaKey: false })
+    fireEvent.keyDown(row, { key: ' ', shiftKey: true })
+    expect(onSelectionClick).toHaveBeenLastCalledWith(node.id, { shiftKey: true, ctrlKey: false, metaKey: false })
+    fireEvent.keyDown(row, { key: ' ', metaKey: true })
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+    expect(onOpen).not.toHaveBeenCalled()
+    // Plain Space keeps opening the row, exactly like Enter.
+    fireEvent.keyDown(row, { key: ' ' })
+    expect(onOpen).toHaveBeenCalledExactlyOnceWith(node.id)
+    expect(onSelectionClick).toHaveBeenCalledTimes(3)
+  })
+
+  it('marks the open row with aria-current and nothing else', () => {
+    const view = render(<SessionNodeItem node={node} currentId={node.id} now={0} onOpen={vi.fn()} t={t} />)
+    expect(screen.getByRole('treeitem').getAttribute('aria-current')).toBe('page')
+    view.rerender(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={vi.fn()} t={t} />)
+    expect(screen.getByRole('treeitem').getAttribute('aria-current')).toBeNull()
+  })
+
+  it('keeps modified press and Space independent from rename, native text selection and nested actions', () => {
+    const onOpen = vi.fn()
+    const onRenameRequest = vi.fn()
+    const onSelectionClick = vi.fn()
+    render(<SessionNodeItem node={node} currentId={undefined} now={0} onOpen={onOpen} t={t}
+      onRenameRequest={onRenameRequest} onSelectionClick={onSelectionClick} />)
+    const row = screen.getByRole('treeitem')
+    const title = screen.getByText('First')
+    const menu = screen.getByRole('button')
+    expect(fireEvent.mouseDown(title, { shiftKey: true, detail: 1 })).toBe(false)
+    fireEvent.doubleClick(title, { shiftKey: true })
+    fireEvent.mouseDown(title, { detail: 1 })
+    fireEvent.doubleClick(title, { ctrlKey: true })
+    expect(onRenameRequest).not.toHaveBeenCalled()
+    expect(fireEvent.mouseDown(menu, { ctrlKey: true })).toBe(true)
+    expect(fireEvent.mouseDown(row, { button: 2, ctrlKey: true })).toBe(true)
+    fireEvent.keyDown(menu, { key: ' ', metaKey: true })
+    fireEvent.keyDown(row, { key: ' ', ctrlKey: true, repeat: true })
+    fireEvent.keyDown(row, { key: ' ', ctrlKey: true, isComposing: true })
+    fireEvent.keyDown(row, { key: ' ', shiftKey: true, altKey: true })
+    expect(onSelectionClick).not.toHaveBeenCalled()
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+})
