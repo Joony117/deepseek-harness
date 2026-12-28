@@ -187,7 +187,7 @@ export class FileSystemSkillProvider implements SkillProvider {
 
   constructor(
     private readonly ctx: Context,
-    control: SkillProviderControl,
+    private readonly control: SkillProviderControl,
     config: Config = {},
   ) {
     this.name = config.providerName ?? 'filesystem'
@@ -262,14 +262,19 @@ export class FileSystemSkillProvider implements SkillProvider {
    * @param candidate - the winning candidate returned by this provider.
    * @param options - lookup options whose signal cancels filesystem reads.
    * @returns the full skill, or `undefined` if the file is missing or invalid, or either the candidate name
-   *   or the current frontmatter name is excluded.
+   *   or the current frontmatter name is excluded. A confirmed rename to an excluded
+   *   name invalidates local discovery even when filesystem watching is disabled.
    */
   async get(candidate: SkillCandidate, options: SkillLookupOptions): Promise<SkillDefinition | undefined> {
     if (this.excludeSkills.has(candidate.name)) return undefined
     const locator = candidate.locator as LocalLocator
     const files = this.files(candidate.source === 'bundled', locator.host)
     const parsed = await parseSkillFile(locator.path, this.ctx, files, options.signal)
-    if (parsed === undefined || this.excludeSkills.has(parsed.name)) return undefined
+    if (parsed === undefined) return undefined
+    if (this.excludeSkills.has(parsed.name)) {
+      if (options.host === undefined) this.control.invalidate()
+      return undefined
+    }
     return {
       name: parsed.name,
       description: parsed.description,

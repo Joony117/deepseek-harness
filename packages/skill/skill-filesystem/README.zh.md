@@ -75,7 +75,7 @@ skill 可以是被扫描根目录顶层的目录 bundle `<name>/SKILL.md`，也�
 | `bundledSkillDir` | — | 配置后按 rank 600 扫描的随包提供的 skill 根目录 |
 | `excludeSkills` | `[]` | 要排除的非空 frontmatter `name` 值列表，适用于此提供方在所有本地和执行宿主根目录中的发现与加载操作 |
 
-`excludeSkills` 按名称精确匹配，区分大小写。发现时仍会读取文件以解析名称。加载时，提供方在读取文件前检查候选名称，并在返回正文前再次检查当前 frontmatter 中的名称。其他提供方仍可提供同名 skill。
+`excludeSkills` 按名称精确匹配，区分大小写。发现时仍会读取文件以解析名称。加载时，提供方在读取文件前检查候选名称，并在返回正文前再次检查当前 frontmatter 中的名称。如果重新读取时发现名称已改为排除项，即使关闭监视，提供方也会使本地目录缓存失效。其他提供方仍可提供同名 skill。
 
 其余 `watch*` 字段用于调节 Chokidar 行为——轮询、稳定窗口、间隔、项目上限与符号链接跟随。生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-skill-filesystem)完整列出了所有字段，是这些字段的真源。
 

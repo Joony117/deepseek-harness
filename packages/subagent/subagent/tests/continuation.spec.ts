@@ -1569,13 +1569,28 @@ describe('continuable model selection', () => {
   })
 })
 
+const imageBlock = {
+  type: 'image' as const,
+  attachment: {
+    attachmentId: 'att-1' as never, mediaType: 'image/png' as const, bytes: 1, width: 1, height: 1,
+  },
+}
+
+/** The lookup settles only on cancellation, including adapters that wrap the signal reason. */
+function waitForImageLookup(ctx: Context): Promise<AbortSignal> {
+  const reading = Promise.withResolvers<AbortSignal>()
+  vi.spyOn(ctx.llm, 'resolveModelInfo').mockImplementationOnce(async (_provider, _model, signal) => {
+    if (!signal) throw new Error('missing lookup signal')
+    reading.resolve(signal)
+    signal.throwIfAborted()
+    return new Promise<never>((_resolve, reject) => {
+      signal.addEventListener('abort', () => { reject(new Error('lookup stopped')) }, { once: true })
+    })
+  })
+  return reading.promise
+}
+
 describe('continuable image Queue prompts', () => {
-  const imageBlock = {
-    type: 'image' as const,
-    attachment: {
-      attachmentId: 'att-1' as never, mediaType: 'image/png' as const, bytes: 1, width: 1, height: 1,
-    },
-  }
 
   it('checks the subagent tree root model before accepting an image from a member', async () => {
     const { ctx, parent } = await setup(['hang'])
@@ -1620,7 +1635,7 @@ describe('continuable image Queue prompts', () => {
     try {
       await expect(queuePrompt(ctx, started.childId, [imageBlock])).resolves.toBeTypeOf('string')
       await waitNoActivation(ctx, started.childId)
-      expect(resolve).toHaveBeenCalledWith('mock', 'mock', testSignal)
+      expect(resolve).toHaveBeenCalledWith('mock', 'mock', expect.any(AbortSignal))
       const stored = await loadStoredSession(ctx.sessionPersistence, started.childId)
       expect(stored.events.some(event => event.type === 'user/message'
         && event.data.content.some(block => block.type === 'image'))).toBe(true)
@@ -1643,7 +1658,7 @@ describe('continuable image Queue prompts', () => {
     ]))
       .rejects.toMatchObject({ code: 'MODEL_DOES_NOT_SUPPORT_IMAGES' })
 
-    expect(resolve).toHaveBeenCalledWith('mock', 'mock', testSignal)
+    expect(resolve).toHaveBeenCalledWith('mock', 'mock', expect.any(AbortSignal))
     const loaded = await loadStoredSession(ctx.sessionPersistence, started.childId)
     expect(hasUserText(loaded.events, 'see this')).toBe(false)
     await drainManager(ctx)
@@ -1719,6 +1734,32 @@ describe('continuable image Queue prompts', () => {
       await ctx.fiber.dispose()
     }
   })
+
+  it.each(['root', 'resident', 'restored', 'dispose'] as const)(
+    'cancels a pending %s image lookup before releasing its delivery lock',
+    async (target) => {
+      const script: Script = ['hang']
+      if (target === 'restored') script[0] = textResponse('done')
+      const { ctx, parent } = await setup(script)
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'caller' })
+      try {
+        if (target === 'restored') await started.result
+        const reading = waitForImageLookup(ctx)
+        const delivery = target === 'root'
+          ? ctx.subagents.sendMessage(ctx.agents.get(started.childId)!, parent.id, [imageBlock], { signal: testSignal })
+          : queuePrompt(ctx, started.childId, [imageBlock])
+        const code = target === 'restored' || target === 'dispose' ? 'ACTIVATION_CLOSING' : 'DRAINING'
+        const rejection = expect(delivery).rejects.toMatchObject({ code })
+        const lookup = await reading
+        const stop = target === 'dispose' ? started.dispose() : drainManager(ctx)
+        expect(lookup.aborted).toBe(true)
+        await Promise.all([stop, rejection])
+        expect(managerState(ctx).materializations.size).toBe(0)
+      } finally {
+        await ctx.fiber.dispose()
+      }
+    },
+  )
 
   it('re-checks the disposal cutoff when a drain begins during a live image capability read', async () => {
     const releaseFirst = Promise.withResolvers<undefined>()
@@ -5235,7 +5276,7 @@ describe('per-message limits', () => {
   async function boundedWith(adapter: LlmAdapter, limits: Limits) {
     const booted = await setupWith(adapter)
     const provider = await booted.ctx.plugin(SubagentSpawn, { providerName: 'bounded', ...limits })
-    const toolStarted = Promise.withResolvers<void>()
+    const toolStarted = Promise.withResolvers<undefined>()
     for (const [name, delayMs] of [['noop', 0], ['slow', 60], ['stubborn', 500]] as const) {
       booted.ctx.tools.register(defineTool({
         name,
@@ -5246,7 +5287,7 @@ describe('per-message limits', () => {
           render: () => [{ type: 'text', text: name }],
         },
         execute: async () => {
-          toolStarted.resolve()
+          toolStarted.resolve(undefined)
           if (delayMs > 0) await new Promise<void>((resolve) => { setTimeout(resolve, delayMs) })
           return {}
         },
@@ -5518,6 +5559,83 @@ describe('per-message limits', () => {
     }
   })
 
+  it('charges the next queued turn after an interrupt from turn/end without an idle transition', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('first done'), gate: release.promise },
+      { chunks: toolCallResponse('b1', 'noop', {}) },
+      { chunks: textResponse('never requested') },
+    ])
+    const { ctx, parent } = await boundedWith(adapter, { maxSteps: 1 })
+    try {
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent, 'bounded'), delivery: 'caller' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+      await queuePrompt(ctx, started.childId, message('second task'))
+      const local = requireLocalActivation(managerState(ctx).resident.get(started.childId)!)
+      const child = local.handle.agent
+      // Drivers that park on a late abort can emit idle before honoring wake.
+      // Exercise the budget without relying on that intervening notification.
+      vi.spyOn(local.budget!, 'idle').mockImplementationOnce(() => {})
+      let interrupted = false
+      child.ctx.on('session/event', (session, event) => {
+        if (interrupted || session !== child.session || event.type !== 'turn/end') return
+        interrupted = true
+        ctx.subagents.interrupt(child.id, { kind: 'user' })
+        child.wake()
+      })
+      release.resolve(undefined)
+      await expect(started.result).resolves.toMatchObject({
+        stopReason: 'error', diagnostic: 'child stopped after its limit of 1 model step',
+      })
+      expect(interrupted).toBe(true)
+      expect(requestsFor(adapter, child.id)).toHaveLength(2)
+    } finally {
+      release.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('rejects replacement of the selected provider during a reserved child id lookup', async () => {
+    const { ctx, parent, provider } = await bounded([], { maxSteps: 1 })
+    const childId = brandString<SessionId>('reserved-child')
+    const published = vi.fn()
+    ctx.on('subagent/start', published)
+    const stat = ctx.sessionPersistence.stat.bind(ctx.sessionPersistence)
+    vi.spyOn(ctx.sessionPersistence, 'stat').mockImplementationOnce(async (...args) => {
+      await provider.dispose()
+      await ctx.plugin(SubagentSpawn, { providerName: 'bounded', maxSteps: 2 })
+      return stat(...args)
+    })
+    try {
+      await expect(startTreeMember(ctx, parent, childId, 'bounded')).rejects.toMatchObject({ code: 'PROVIDER_CHANGED' })
+      expect(published).not.toHaveBeenCalled()
+      expect(ctx.subagents.capacityOf(parent).running).toBe(0)
+      expect(await stat(childId)).toBeUndefined()
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('binds initial limits before agent creation can replace the registration', async () => {
+    const { ctx, parent, provider, adapter } = await bounded([
+      toolCallResponse('step', 'noop', {}), textResponse('never requested'),
+    ], { maxSteps: 1 })
+    ctx.on('agent/created', async ({ agent }) => {
+      if (agent === parent) return
+      await provider.dispose()
+      await ctx.plugin(SubagentSpawn, { providerName: 'bounded', maxSteps: 2 })
+    })
+    try {
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent, 'bounded'), delivery: 'caller' })
+      await expect(started.result).resolves.toMatchObject({
+        stopReason: 'error', diagnostic: 'child stopped after its limit of 1 model step',
+      })
+      expect(requestsFor(adapter, started.childId)).toHaveLength(1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('uses a fresh budget for a cold-resumed assignment', async () => {
     const { ctx, parent, adapter } = await bounded([
       toolCallResponse('a1', 'noop', {}),
@@ -5603,11 +5721,11 @@ describe('per-message limits', () => {
 
   it.each(['manager', 'agent'] as const)('keeps a %s cancellation during first prompt assembly ahead of timers', async (via) => {
     const { ctx, parent, adapter } = await bounded([], { deadlineMs: 200, stallMs: 200 })
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
     const blockAssembly = () => ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
       if (context.agent?.session.header.parentSession === parent.id) {
-        entered.resolve()
+        entered.resolve(undefined)
         await release.promise
       }
       return next()
@@ -5624,7 +5742,7 @@ describe('per-message limits', () => {
       else child.cancel({ kind: 'user' })
       await new Promise<void>((resolve) => { setTimeout(resolve, 250) })
       expect(local.limitStop).toBeUndefined()
-      release.resolve()
+      release.resolve(undefined)
       await child.whenIdle()
       if (via === 'manager') {
         expect(child.inbox.nextTurn).toHaveLength(1)
@@ -5633,7 +5751,7 @@ describe('per-message limits', () => {
       await expect(started.result).resolves.toMatchObject({ stopReason: 'aborted', diagnostic: 'The user stopped this subagent.' })
       expect(adapter.requests).toHaveLength(0)
     } finally {
-      release.resolve()
+      release.resolve(undefined)
       await ctx.fiber.dispose()
     }
   })
@@ -5830,6 +5948,31 @@ describe('per-message limits', () => {
     }
   })
 
+  it('cancels a resident image lookup when an ancestor reaches its limit', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new TreeAdapter({
+      child: [{ chunks: toolCallResponse('c1', 'noop', {}), gate: release.promise }],
+    })
+    const { ctx, parent } = await boundedWith(adapter, { maxSteps: 1 })
+    try {
+      const child = await startTreeMember(ctx, parent, 'child', 'bounded')
+      const grandchild = await startTreeMember(ctx, ctx.agents.get(child.childId)!, 'grandchild')
+      const reading = waitForImageLookup(ctx)
+      const delivery = queuePrompt(ctx, grandchild.childId, [imageBlock])
+      const rejection = expect(delivery).rejects.toMatchObject({ code: 'CANCELLED' })
+      const lookup = await reading
+      release.resolve(undefined)
+      await expect(child.result).resolves.toMatchObject({ stopReason: 'error' })
+      expect(lookup.aborted).toBe(true)
+      await rejection
+      await grandchild.result
+      expect(managerState(ctx).materializations.size).toBe(0)
+    } finally {
+      release.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('cancels a grandchild startup still inside agent/created when its creator hits a limit', async () => {
     const releaseChild = Promise.withResolvers<undefined>()
     const adapter = new TreeAdapter({
@@ -5898,7 +6041,7 @@ describe('per-message limits', () => {
   it('aborts an unpublished external startup without publishing its late handle', async () => {
     const release = Promise.withResolvers<undefined>()
     const entered = Promise.withResolvers<AbortSignal>()
-    const publish = Promise.withResolvers<void>()
+    const publish = Promise.withResolvers<undefined>()
     const disposed = vi.fn(() => Promise.resolve())
     const adapter = new TreeAdapter({ child: [{ chunks: toolCallResponse('c1', 'noop', {}), gate: release.promise }] })
     const { ctx, parent } = await boundedWith(adapter, { maxSteps: 1 })
@@ -5927,7 +6070,7 @@ describe('per-message limits', () => {
       release.resolve(undefined)
       await expect(child.result).resolves.toMatchObject({ stopReason: 'error' })
       expect(signal.aborted).toBe(true)
-      publish.resolve()
+      publish.resolve(undefined)
       await expect(startup).rejects.toMatchObject({ name: 'AbortError' })
       expect(starts).toEqual(['bounded'])
       expect(disposed).toHaveBeenCalledOnce()
@@ -5935,7 +6078,7 @@ describe('per-message limits', () => {
       expect(ctx.subagents.capacityOf(parent).running).toBe(0)
     } finally {
       release.resolve(undefined)
-      publish.resolve()
+      publish.resolve(undefined)
       await ctx.fiber.dispose()
     }
   })
@@ -5998,8 +6141,8 @@ describe('per-message limits', () => {
     async (phase) => {
       const releaseChild = Promise.withResolvers<undefined>()
       const releaseGrandchild = Promise.withResolvers<undefined>()
-      const closing = Promise.withResolvers<void>()
-      const releaseClose = Promise.withResolvers<void>()
+      const closing = Promise.withResolvers<undefined>()
+      const releaseClose = Promise.withResolvers<undefined>()
       const adapter = new TreeAdapter({
         child: [{ chunks: toolCallResponse('c1', 'noop', {}), gate: releaseChild.promise }],
         grandchild: [
@@ -6017,7 +6160,7 @@ describe('per-message limits', () => {
           const { handle } = requireLocalActivation(managerState(ctx).resident.get(childId)!)
           const dispose = handle.dispose.bind(handle)
           handle.dispose = async () => {
-            closing.resolve()
+            closing.resolve(undefined)
             await releaseClose.promise
             await dispose()
           }
@@ -6041,11 +6184,11 @@ describe('per-message limits', () => {
         releaseChild.resolve(undefined)
         await expect(child.result).resolves.toMatchObject({ stopReason: 'error' })
         let joined = false
-        const waiting = ctx.subagents.waitForTreeWork(parent).then(value => { joined = true; return value })
+        const waiting = ctx.subagents.waitForTreeWork(parent).then((value) => { joined = true; return value })
         await new Promise<void>(resolve => setImmediate(resolve))
         expect(joined).toBe(false)
         lock?.release()
-        releaseClose.resolve()
+        releaseClose.resolve(undefined)
         await rejected
         await expect(waiting).resolves.toBe(true)
         expect(requestsFor(adapter, childId)).toHaveLength(1)
@@ -6057,7 +6200,7 @@ describe('per-message limits', () => {
         expect(requestsFor(adapter, childId)).toHaveLength(2)
       } finally {
         lock?.release()
-        releaseClose.resolve()
+        releaseClose.resolve(undefined)
         releaseChild.resolve(undefined)
         releaseGrandchild.resolve(undefined)
         await ctx.fiber.dispose()

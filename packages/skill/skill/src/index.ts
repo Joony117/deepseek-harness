@@ -285,7 +285,9 @@ export interface SkillProvider {
    */
   readonly list: (options: SkillLookupOptions) => Promise<readonly SkillCandidate[] | SkillProviderObservation>
   /**
-   * Load a complete skill body for a previously listed candidate.
+   * Load a complete skill body for a previously listed candidate. When a confirmed
+   * rename cannot return a definition, call the registration's `invalidate()` before
+   * returning `undefined`. A load miss alone does not establish an identity change.
    * @param candidate - the winning candidate originally returned by this provider.
    * @param options - lookup options; `cwd` and `host` select workspace-sensitive skills, `hostIsOnlyMachine` says that
    *   `host` is the Agent's only machine, so host-installed skills come from there alone, and `signal` cancels work.

@@ -303,6 +303,22 @@ describe('LspInstance query and abort', () => {
     })
   })
 
+  it.each(['textDocument/didClose', 'exit'])('finishes teardown when the %s write never completes', async (blocked) => {
+    const methods: unknown[] = []
+    const instance = makeInstance({ LSP_FAKE_DEF: 'null' }, { shutdownTimeoutMs: 200, killGraceMs: 100 },
+      (stdin, message, done) => {
+        const { method } = message as { method?: unknown }
+        methods.push(method)
+        if (method !== blocked) stdin.write(encodeMessage(message), done)
+      })
+    await expect(run(instance, 'goToDefinition')).resolves.toMatchObject({ kind: 'locations', locations: [] })
+    if (blocked === 'textDocument/didClose') expect(instance.dead).toBe(true)
+    await instance.dispose()
+    expect(methods).toContain(blocked)
+    expect(methods).toContain('shutdown')
+    expect(instance.dead).toBe(true)
+  })
+
   it('keeps a settled result but awaits teardown when didClose cannot be written', async () => {
     const instance = makeInstance({
       LSP_FAKE_DEF: 'null',

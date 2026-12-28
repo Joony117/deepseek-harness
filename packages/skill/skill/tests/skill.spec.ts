@@ -910,6 +910,26 @@ describe('SkillRegistry registry', () => {
     expect(listCalls).toBe(2)
   })
 
+  it('rediscovers the next winner when a provider invalidates a hidden rename during load', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SkillRegistry)
+    const original = memorySkill('visible', 'Original', 1)
+    const fallback = memorySkill('visible', 'Fallback', 2)
+    let hidden = false
+    ctx.skills.registerProvider(control => ({
+      name: 'memory',
+      list: () => Promise.resolve(hidden ? [fallback] : [original, fallback]),
+      get: () => {
+        hidden = true
+        control.invalidate()
+        return Promise.resolve(undefined)
+      },
+    }))
+    expect(await ctx.skills.list()).toMatchObject([{ description: 'Original' }])
+    await expect(ctx.skills.get('visible')).resolves.toBeUndefined()
+    expect(await ctx.skills.list()).toMatchObject([{ description: 'Fallback' }])
+  })
+
   it('returns undefined when a discovered candidate disappears before loading', async () => {
     const ctx = new Context()
     await ctx.plugin(SkillRegistry)

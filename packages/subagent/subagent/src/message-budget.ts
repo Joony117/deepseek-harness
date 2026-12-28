@@ -73,8 +73,8 @@ export class MessageBudget {
    */
   claimed(messageId: MessageId): void {
     const now = performance.now()
-    if (this.expired(now)) return
-    if (!this.parentMessages.delete(messageId)) return
+    const renew = this.parentMessages.delete(messageId)
+    if (this.expired(now) || !renew) return
     this.steps = 0
     this.spentMs = 0
     if (this.runningSince === undefined) return
@@ -85,6 +85,13 @@ export class MessageBudget {
   running(): void {
     if (this.done || this.suspended || this.runningSince !== undefined) return
     this.resume(performance.now())
+  }
+
+  /** A new live turn can follow cancellation without an idle status change. */
+  turnStarted(): void {
+    if (!this.suspended) return
+    this.suspended = false
+    this.running()
   }
 
   /** Bank elapsed running time and end any cancellation suspension. */

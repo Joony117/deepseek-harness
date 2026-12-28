@@ -173,7 +173,8 @@ export class LspInstance {
       // the next queued query's document lifecycle overlap the still-active request.
       if (opened && !this.dead) {
         try {
-          await this.connection.notify('textDocument/didClose', { textDocument: { uri } })
+          using grace = deadline(undefined, this.spec.killGraceMs, 'LSP_CLOSE_GRACE')
+          await abortable(this.connection.notify('textDocument/didClose', { textDocument: { uri } }), grace.signal)
         } catch (_closeFailure: unknown) {
           // A close-write failure does not replace the settled result/error, but the instance can no
           // longer be trusted. The provider re-awaits this teardown and owns failure reporting.
@@ -301,7 +302,7 @@ export class LspInstance {
   /** Best-effort LSP `shutdown`/`exit`, including process close, bounded by `signal`. */
   private async gracefulShutdown(signal: AbortSignal): Promise<void> {
     await abortable(this.connection.request('shutdown', null), signal)
-    await this.connection.notify('exit', null)
+    await abortable(this.connection.notify('exit', null), signal)
     await abortable(this.connection.closed, signal)
   }
 

@@ -34,6 +34,14 @@ function config(providerId: string, server: LspLocalServerConfig): Config {
 }
 
 describe('lsp-stdio provider resolution', () => {
+  it('leaves time for forced process cleanup within the CLI five-second shutdown window', () => {
+    const server = LspLocal.Config(config('example', {
+      command: process.execPath, extensionToLanguage: { '.ts': 'typescript' },
+    })).servers.example!
+    expect(server.shutdownTimeoutMs).toBe(2_000)
+    expect(server.shutdownTimeoutMs! + server.killGraceMs!).toBeLessThan(5_000)
+  })
+
   it('resolves a bare command on the child PATH and registers the provider', async () => {
     // A tiny executable script placed on a custom PATH dir: the load-time resolver must find it.
     const bin = join(root, 'bin')

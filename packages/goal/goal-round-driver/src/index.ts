@@ -177,15 +177,16 @@ export function apply(ctx: Context): void {
       if (!readyAfterCheckpoint(state)) return
     }
 
-    const goal = currentGoal(state)
+    let goal = currentGoal(state)
     if (!drivable(goal)) return
-    // A round started while descendants progress would only wait for them.
-    // Every goal mutation requests a checkpoint, so passing the recheck
-    // proves this goal view is still current.
     const subagents = ctx.get('subagents')
     if (subagents !== undefined) {
       await Promise.race([subagents.waitForTreeWork(agent), unloading.promise])
       if (!readyAfterCheckpoint(state)) return
+      // Disarming changes runtime authority without requesting a durable checkpoint.
+      const latest = currentGoal(state)
+      if (!drivable(latest) || latest.id !== goal.id || latest.revision !== goal.revision) return
+      goal = latest
     }
     if (goal.roundsStarted >= goal.maxGoalRounds) {
       ctx.goals.block(agent, goalRef(goal), {

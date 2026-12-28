@@ -132,10 +132,12 @@ function preflight(
     if (row.group) row.group = false
     report(row, reason)
   }
-  const check = (rows: EntryOptions[], base: string): boolean => {
+  const check = (rows: EntryOptions[], base: string, inheritedDisabled = false): boolean => {
     let blocked = false
     for (const row of rows) {
-      if (row.disabled === true && !row.group) continue
+      // The Loader always enables group rows, but their disabled flags apply to ordinary descendants.
+      const disabled = inheritedDisabled || row.disabled === true
+      if (disabled && !row.group) continue
       const conflict = denial(row, base)
       if (conflict !== undefined) {
         deny(row, conflict)
@@ -144,9 +146,9 @@ function preflight(
       }
       // The `group` marker, not the module name, is what makes a row another tree carrier.
       if ((row.group === true || row.name === 'cordis:group' || row.name === '@deepseek-ai/cordis-plugin-group')
-        && Array.isArray(row.config) && check(row.config as EntryOptions[], base)) blocked = true
+        && Array.isArray(row.config) && check(row.config as EntryOptions[], base, disabled)) blocked = true
       if (row.name !== 'cordis:include' && row.name !== '@deepseek-ai/cordis-plugin-include') continue
-      const reached = includedConflicts(row, base)
+      const reached = includedConflicts(row, base, disabled)
       if (reached !== undefined) {
         deny(row, reached)
         blocked = true
@@ -155,7 +157,7 @@ function preflight(
     return blocked
   }
   /** Whether a native Include reaches a denied plugin; an unreadable one has no compatibility opinion. */
-  const includedConflicts = (row: EntryOptions, base: string): string | undefined => {
+  const includedConflicts = (row: EntryOptions, base: string, disabled: boolean): string | undefined => {
     const config = row.config as { path?: unknown; patches?: PatchOptions[]; initial?: EntryOptions[] } | undefined
     if (typeof config?.path !== 'string' || !['.yml', '.yaml', '.json'].includes(extname(config.path))) {
       // A dynamic Include is resolved by the Include plugin itself; this walk cannot judge its rows.
@@ -174,7 +176,7 @@ function preflight(
       }
       if (!Array.isArray(data)) return undefined
       const children = applyEntryPatches(data as EntryOptions[], structuredClone(config.patches), patchWarning(ctx)).data
-      return check(children, pathToFileURL(filename).href)
+      return check(children, pathToFileURL(filename).href, disabled)
         ? `its included file ${filename} reaches an incompatible plugin, and that file is never rewritten`
         : undefined
     } finally {

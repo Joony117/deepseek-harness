@@ -11,18 +11,20 @@
  */
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
-import { executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
+import { executeDefinitionFixture, executeToolFixture } from '@deepseek-ai/dsh-tool-testkit'
 
 import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import { provideWorkingDirectoryFixture } from '@deepseek-ai/dsh-agent-loop-testkit'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import type { ExecHostRegistry } from '@deepseek-ai/dsh-exec-host'
+import { TextRetainer } from '@deepseek-ai/dsh-output-retention'
 import { Context } from '@deepseek-ai/cordis'
 import { createScope, type Scope } from '@deepseek-ai/dsh-scope'
 import { join, sep } from 'node:path'
 import { createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import SystemPrompt, { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, type ToolCallParent, type ToolExecution, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { TOOL_ABORTED_BEFORE_DISPATCH, type ToolHostId, type ToolCallParent, type ToolExecution, type ToolExecutionToken } from '@deepseek-ai/dsh-tools'
 import { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import type { SubprocessCollectedOutputs, SubprocessHandle, SubprocessOutcome, SubprocessOutputRead, SubprocessOutputReader, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -198,6 +200,7 @@ class FakeSpill extends SpillStore {
 interface SetupOptions {
   config?: Partial<ToolFsSearch.Config>
   spill?: boolean
+  hosts?: Pick<ExecHostRegistry, 'define' | 'handle'>
 }
 
 const DEFAULT_CONFIG = { sampleOverCapGlobResults: true } satisfies ToolFsSearch.Config
@@ -215,6 +218,7 @@ async function setup(options: SetupOptions = {}) {
   await ctx.plugin(FakeSubprocess)
   const subprocess = ctx.subprocess as FakeSubprocess
   if (options.spill === true) await ctx.plugin(FakeSpill)
+  if (options.hosts !== undefined) ctx.provide('execHosts', options.hosts as ExecHostRegistry)
   const fiber = await ctx.plugin(ToolFsSearch, { ...DEFAULT_CONFIG, ...options.config })
   const spill = options.spill === true ? ctx.get('spillStore') as FakeSpill : undefined
   return { ctx, subprocess, spill, fiber, warnings }
@@ -252,6 +256,52 @@ function matchLine(path: string, lineNumber: number, lineText: string): string {
 
 /** The model-facing note that marks a partial search result. */
 const PARTIAL_NOTE = '(Incomplete result: ripgrep reported an error for part of this search, so some results are missing.)'
+
+describe('execution-host path semantics', () => {
+  it.each([
+    { platform: 'linux', cwd: '/work', slash: '/' },
+    { platform: 'win32', cwd: 'C:\\work', slash: '\\' },
+  ])('relativizes and samples $platform paths through the exec-host result schema', async ({ platform, cwd, slash }) => {
+    const display = ['src/vendor/a', 'src/vendor/b', 'src/app/c'].map(path => path.replaceAll('/', slash))
+    const absolute = display.map(path => cwd + slash + path)
+    const hosts: Pick<ExecHostRegistry, 'define' | 'handle'> = {
+      handle: value => value as ReturnType<ExecHostRegistry['handle']>,
+      define: (fn, options) => async (_handle, args) => {
+        const host = {
+          platform, cwd, ripgrep: 'rg',
+          exec: (argv: readonly string[]) => Promise.resolve({
+            exitCode: 0, signal: null, stderr: '', stdoutTruncated: false, stderrTruncated: false,
+            stdout: argv.includes('--files') ? absolute.join('\n') : matchLine(absolute[0]!, 1, 'needle'),
+          }),
+        }
+        return options.result.parse(await fn(args, host as never))
+      },
+    }
+    const { ctx, spill } = await setup({ spill: true, config: { globMaxResults: 2 }, hosts })
+    const remote = (name: string, pattern: string) => {
+      const tool = ctx.tools.get(name)!
+      const resolveHost = () => ({ id: brandString<ToolHostId>('remote'), cwd })
+      return executeDefinitionFixture(ctx, { ...tool, origin: tool, resolveHost }, {
+        signal: testToolSignal, callId: brandString<ToolCallId>(`remote-${name}`),
+        name, arguments: { pattern, path: cwd + slash + 'src' }, agent: agent('/local') as never,
+      })
+    }
+    const glob = await remote('glob', '*')
+    expect(glob.meta).toEqual({ shape: 'paths', paths: [display[0], display[2]], truncated: true, total: 3 })
+    expect(text(glob)).toContain(`${display[0]}\n${display[2]}\n`)
+    expect(spill?.saves[0]?.content).toBe(display.join('\n'))
+    const grep = await remote('grep', 'needle')
+    expect(text(grep)).toContain(`${display[0]}\nLine 1: needle`)
+    expect(text(grep)).not.toContain(cwd)
+  })
+
+  it('keeps POSIX filename backslashes and recognizes both Windows separators', () => {
+    expect(sampleAcrossTopLevel(['old\\one', 'old\\two', 'src/a'], 2, '.', false).total).toBe(3)
+    expect(sampleAcrossTopLevel(['src/a/1', 'src\\a\\2', 'src/b/3'], 2, 'src/', true).items)
+      .toEqual(['src/a/1', 'src/b/3'])
+    expect(toWorkdirRelative('D:\\other.ts', 'C:\\work', 'win32')).toBe('D:\\other.ts')
+  })
+})
 
 describe('registration', () => {
   it('registers glob and grep unconditionally with their prompt sections', async () => {
@@ -522,10 +572,7 @@ describe('workdir derivation and signal forwarding', () => {
     // or after target execution; the original provider error remains chained.
     const { ctx, subprocess } = await setup()
     const controller = new AbortController()
-    subprocess.handler = () => {
-      controller.abort('cancel search')
-      return { reject: new Error('spawn ENOENT') }
-    }
+    subprocess.handler = () => ({ reject: new Error('spawn ENOENT') })
 
     const result = await call(ctx, 'grep', { pattern: 'x' }, { signal: controller.signal })
 
@@ -533,6 +580,18 @@ describe('workdir derivation and signal forwarding', () => {
     expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_FAILED' } })
     expect(text(result)).toContain('subprocess failed before reporting an outcome')
     expect(text(result)).not.toContain('could not start')
+  })
+
+  it('reports cancellation when handle.done rejects after abort', async () => {
+    const { ctx, subprocess } = await setup()
+    const controller = new AbortController()
+    subprocess.handler = () => {
+      controller.abort('cancel search')
+      return { reject: new Error('provider stopped') }
+    }
+    const result = await call(ctx, 'grep', { pattern: 'x' }, { signal: controller.signal })
+    expect(result.error).toMatchObject({ info: { name: 'SearchError', code: 'SEARCH_ABORTED' } })
+    expect(text(result)).toContain('aborted before completion')
   })
 
   it('classifies a synchronous spawn-creation throw as SEARCH_FAILED', async () => {
@@ -617,6 +676,21 @@ describe('exit semantics and failure classification', () => {
     const result = await call(ctx, 'glob', { pattern: '[' })
     expect(result.error).toMatchObject({ info: { code: 'SEARCH_INVALID_PATTERN' } })
   })
+
+  it.each(['regex parse error', 'tree/error parsing glob.txt', 'tree/regex parse error.txt'])(
+    'treats %s as a path when ripgrep reports an I/O error',
+    async (path) => {
+      const { ctx, subprocess } = await setup()
+      const stderr = { text: `rg: ${path}: Permission denied (os error 13)` }
+      subprocess.handler = () => runResult('ok.ts\n', { exitCode: 2, stderr })
+      const partial = await call(ctx, 'glob', { pattern: '*' })
+      expect(partial.isError).toBe(false)
+      expect(text(partial)).toContain(stderr.text)
+      subprocess.handler = () => runResult('', { exitCode: 2, stderr })
+      const failed = await call(ctx, 'glob', { pattern: '*' })
+      expect(failed.error).toMatchObject({ info: { code: 'SEARCH_FAILED' } })
+    },
+  )
 
   it('other nonzero exits are SEARCH_FAILED carrying the stderr excerpt', async () => {
     const { ctx, subprocess } = await setup()
@@ -1191,6 +1265,22 @@ describe('grep results', () => {
   it('strips a CRLF terminator from the matched line text', () => {
     const matches = parseGrepMatches(`${matchLine('a.txt', 1, 'windows line\r\n')}\n`)
     expect(matches[0]?.line).toBe('windows line')
+  })
+
+  it.each([false, true])('previews the inline page once and the remaining lines only for a spill (store: %s)', async (spill) => {
+    const { ctx, subprocess } = await setup({ config: { grepMaxMatches: 2 }, spill })
+    const lines = ['unique-first', 'unique-second', 'unique-omitted']
+    subprocess.handler = () => runResult(lines.map((line, index) => matchLine('a.ts', index + 1, line)).join('\n'))
+    const preview = vi.spyOn(TextRetainer.prototype, 'push')
+    try {
+      const result = await call(ctx, 'grep', { pattern: 'unique' }, { agent: agent('/w') })
+      const inspected = preview.mock.calls.map(([line]) => line).filter(line => typeof line === 'string' && lines.includes(line))
+      expect(inspected).toEqual(spill ? lines : lines.slice(0, 2))
+      expect(text(result)).toContain('Found 2 of 3 matches')
+      expect(result.meta).toMatchObject({ total: 3, truncated: true })
+    } finally {
+      preview.mockRestore()
+    }
   })
 
   it('caps at grepMaxMatches and spills the full formatted match list', async () => {

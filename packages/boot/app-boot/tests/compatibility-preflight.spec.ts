@@ -324,6 +324,23 @@ describe('manifest resolution', () => {
     expect(prepareProfileEntries(ctx, rows, base)).toEqual([{ id: 'row', name: 'denied-plugin' }])
   })
 
+  it('inherits static disablement through groups while strict preflight still checks group plugins', () => {
+    vi.stubEnv('DSH_STRICT_STARTUP', '1')
+    const f = fixture()
+    f.plugin('denied-plugin', { peer: '^9.0.0' })
+    const base = pathToFileURL(f.dir).href + '/'
+    const ctx = context(f)
+    const leaf = { id: 'leaf', name: 'denied-plugin', disabled: false }
+    const nested = { id: 'nested', name: 'cordis:group', group: true, config: [leaf] }
+    const group = { id: 'off', name: 'cordis:group', group: true, disabled: true, config: [leaf, nested] }
+    expect(prepareProfileEntries(ctx, [group], base)).toEqual([group])
+    expect(() => prepareProfileEntries(ctx, [{ ...group, config: [{ ...nested, name: 'denied-plugin' }] }], base))
+      .toThrow(/row "nested" is incompatible/)
+    expect(() => prepareProfileEntries(ctx, [{ ...group, disabled: false }], base))
+      .toThrow(/row "leaf" is incompatible/)
+    expect(f.warnings).toEqual([])
+  })
+
   it('refuses an incompatible preset row without an id in strict mode', () => {
     vi.stubEnv('DSH_STRICT_STARTUP', '1')
     const f = fixture()
@@ -343,8 +360,8 @@ describe('manifest resolution', () => {
     const include = { id: 'include', name: 'cordis:include', config: { path: pathToFileURL(path).href } }
     const group = { id: 'group', name: 'cordis:group', group: true, config: [include] }
     await expect(f.run([{ insert: [group] }])).rejects.toMatchObject({
-      message: expect.stringContaining('preflight: plugin tree failed to load: strict startup:'),
-      cause: { name: 'ProfileCompatibilityError', plugin: 'row "nested"', reason: expect.stringContaining('denied-plugin@1.0.0') },
+      message: expect.stringContaining('preflight: plugin tree failed to load: strict startup:') as string,
+      cause: { name: 'ProfileCompatibilityError', plugin: 'row "nested"', reason: expect.stringContaining('denied-plugin@1.0.0') as string },
     })
     expect(existsSync(join(f.dir, 'effects'))).toBe(false)
     expect(f.warnings.join('\n')).not.toContain('disabling profile plugin')

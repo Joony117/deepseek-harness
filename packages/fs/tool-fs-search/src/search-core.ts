@@ -6,7 +6,7 @@
  * @module @deepseek-ai/dsh-tool-fs-search/search-core
  */
 
-import { isAbsolute, relative, sep } from 'node:path'
+import { posix, win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { spawnRipgrep } from '@deepseek-ai/dsh-util-ripgrep'
 export { resolveRgPath } from '@deepseek-ai/dsh-util-ripgrep'
@@ -91,6 +91,8 @@ export interface RipgrepRun {
   stdout: string
   /** The resolved working directory the command ran in (the display-relativization base). */
   workdir: string
+  /** The platform running ripgrep determines how to interpret its paths. */
+  platform: string
   /** ripgrep's exit status: 0 found results, 1 found none, 2 reported an error on some paths. */
   exitCode: number
   /** The stderr diagnostic excerpt, trimmed and marked when the seam dropped bytes; empty when ripgrep wrote none. */
@@ -128,7 +130,7 @@ function stderrExcerpt(stderrText: string, truncated: boolean): string {
  * occur — a launch failure rejects at spawn (see {@link runRipgrep}).
  */
 function classifyRunFailure(toolName: string, { exitCode, stderr, stderrTail }: RipgrepRun): SearchError {
-  if (/regex parse error|error parsing glob/i.test(stderrTail)) {
+  if (/^rg: (?:regex parse error:$|error parsing glob '.*': )/imu.test(stderrTail)) {
     return new SearchError(`${toolName} pattern rejected by ripgrep: ${stderr}`, 'SEARCH_INVALID_PATTERN')
   }
   return new SearchError(`${toolName} search failed (exit ${exitCode})${stderr.length > 0 ? `: ${stderr}` : ''}`, 'SEARCH_FAILED')
@@ -202,6 +204,13 @@ export function withPartialDiagnostics(text: string, incomplete: string | undefi
   return incomplete.length > 0 ? `${text}\n\n${incomplete}\n\n${PARTIAL_SEARCH_NOTE}` : `${text}\n\n${PARTIAL_SEARCH_NOTE}`
 }
 
+/** An abort can race either process creation or settlement. */
+function checkSearchAbort(toolName: string, signal: AbortSignal, cause?: unknown): void {
+  if (signal.aborted) {
+    throw new SearchError(`${toolName} was aborted before completion (tool timeout or caller cancellation)`, 'SEARCH_ABORTED', { cause })
+  }
+}
+
 /** Exit facts and retained output of one finished `rg` process, run locally or on an execution host. */
 export interface RipgrepOutcome {
   /** Exit code; null when a signal ended the process. */
@@ -234,10 +243,8 @@ export interface RipgrepOutcome {
  */
 export function interpretRipgrep(
   toolName: string, signal: AbortSignal, outcome: RipgrepOutcome, rawOutputMaxBytes: number, discarded: string,
-): Omit<RipgrepRun, 'workdir'> {
-  if (signal.aborted) {
-    throw new SearchError(`${toolName} was aborted before completion (tool timeout or caller cancellation)`, 'SEARCH_ABORTED')
-  }
+): Omit<RipgrepRun, 'workdir' | 'platform'> {
+  checkSearchAbort(toolName, signal)
   if (outcome.signal !== null || outcome.exitCode === null) {
     throw new SearchError(`${toolName} search command was killed by signal ${outcome.signal ?? '(unknown)'}`, 'SEARCH_FAILED')
   }
@@ -278,8 +285,8 @@ export function interpretRipgrep(
  * racing the pre-check, a rejected `@vscode/ripgrep` resolution) reports that
  * the command could not start, while a rejection of `handle.done` reports a
  * provider failure without claiming whether execution began. Both become
- * `SEARCH_FAILED` with the original as `cause`; an abort already observed by
- * creation time becomes `SEARCH_ABORTED` instead.
+ * `SEARCH_FAILED` with the original as `cause` unless the caller has aborted,
+ * in which case either reports `SEARCH_ABORTED`.
  *
  * @param ctx - the plugin context; execution uses its `subprocess` service.
  * @param exec - the tool-execution context; supplies the owning Agent and the abort signal.
@@ -299,9 +306,7 @@ export async function runRipgrep(
   graceMs: number,
   stderrMaxBytes: number,
 ): Promise<RipgrepRun> {
-  if (exec.signal.aborted) {
-    throw new SearchError(`${toolName} was aborted before completion (tool timeout or caller cancellation)`, 'SEARCH_ABORTED')
-  }
+  checkSearchAbort(toolName, exec.signal)
   const workdir = exec.agent === undefined
     ? process.cwd()
     : await ctx.workingDirectory.ensure(exec.agent, exec.signal)
@@ -319,21 +324,14 @@ export async function runRipgrep(
       signal: exec.signal,
     } satisfies SubprocessSpawnSpec)
   } catch (error: unknown) {
-    // Node's spawn() throws synchronously for a NUL in argv, and the local
-    // impl can throw synchronously when the signal aborts between the check
-    // above and this call (or when the platform-package resolution rejects).
-    // The static narrowing that proves this re-check "always false" cannot
-    // see AbortSignal state changes.
-    // oxlint-disable-next-line typescript/no-unnecessary-condition
-    if (exec.signal.aborted) {
-      throw new SearchError(`${toolName} was aborted before completion (tool timeout or caller cancellation)`, 'SEARCH_ABORTED')
-    }
+    checkSearchAbort(toolName, exec.signal, error)
     throw new SearchError(`${toolName} could not start its search command (ripgrep launch failed)`, 'SEARCH_FAILED', { cause: error })
   }
   let outcome: SubprocessOutcome
   try {
     outcome = await handle.done
   } catch (error: unknown) {
+    checkSearchAbort(toolName, exec.signal, error)
     throw new SearchError(`${toolName} subprocess failed before reporting an outcome (ripgrep provider failure)`, 'SEARCH_FAILED', { cause: error })
   }
   const stdout = handle.collected.stdout?.readFrom(0)
@@ -346,7 +344,7 @@ export async function runRipgrep(
     stdout: stdout.text, stdoutTruncated: stdout.lossy, stderr: stderr.text, stderrTruncated: stderr.lossy,
   }
   const discarded = `produced more raw output than the subprocess seam retained within the ${rawOutputMaxBytes}-byte cap`
-  return { ...interpretRipgrep(toolName, exec.signal, finished, rawOutputMaxBytes, discarded), workdir }
+  return { ...interpretRipgrep(toolName, exec.signal, finished, rawOutputMaxBytes, discarded), workdir, platform: process.platform }
 }
 
 /**
@@ -359,13 +357,15 @@ export async function runRipgrep(
  *
  * @param path - one path as ripgrep printed it.
  * @param workdir - the resolved workdir the command ran in.
+ * @param platform - platform that ran ripgrep, defaulting to the local host.
  * @returns the workdir-relative display path when possible, else `path` unchanged.
  */
-export function toWorkdirRelative(path: string, workdir: string): string {
-  if (!isAbsolute(path)) return path
-  const rel = relative(workdir, path)
+export function toWorkdirRelative(path: string, workdir: string, platform: string = process.platform): string {
+  const paths = platform === 'win32' ? win32 : posix
+  if (!paths.isAbsolute(path)) return path
+  const rel = paths.relative(workdir, path)
   if (rel.length === 0) return '.'
-  if (rel === '..' || rel.startsWith(`..${sep}`)) return path
+  if (paths.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${paths.sep}`)) return path
   return rel
 }
 
@@ -406,9 +406,12 @@ export function previewLine(line: string, maxBytes: number): string {
  * @returns the retention outcome over the previewed matches.
  */
 export function retainGrepMatches(matches: GrepMatch[], maxMatches: number, maxLineBytes: number): RetainedItems<GrepMatch> {
-  const retainer = new ItemRetainer<GrepMatch>({ kind: 'head', maxItems: maxMatches })
-  for (const match of matches) retainer.push({ ...match, line: previewLine(match.line, maxLineBytes) })
-  return retainer.finish()
+  const items = matches.slice(0, maxMatches).map(match => ({ ...match, line: previewLine(match.line, maxLineBytes) }))
+  const count = matches.length - items.length
+  return {
+    items, kept: items.length, seen: matches.length, truncated: count > 0,
+    omitted: count > 0 ? { kind: 'exact', count } : { kind: 'none' },
+  }
 }
 
 /**
@@ -440,14 +443,14 @@ export function retainGlobPaths(paths: string[], maxResults: number): RetainedIt
  * @param ctx - the plugin context; `spillStore` is looked up opportunistically.
  * @param exec - the tool-execution context; supplies the owning session, tool name, and call id.
  * @param suggestedName - the backend-sanitized filename hint (e.g. `grep-results.txt`).
- * @param content - the complete formatted result to persist.
+ * @param content - complete text or a formatter called once only when an owner and store are available.
  * @returns the saved spill reference, or `undefined` when the result could not be saved.
  */
 export async function trySaveFormattedResult(
   ctx: Context,
   exec: ToolExecution,
   suggestedName: string,
-  content: string,
+  content: string | (() => string),
 ): Promise<SpillRef | undefined> {
   const sessionId = exec.agent?.session.header.id
   if (sessionId === undefined) {
@@ -463,7 +466,7 @@ export async function trySaveFormattedResult(
     owner: { sessionId },
     source: { kind: 'tool', toolName: exec.name, callId: exec.callId, label: 'result' },
     suggestedName,
-    content,
+    content: typeof content === 'string' ? content : content(),
   }
   try {
     return await spillStore.saveText(save)

@@ -278,6 +278,21 @@ describe('FileSystemSkillProvider', () => {
     expect((await ctx.skills.get('hidden', { cwd }))?.content).toBe('Runtime body.')
   })
 
+  it('evicts a cached winner renamed to an excluded name without a watcher or mutation notification', async () => {
+    const home = await tempDir('skill-hidden-winner')
+    const root = join(home, 'custom')
+    await writeSkill(root, 'visible', 'Originally visible')
+    const ctx = await setupLocal(home, {
+      includeDefaultRoots: false, customSkillDirs: [root], excludeSkills: ['hidden'], watch: false,
+    })
+    onTestFinished(() => ctx.fiber.dispose())
+    expect(await ctx.skills.list()).toMatchObject([{ name: 'visible' }])
+    await writeFile(join(root, 'visible/SKILL.md'), '---\nname: hidden\ndescription: Renamed skill\n---\n\nHidden body.\n')
+    await expect(ctx.skills.get('visible')).resolves.toBeUndefined()
+    await expect(ctx.skills.list()).resolves.toEqual([])
+    await expect(ctx.skills.get('hidden')).resolves.toBeUndefined()
+  })
+
   it('rejects excluded candidates before file access and checks the current name on a stale locator', async () => {
     const root = await tempDir('skill-stale-locator')
     await writeSkill(root, 'visible', 'Initially visible')
@@ -302,8 +317,9 @@ describe('FileSystemSkillProvider', () => {
     const path = join(root, 'visible/SKILL.md')
     await writeFile(path, '---\nname: hidden\ndescription: Renamed skill\n---\n\nHidden body.\n')
     expect(await provider.get(candidate, {})).toBeUndefined()
-    provider.observeHostMutation(path)
     expect(invalidate).toHaveBeenCalledOnce()
+    provider.observeHostMutation(path)
+    expect(invalidate).toHaveBeenCalledTimes(2)
     expect(await provider.list({})).toEqual([])
   })
 

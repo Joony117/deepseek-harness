@@ -320,8 +320,8 @@ export interface SubagentProvider {
    */
   readonly continuable?: true
   /**
-   * Limits for local execution, read by provider name on creation and cold
-   * resume. A missing registration leaves that activation unbounded. A limit
+   * Local creation binds the selected provider's limits at dispatch. Cold
+   * resume reads them by name and is unbounded if unregistered. A limit
    * stops the child's subtree and reports an error with any partial output.
    */
   readonly messageLimits?: SubagentMessageLimits | undefined

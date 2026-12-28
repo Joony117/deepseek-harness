@@ -99,6 +99,8 @@ export type ActivationResource =
      * no input was claimed since.
      */
     omitClosingText: boolean
+    /** A child lock admits at most one image lookup. Closing cancels that lookup. */
+    imageLookup?: AbortController
     /** Absent on maintenance restorations and unbounded executions. */
     budget: MessageBudget | undefined
     /** Set only when this child's own limit initiated teardown. */

@@ -13,7 +13,7 @@ import { spawnSync } from 'node:child_process'
 import { win32 } from 'node:path'
 import type { SubprocessTerminalSignal } from '@deepseek-ai/dsh-subprocess'
 import { createLazyRequire } from '@deepseek-ai/dsh-lazy-require'
-import type { ProcessIdentity, ProcessInspector, ProcessSnapshot } from './process-inspector.ts'
+import type { ProcessIdentity, ProcessInspector, ProcessObservation, ProcessSnapshot } from './process-inspector.ts'
 
 type Koffi = typeof import('koffi')['default']
 type KoffiType = ReturnType<Koffi['pointer']>
@@ -103,9 +103,15 @@ export class WindowsProcessInspector implements ProcessInspector {
     return false
   }
 
-  isAlive(identity: ProcessIdentity): boolean {
+  observe(identity: ProcessIdentity): ProcessObservation {
     const state = this.internals.processState(identity.pid)
-    return state?.active === true && state.started === identity.started
+    if (state === undefined) return 'unknown'
+    if (state.started !== identity.started || !state.active) return 'exited'
+    return 'alive'
+  }
+
+  isAlive(identity: ProcessIdentity): boolean {
+    return this.observe(identity) === 'alive'
   }
 
   snapshot(): ProcessSnapshot {
@@ -328,7 +334,7 @@ function windowsProcessState(bindings: Win32Bindings, pid: number): WindowsProce
     const user = allocNative(FILETIME, 1)
     /* v8 ignore next -- a GetProcessTimes failure after a successful open races process exit and
        cannot be staged deterministically; the absent-process path is covered and the caller
-       treats undefined as a detector miss. */
+       treats undefined as an unknown observation. */
     if (bindings.getProcessTimes(handle, creation, exit, kernel, user) === 0) return undefined
     const record = koffi.decode(creation, FILETIME) as { dwLowDateTime: number; dwHighDateTime: number }
     const wait = bindings.waitForSingleObject(handle, 0)

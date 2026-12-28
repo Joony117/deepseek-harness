@@ -32,7 +32,7 @@ export const inject = ['fs', 'lsp', 'subprocess']
 const DEFAULT_MAX_MESSAGE_BYTES = 16_000_000
 const DEFAULT_MAX_STDERR_BYTES = 1_000_000
 const DEFAULT_MAX_DOCUMENT_BYTES = 4_000_000
-const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 2_000
 const DEFAULT_KILL_GRACE_MS = 2_000
 
 /** One configured local language server and its host bounds. */
@@ -55,9 +55,9 @@ export interface LspLocalServerConfig {
   maxStderrBytes?: number
   /** Largest source file this host will open (bytes). Default 4000000. */
   maxDocumentBytes?: number
-  /** Graceful `shutdown`/`exit` budget before escalation (ms). Default 5000. */
+  /** Graceful `shutdown`/`exit` budget before escalation (ms). Default 2000. */
   shutdownTimeoutMs?: number
-  /** Request-cancel and SIGTERM→SIGKILL grace (ms). Default 2000. */
+  /** Request-cancel, didClose write and SIGTERM→SIGKILL grace (ms). Default 2000. */
   killGraceMs?: number
 }
 

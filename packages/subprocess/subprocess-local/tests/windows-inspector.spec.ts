@@ -1,5 +1,7 @@
 import { spawnSync as nodeSpawnSync } from 'node:child_process'
 import { describe, expect, it, vi } from 'vitest'
+import type { IPty } from 'node-pty'
+import { LocalTerminalHandle } from '../src/terminal.ts'
 import {
   createWindowsProcessInspector,
   isInvalidHandle,
@@ -189,6 +191,90 @@ describe('WindowsProcessInspector (injected internals)', () => {
     const fake = fakeInternals()
     expect(createWindowsProcessInspector(fake.internals)).toBeInstanceOf(WindowsProcessInspector)
     expect(createWindowsProcessInspector()).toBeInstanceOf(WindowsProcessInspector)
+  })
+})
+
+describe('Windows terminal cleanup observations', () => {
+  function terminal() {
+    let state: WindowsProcessState | undefined = { started: 'initial', active: true }
+    let exit: ((event: { exitCode: number }) => void) | undefined
+    const released = vi.fn()
+    const taskkill = vi.fn<(pid: number, force: boolean) => void>()
+    const inspector = createWindowsProcessInspector({
+      snapshot: () => [{ pid: 42, parentPid: 0 }],
+      processState: () => state,
+      taskkill,
+    })
+    const pty: Pick<IPty, 'pid' | 'onData' | 'onExit'> = {
+      pid: 42,
+      onData: () => ({ dispose: vi.fn() }),
+      onExit: (listener) => {
+        exit = listener
+        return { dispose: () => { exit = undefined } }
+      },
+    }
+    const handle = new LocalTerminalHandle(pty as IPty, inspector, 50, 'win32', undefined, undefined, undefined, released)
+    return {
+      handle, taskkill, released,
+      observe: () => inspector.observe({ pid: 42, started: 'initial' }),
+      setState: (next: WindowsProcessState | undefined) => { state = next },
+      emitExit: () => { exit?.({ exitCode: 7 }) },
+    }
+  }
+
+  it.each(['unreadable', 'lost after TERM', 'surviving'])('retains the listener and ownership for a %s shell', async (failure) => {
+    vi.useFakeTimers()
+    try {
+      const t = terminal()
+      if (failure === 'unreadable') t.setState(undefined)
+      if (failure === 'lost after TERM') t.taskkill.mockImplementationOnce(() => { t.setState(undefined) })
+      const failed = expect(t.handle.terminate()).rejects.toMatchObject({ code: 'SUBPROCESS_RUNNER_FAILED' })
+      await vi.advanceTimersByTimeAsync(110)
+      await failed
+      expect(t.released).not.toHaveBeenCalled()
+      expect(t.handle.running).toBe(true)
+      if (failure === 'unreadable') expect(t.taskkill).not.toHaveBeenCalled()
+      if (failure === 'lost after TERM') expect(t.taskkill).toHaveBeenCalledExactlyOnceWith(42, false)
+      if (failure === 'surviving') expect(t.taskkill.mock.calls).toEqual([[42, false], [42, true]])
+      t.emitExit()
+      await expect(t.handle.done).resolves.toEqual({ exitCode: 7, signal: null })
+      await t.handle.terminate()
+      expect(t.released).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('retries an unknown identity and stops only a confirmed live shell', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = terminal()
+      t.setState(undefined)
+      expect(t.observe()).toBe('unknown')
+      t.taskkill.mockImplementationOnce(() => { t.setState({ started: 'initial', active: false }) })
+      const closing = t.handle.terminate()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(t.taskkill).not.toHaveBeenCalled()
+      t.setState({ started: 'initial', active: true })
+      expect(t.observe()).toBe('alive')
+      await vi.advanceTimersByTimeAsync(50)
+      await closing
+      expect(t.observe()).toBe('exited')
+      expect(t.taskkill).toHaveBeenCalledExactlyOnceWith(42, false)
+      await expect(t.handle.done).resolves.toEqual({ exitCode: null, signal: null })
+      expect(t.released).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('accepts identity replacement as exit without signalling the new process', async () => {
+    const t = terminal()
+    t.setState({ started: 'replacement', active: true })
+    expect(t.observe()).toBe('exited')
+    await t.handle.terminate()
+    expect(t.taskkill).not.toHaveBeenCalled()
+    await expect(t.handle.done).resolves.toEqual({ exitCode: null, signal: null })
   })
 })
 

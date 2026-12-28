@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer'
 import { constants } from 'node:os'
 import { PassThrough } from 'node:stream'
 import type { IDisposable, IPty } from 'node-pty'
+import { SubprocessError } from '@deepseek-ai/dsh-subprocess'
 import type {
   SubprocessOutcome,
   SubprocessTerminalActivity,
@@ -12,7 +13,7 @@ import type {
   SubprocessTerminalSignal,
 } from '@deepseek-ai/dsh-subprocess'
 import type { BoundProcessOwner } from './managed-owner.ts'
-import type { ProcessIdentity, ProcessInspector, ProcessSnapshot } from './process-inspector.ts'
+import type { ProcessIdentity, ProcessInspector, ProcessObservation, ProcessSnapshot } from './process-inspector.ts'
 import type { ShellActivity } from './shell-activity.ts'
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
@@ -261,7 +262,10 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
   }
 
   private survivors(members: ProcessIdentity[], observed: ProcessSnapshot): ProcessIdentity[] {
-    return members.filter(member => observed.alive(member))
+    return members.filter((member) => {
+      if (this.inspector.observe !== undefined) return this.inspector.observe(member) !== 'exited'
+      return observed.alive(member)
+    })
   }
 
   private descendants(observed: ProcessSnapshot): ProcessIdentity[] {
@@ -365,36 +369,42 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
   }
 
   private async stopShellWindows(): Promise<void> {
-    // On Windows, terminate the tree only after checking process identity. Fall back to bare kill when
-    // the root cannot be identified. Verify exit independently because node-pty can miss taskkill
-    // notifications.
-    const shellGone = (): boolean =>
-      this.exited || (this.rootIdentity !== undefined && !this.inspector.isAlive(this.rootIdentity))
-    if (!shellGone() && this.rootIdentity !== undefined) {
-      this.inspector.signalProcess(this.rootIdentity, 'SIGTERM')
-      await this.waitForWindowsShellExit()
-    }
-    if (!shellGone() && this.rootIdentity === undefined) {
+    if (this.exited) return
+    const identity = this.rootIdentity
+    if (identity === undefined) {
       try {
         this.terminal.kill()
       } catch (_topLevelAlreadyExitedDuringKill) {
-        // The exit callback is authoritative.
+        // Only the PTY exit event can confirm exit without a captured identity.
       }
-      await Promise.race([this.done.then(() => undefined), delay(this.graceMs)])
+      const outcome = await raceWithDelay(this.done, this.graceMs, undefined)
+      if (outcome !== undefined) return
+      throw this.windowsCleanupFailure('unknown')
     }
-    if (!shellGone() && this.rootIdentity !== undefined) {
-      this.inspector.signalProcess(this.rootIdentity, 'SIGKILL')
-      await this.waitForWindowsShellExit()
+
+    let state = await this.waitForWindowsShell(identity, 'readable')
+    for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+      if (!this.running || state === 'exited') return
+      if (state === 'unknown') break
+      this.inspector.signalProcess(identity, signal)
+      state = await this.waitForWindowsShell(identity, 'exited')
     }
-    if (!shellGone()) throw new Error(`terminal cleanup failed; surviving pid: ${this.pid}`)
+    if (this.running && state !== 'exited') throw this.windowsCleanupFailure(state)
   }
 
-  private async waitForWindowsShellExit(): Promise<void> {
-    const until = Date.now() + this.graceMs
-    while (!this.exited && Date.now() < until) {
-      if (this.rootIdentity !== undefined && !this.inspector.isAlive(this.rootIdentity)) return
-      await delay(Math.min(25, Math.max(1, until - Date.now())))
+  private windowsCleanupFailure(state: 'alive' | 'unknown'): SubprocessError {
+    const reason = state === 'alive' ? 'surviving pid' : 'cannot confirm exit of pid'
+    return new SubprocessError(`terminal cleanup failed; ${reason}: ${this.pid}`, 'SUBPROCESS_RUNNER_FAILED')
+  }
+
+  private async waitForWindowsShell(identity: ProcessIdentity, until: 'readable' | 'exited'): Promise<ProcessObservation> {
+    const deadline = Date.now() + this.graceMs
+    while (!this.exited) {
+      const state = this.inspector.observe?.(identity) ?? (this.inspector.isAlive(identity) ? 'alive' : 'exited')
+      if (state === 'exited' || (until === 'readable' && state === 'alive') || Date.now() >= deadline) return state
+      await delay(Math.min(25, Math.max(1, deadline - Date.now())))
     }
+    return 'exited'
   }
 
   private async closeOnce(): Promise<void> {
@@ -463,9 +473,6 @@ export class LocalTerminalHandle implements SubprocessTerminalHandle {
     // inspector, so a missing exit event is itself the outcome.
     if (this.platform !== 'win32') return
     if (this.exited) return
-    /* v8 ignore next -- stopShellWindows() verified the shell is gone or threw;
-       the identity re-check is a defensive fence for a future caller. */
-    if (this.rootIdentity !== undefined && this.inspector.isAlive(this.rootIdentity)) return
     this.exited = true
     this.output.end()
     this.outcome.resolve({ exitCode: null, signal: null })

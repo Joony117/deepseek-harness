@@ -104,6 +104,22 @@ export function prepareManagedProcessBinding(
 }
 
 
+/** Keep only a valid, incomplete UTF-8 prefix pending. Invalid bytes decode immediately. */
+function completeUtf8Length(bytes: Buffer): number {
+  let start = bytes.length - 1
+  while (start >= 0 && bytes.length - start <= 3 && ((bytes[start] as number) & 0xc0) === 0x80) start--
+  const length = bytes.length - start
+  if (start < 0 || length > 3) return bytes.length
+  const lead = bytes[start] as number
+  if (lead < 0xc2 || lead > 0xf4) return bytes.length
+  if (length === 1) return start
+  if (lead < 0xe0) return bytes.length
+  const second = bytes[start + 1] as number
+  if ((lead === 0xe0 && second < 0xa0) || (lead === 0xed && second > 0x9f)
+    || (lead === 0xf0 && second < 0x90) || (lead === 0xf4 && second > 0x8f)) return bytes.length
+  return length === 2 || lead >= 0xf0 ? start : bytes.length
+}
+
 /**
  * Collects one stream with a bounded in-memory tail. With spill options, on
  * first overflow a spill file is created and every chunk (including those
@@ -123,6 +139,7 @@ export class OutputCollector {
   private chunks: Buffer[] = []
   private bytes = 0
   private dropped = false
+  private sealed = false
   private spillFd: number | undefined
   private spillFile: string | undefined
   private spillDisabled: boolean
@@ -245,7 +262,8 @@ export class OutputCollector {
 
   /**
    * Incremental read in whole-stream byte coordinates: returns everything
-   * pushed since `fromByte`. When `fromByte` has already slid out of the
+   * pushed since `fromByte`, keeping an incomplete UTF-8 suffix at the
+   * next offset until more bytes arrive or the stream seals. When `fromByte` has already slid out of the
    * in-memory tail window, the read is `lossy` — it returns the whole
    * retained tail and the gap is only recoverable from the spill file.
    * @param fromByte - whole-stream offset to resume from (a prior read's `nextOffset`; 0 for the first read).
@@ -253,15 +271,29 @@ export class OutputCollector {
    */
   readFrom(fromByte: number): { text: string; nextOffset: number; lossy: boolean; spillPath?: string } {
     const windowStart = this.total - this.bytes
-    const buffer = Buffer.concat(this.chunks)
     const lossy = fromByte < windowStart
-    const slice = lossy ? buffer : buffer.subarray(fromByte - windowStart)
-    return {
-      text: slice.toString('utf8'),
-      nextOffset: this.total,
-      lossy,
-      ...this.spillFile !== undefined ? { spillPath: this.spillFile } : {},
+    const offset = Math.max(fromByte, windowStart)
+    const spill = this.spillFile === undefined ? {} : { spillPath: this.spillFile }
+    if (offset >= this.total) return { text: '', nextOffset: this.total, lossy, ...spill }
+    const bytes = this.tailBytes(this.total - offset)
+    const length = this.sealed ? bytes.length : completeUtf8Length(bytes)
+    return { text: bytes.toString('utf8', 0, length), nextOffset: offset + length, lossy, ...spill }
+  }
+
+  /** Walk back only as far as the requested offset. A single-chunk read needs no copy. */
+  private tailBytes(length: number): Buffer {
+    let index = this.chunks.length - 1
+    let first = this.chunks[index] as Buffer
+    let remaining = length
+    while (first.length < remaining) {
+      remaining -= first.length
+      first = this.chunks[--index] as Buffer
     }
+    const head = first.subarray(first.length - remaining)
+    if (index === this.chunks.length - 1) return head
+    const parts = this.chunks.slice(index)
+    parts[0] = head
+    return Buffer.concat(parts, length)
   }
 
   /**
@@ -280,6 +312,7 @@ export class OutputCollector {
    * never point at a still-open file.
    */
   seal(): void {
+    this.sealed = true
     if (this.spillFd === undefined) return
     try {
       closeSync(this.spillFd)

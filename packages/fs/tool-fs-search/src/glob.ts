@@ -10,7 +10,6 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
-import { sep } from 'node:path'
 import { ToolArgsError, defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, SearchResultView, ToolResult } from '@deepseek-ai/dsh-tools'
 import type { SpillRef } from '@deepseek-ai/dsh-spill'
@@ -65,6 +64,8 @@ export interface GlobInput {
 interface GlobValue {
   root: string
   paths: string[]
+  /** Set when the execution host uses different path separators. */
+  windowsPaths?: boolean
   /** Diagnostics of a partial search; absent when every path was searched. */
   incomplete?: string
 }
@@ -145,22 +146,22 @@ export interface GlobSample {
 
 /** Remove the displayed search-root prefix before choosing a top-level group. */
 function relativeToSearchRoot(path: string, root: string): string {
-  if (root === '.') return path.startsWith(`.${sep}`) ? path.slice(2) : path
+  if (root === '.') return path.startsWith('./') ? path.slice(2) : path
   let rootEnd = root.length
-  while (rootEnd > 0 && root[rootEnd - 1] === sep) rootEnd -= 1
+  while (rootEnd > 0 && root[rootEnd - 1] === '/') rootEnd -= 1
   const trimmedRoot = root.slice(0, rootEnd)
   if (trimmedRoot.length === 0) return stripLeadingSeparators(path)
   if (path === trimmedRoot) return ''
-  if (path.startsWith(`${trimmedRoot}${sep}`)) {
+  if (path.startsWith(`${trimmedRoot}/`)) {
     return path.slice(trimmedRoot.length + 1)
   }
   return path
 }
 
-/** Strip only separators recognized by the execution platform. */
+/** Strip leading separators from a grouping key. */
 function stripLeadingSeparators(path: string): string {
   let start = 0
-  while (path[start] === sep) start += 1
+  while (path[start] === '/') start += 1
   return path.slice(start)
 }
 
@@ -174,7 +175,7 @@ function stripLeadingSeparators(path: string): string {
  */
 function topLevelSegment(path: string): string {
   const trimmed = stripLeadingSeparators(path)
-  const cut = trimmed.indexOf(sep)
+  const cut = trimmed.indexOf('/')
   return cut === -1 ? trimmed : trimmed.slice(0, cut)
 }
 
@@ -188,15 +189,20 @@ function topLevelSegment(path: string): string {
  *
  * @param paths - the complete result, in ripgrep's modification-time order.
  * @param maxItems - how many paths the page may hold; the caller has already established it is smaller than `paths`.
- * @param root - the search root in the same display-path space as `paths`.
+ * @param root - search root in display-path space, defaulting to the working directory.
+ * @param windowsPaths - whether backslashes separate path components, defaulting to the local platform.
  * @returns the page grouped by top-level entry, with the shown/total top-level spread.
  */
-export function sampleAcrossTopLevel(paths: readonly string[], maxItems: number, root = '.'): GlobSample {
+export function sampleAcrossTopLevel(
+  paths: readonly string[], maxItems: number, root = '.', windowsPaths = process.platform === 'win32',
+): GlobSample {
   type ActiveGroup = { key: string; items: string[]; index: number; current: string }
   const groups = new Map<string, string[]>()
   let active: ActiveGroup[] = []
+  const groupRoot = windowsPaths ? root.replaceAll('\\', '/') : root
   for (const path of paths) {
-    const key = topLevelSegment(relativeToSearchRoot(path, root))
+    const groupPath = windowsPaths ? path.replaceAll('\\', '/') : path
+    const key = topLevelSegment(relativeToSearchRoot(groupPath, groupRoot))
     const group = groups.get(key)
     if (group === undefined) {
       const items = [path]
@@ -252,7 +258,7 @@ function formatGlobPage(items: readonly string[], seen: number, spillRef: SpillR
 }
 
 /** Bound and format one canonical path list for the Native surface relative to its search root. */
-function renderGlobPaths(paths: string[], caps: GlobToolCaps, root: string, spillRef?: SpillRef): string {
+function renderGlobPaths({ paths, root, windowsPaths }: GlobValue, caps: GlobToolCaps, spillRef?: SpillRef): string {
   if (paths.length === 0) return 'No files found'
   // A result that fits is shown whole, untouched: modification-time order is the
   // tool's contract, and over a complete result it is what answers age questions.
@@ -260,7 +266,7 @@ function renderGlobPaths(paths: string[], caps: GlobToolCaps, root: string, spil
   if (!caps.sampleOverCapGlobResults) {
     return formatGlobPage(paths.slice(0, caps.maxResults), paths.length, spillRef, '.')
   }
-  return formatGlobOutput(sampleAcrossTopLevel(paths, caps.maxResults, root), paths.length, spillRef)
+  return formatGlobOutput(sampleAcrossTopLevel(paths, caps.maxResults, root, windowsPaths), paths.length, spillRef)
 }
 
 /**
@@ -270,15 +276,14 @@ function renderGlobPaths(paths: string[], caps: GlobToolCaps, root: string, spil
  * an over-cap result is either the modification-time head or the top-level sample,
  * matching the deployment's `sampleOverCapGlobResults`.
  *
- * @param paths - the complete discovered path list, in modification-time order.
+ * @param value - the complete result and its display root.
  * @param caps - the resolved glob caps (the inline cap and the sampling switch).
- * @param root - the search root in the same display-path space as `paths`.
  * @returns the inline page and whether the complete result was capped.
  */
-function globCardPage(paths: string[], caps: GlobToolCaps, root: string): { items: string[]; truncated: boolean } {
+function globCardPage({ paths, root, windowsPaths }: GlobValue, caps: GlobToolCaps): { items: string[]; truncated: boolean } {
   if (paths.length <= caps.maxResults) return { items: paths, truncated: false }
   if (!caps.sampleOverCapGlobResults) return { items: paths.slice(0, caps.maxResults), truncated: true }
-  return { items: sampleAcrossTopLevel(paths, caps.maxResults, root).items, truncated: true }
+  return { items: sampleAcrossTopLevel(paths, caps.maxResults, root, windowsPaths).items, truncated: true }
 }
 
 /**
@@ -349,6 +354,7 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
         additionalProperties: false,
         properties: {
           root: { type: 'string', required: true },
+          windowsPaths: { type: 'boolean' },
           paths: { type: 'array', required: true, items: { type: 'string' } },
           incomplete: {
             type: 'string',
@@ -360,10 +366,10 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
       },
       render: (_args, value) => [{
         type: 'text',
-        text: withPartialDiagnostics(renderGlobPaths(value.paths, caps, value.root), value.incomplete),
+        text: withPartialDiagnostics(renderGlobPaths(value, caps), value.incomplete),
       }],
       presentationMeta: (_args, value) => {
-        const page = globCardPage(value.paths, caps, value.root)
+        const page = globCardPage(value, caps)
         return globSearchMeta({ items: page.items, truncated: page.truncated, seen: value.paths.length }, caps.maxMetaBytes)
       },
     },
@@ -373,17 +379,22 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
       const run = exec.host === undefined
         ? await runRipgrep(ctx, exec, 'glob', argv, caps.rawOutputMaxBytes, caps.graceMs, caps.stderrMaxBytes)
         : await searchExecHost(exec, exec.host, 'glob', argv, caps.rawOutputMaxBytes)
-      const root = input.path === undefined ? '.' : toWorkdirRelative(input.path, run.workdir)
+      const root = input.path === undefined ? '.' : toWorkdirRelative(input.path, run.workdir, run.platform)
 
       const all: string[] = []
       for (const line of run.stdout.split('\n')) {
         if (line.length === 0) continue
-        const displayPath = toWorkdirRelative(line, run.workdir)
+        const displayPath = toWorkdirRelative(line, run.workdir, run.platform)
         all.push(displayPath)
       }
       const outcome = classifySearchRun('glob', run, all.length, input.path)
       if (outcome.error !== undefined) throw outcome.error
-      return { root, paths: all, ...outcome.incomplete !== undefined ? { incomplete: outcome.incomplete } : {} }
+      const windowsPaths = run.platform === 'win32'
+      return {
+        root, paths: all,
+        ...windowsPaths !== (process.platform === 'win32') ? { windowsPaths } : {},
+        ...outcome.incomplete !== undefined ? { incomplete: outcome.incomplete } : {},
+      }
     },
     presentCall: presentGlobCall,
     presentResult: presentGlobResult,
@@ -401,7 +412,7 @@ export function applyGlobTool(ctx: Context, caps: GlobToolCaps): void {
       kind: 'accept',
       content: [{
         type: 'text',
-        text: withPartialDiagnostics(renderGlobPaths(paths, caps, value.root, spillRef), value.incomplete),
+        text: withPartialDiagnostics(renderGlobPaths(value, caps, spillRef), value.incomplete),
       }],
       ...decision.additionalContexts !== undefined ? { additionalContexts: decision.additionalContexts } : {},
     }

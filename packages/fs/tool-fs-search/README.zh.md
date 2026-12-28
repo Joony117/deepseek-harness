@@ -74,7 +74,7 @@ kind: "package-reference"
 
 ### 执行主机
 
-两个工具都声明 `host: 'bound'`。当调用的 `exec.host` 指向非本地执行主机时，工具在该机器上运行相同的 ripgrep 参数：一个自包含函数通过可选的 `ctx.execHosts` 服务（`@deepseek-ai/dsh-exec-host`，仅以类型导入的开发依赖）运行，经 `host.exec` 启动执行主机提供方提供的 ripgrep 可执行文件（`host.ripgrep`），附带 `--no-config` 且不带沙箱策略，因为 ripgrep 只读取文件。随后发起调用的 dsh 按与本地搜索相同的规则解释退出状态并解析输出，再执行渲染、采样、展示元数据与格式化结果 spill。相对路径与显示结果基于目标的 `cwd` 解析；目标未指定时使用执行主机自身的工作目录。未加载 `ctx.execHosts` 时调用以工具运行时的 `HOST_UNAVAILABLE` 失败；在未安装 ripgrep 的机器上以 `SEARCH_FAILED` 失败，并指出该机器的平台。执行主机最多保留 ripgrep 输出的 `floor((maxMessageBytes - 4096) / 4)` 字节，在注册表默认配置下约为 16 MiB；被丢弃的输出与超过 `rawOutputMaxBytes` 的原始输出一样，在解析之前以 `SEARCH_RAW_OUTPUT_OVERFLOW` 失败。
+两个工具都声明 `host: 'bound'`。当调用的 `exec.host` 指向非本地执行主机时，工具在该机器上运行相同的 ripgrep 参数：一个自包含函数通过可选的 `ctx.execHosts` 服务（`@deepseek-ai/dsh-exec-host`，仅以类型导入的开发依赖）运行，经 `host.exec` 启动执行主机提供方提供的 ripgrep 可执行文件（`host.ripgrep`），附带 `--no-config` 且不带沙箱策略，因为 ripgrep 只读取文件。随后发起调用的 dsh 按与本地搜索相同的规则解释退出状态并解析输出，再执行渲染、采样、展示元数据与格式化结果 spill。显示路径和顶层采样使用执行主机的路径分隔符。相对路径基于目标的 `cwd` 解析；目标未指定时使用执行主机自身的工作目录。未加载 `ctx.execHosts` 时调用以工具运行时的 `HOST_UNAVAILABLE` 失败；在未安装 ripgrep 的机器上以 `SEARCH_FAILED` 失败，并指出该机器的平台。执行主机最多保留 ripgrep 输出的 `floor((maxMessageBytes - 4096) / 4)` 字节，在注册表默认配置下约为 16 MiB；被丢弃的输出与超过 `rawOutputMaxBytes` 的原始输出一样，在解析之前以 `SEARCH_RAW_OUTPUT_OVERFLOW` 失败。
 
 ### 部署要求
 
@@ -239,7 +239,6 @@ glob 描述声明了配置的超过上限排序方式。生成的 [`glob` 和 `g
 - **打包二进制固定在依赖版本上**——Node 部署使用 `@vscode/ripgrep` 选择的版本；Python 单文件运行时将对应目标的原生版本复制为必需的 `-rg` 伴随文件。不支持的平台或损坏的安装会以 `SEARCH_FAILED` 使调用失败，Python 运行时包则会在启动前拒绝缺少伴随文件的安装。虚拟文件系统需要共置的工作区或另一个搜索消费方。
 - **目录通配符仍遍历工作区**——`src/**/*.ts` 这样的模式不会自动缩小遍历根目录；可显式提供 `path` 来限定范围。
 - **schema 只暴露一个有界页面**——偏移分页、大小写开关、替代输出模式与提供方支撑的发现仍不在本包范围内；达到上限的完整输出需要 spill 后端。
-- **执行主机搜索按本宿主的路径规则显示路径**——发起调用的 dsh 用自身的 `node:path` 将 ripgrep 在执行主机上输出的路径转换为相对路径，因此 Windows 宿主搜索 POSIX 机器时，绝对路径会以 Windows 分隔符显示。
 - **搜索卡片不标记部分搜索**——面向模型的文本会指明无法搜索的部分，并标记结果不完整，而由 `presentationMeta` 投影出的搜索卡片会把部分结果渲染得像完整结果一样。
 - **启用采样时仅按搜索根正下方的第一段路径分组**——超过上限的 `glob` 页面在这些顶层条目之间平衡，因此集中在更深处的结果在该层级之下仍会呈现不均；递归平衡被延期。
 

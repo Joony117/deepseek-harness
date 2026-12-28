@@ -54,6 +54,9 @@ export interface ProcessSnapshot {
   alive(identity: ProcessIdentity): boolean
 }
 
+/** Whether an identity is still running, has exited or been replaced, or cannot be inspected. */
+export type ProcessObservation = 'alive' | 'exited' | 'unknown'
+
 /** Injectable OS process operations used by one local PTY session. */
 export interface ProcessInspector {
   foregroundPgid(shellPid: number): number | undefined
@@ -83,6 +86,12 @@ export interface ProcessInspector {
    * @returns Whether that exact identity — not merely that PID — is running.
    */
   isAlive(identity: ProcessIdentity): boolean
+  /**
+   * Distinguish a failed inspection from confirmed exit where supported.
+   * @param identity - captured pid and creation identity.
+   * @returns Current state for cleanup. Other inspectors use their boolean liveness result.
+   */
+  observe?(identity: ProcessIdentity): ProcessObservation
   signalGroup(pgid: number, signal: SubprocessTerminalSignal): void
   /**
    * Signal one exact process identity, fenced against PID reuse.

@@ -209,6 +209,19 @@ describe('MessageBudget', () => {
       expect(exceeded).toHaveBeenCalledExactlyOnceWith('child stopped at its 100ms deadline')
     })
 
+    it.each(['deadlineMs', 'stallMs'] as const)('resumes %s on a live turn without renewing the assignment', (limit) => {
+      const { budget: b, exceeded } = budget({ [limit]: 100 })
+      b.running()
+      vi.advanceTimersByTime(40)
+      b.cancelled()
+      vi.advanceTimersByTime(1_000)
+      b.turnStarted()
+      vi.advanceTimersByTime(limit === 'deadlineMs' ? 59 : 99)
+      expect(exceeded).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      expect(exceeded).toHaveBeenCalledOnce()
+    })
+
     it('ignores a cancellation that reaches an idle child', () => {
       const { budget: b, exceeded } = budget({ deadlineMs: 100 })
       b.cancelled()

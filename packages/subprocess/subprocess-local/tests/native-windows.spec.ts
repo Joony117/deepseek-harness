@@ -214,7 +214,8 @@ describe.skipIf(!windowsNative)('Windows Job native containment', () => {
   it('preserves missing-target and invalid-executable rejection errors', async () => {
     const relativeExecutable = `relative-node-${String(Date.now())}.exe`
     copyFileSync(process.execPath, join(scratch, relativeExecutable))
-    const relative = spec([relativeExecutable, '-e', 'process.exit(17)'])
+    // Explicitly search the fixture cwd even when the host disables implicit cwd lookup.
+    const relative = spec([relativeExecutable, '-e', 'process.exit(17)'], 100, { PATH: '.' })
     const relativeHandle = bindManagedProcess(relative, launchWindowsJob(relative, targetEnvironment(relative)))
     await expect(relativeHandle.done).resolves.toEqual({ exitCode: 17, signal: null })
     await expect(relativeHandle.waitForExit()).resolves.toBe(true)

@@ -1138,20 +1138,20 @@ describe('same-session goal driving', () => {
     await jobs.subscribed
     const owner = test.agent.session.id
     const followup = vi.spyOn(test.agent, 'followup')
-    const checkpoint = Promise.withResolvers<void>()
+    const checkpoint = Promise.withResolvers<undefined>()
     const flush = vi.fn(() => checkpoint.promise)
     test.ctx.on('session/flush', flush)
     const descendants = provideDescendants(test.ctx)
     test.ctx.goals.create(test.agent, { objective: 'wait for all work', maxGoalRounds: 1 })
     await vi.waitFor(() => { expect(flush).toHaveBeenCalled() })
     if (stage === 'descendants') {
-      checkpoint.resolve()
+      checkpoint.resolve(undefined)
       await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalledWith(test.agent) })
     }
 
     jobs.list.mockClear()
     const pending = jobs.add({ owner, status: 'running' })
-    if (stage === 'checkpoint') checkpoint.resolve()
+    if (stage === 'checkpoint') checkpoint.resolve(undefined)
     descendants.settle()
     await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
     expect(followup).not.toHaveBeenCalled()
@@ -1258,6 +1258,24 @@ describe('same-session goal driving', () => {
     await waitForRequests(test.adapter, 2)
     expect(requestText(test.adapter.requests[0]!)).not.toContain('<goal_round>')
     expect(requestText(test.adapter.requests[1]!)).toContain('<goal_round>')
+  })
+
+  it.each([false, true])('rechecks activation after descendants settle (at round cap: %s)', async (atCap) => {
+    const test = await harness([textResponse('one round')])
+    const descendants = provideDescendants(test.ctx)
+    if (atCap) descendants.waitForTreeWork.mockResolvedValueOnce(false)
+    const followup = vi.spyOn(test.agent, 'followup')
+    const block = vi.spyOn(test.ctx.goals, 'block')
+    test.ctx.goals.create(test.agent, { objective: 'stop automatic work', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalledTimes(atCap ? 2 : 1) })
+    followup.mockClear()
+    test.ctx.goals.disarm(test.agent)
+    descendants.settle()
+    await new Promise<void>(resolve => setImmediate(resolve))
+
+    expect(followup).not.toHaveBeenCalled()
+    expect(block).not.toHaveBeenCalled()
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', activation: 'disarmed' })
   })
 
   it('reserves no round for a goal paused while descendants progress', async () => {

@@ -277,6 +277,15 @@ export function presentGrepResult(
  */
 export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
   const searchExecHost = createExecHostSearch(ctx)
+  // The registry shares one frozen match array across render, metadata and post-execute.
+  const pages = new WeakMap<GrepMatch[], RetainedItems<GrepMatch>>()
+  function pageFor(matches: GrepMatch[]): RetainedItems<GrepMatch> {
+    const cached = pages.get(matches)
+    if (cached !== undefined) return cached
+    const page = retainGrepMatches(matches, caps.maxMatches, caps.maxLineBytes)
+    if (Object.isFrozen(matches)) pages.set(matches, page)
+    return page
+  }
   const tool = defineTool({
     name: 'grep',
     guidance: {
@@ -324,12 +333,12 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
       render: (_args, value) => [{
         type: 'text',
         text: withPartialDiagnostics(
-          formatRetainedGrep(retainGrepMatches(value.matches, caps.maxMatches, caps.maxLineBytes)),
+          formatRetainedGrep(pageFor(value.matches)),
           value.incomplete,
         ),
       }],
       presentationMeta: (_args, value) =>
-        grepSearchMeta(retainGrepMatches(value.matches, caps.maxMatches, caps.maxLineBytes), caps.maxMetaBytes),
+        grepSearchMeta(pageFor(value.matches), caps.maxMetaBytes),
     },
     async execute(args, exec) {
       const input = parseGrepArgs(args)
@@ -341,7 +350,7 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
       const all: GrepMatch[] = []
       for (const raw of parseGrepMatches(run.stdout)) {
         const match: GrepMatch = {
-          path: toWorkdirRelative(raw.path, run.workdir),
+          path: toWorkdirRelative(raw.path, run.workdir, run.platform),
           lineNumber: raw.lineNumber,
           line: raw.line,
         }
@@ -362,21 +371,18 @@ export function applyGrepTool(ctx: Context, caps: GrepToolCaps): void {
     if (value === undefined) return decision
     const matches = value.matches
     if (matches.length <= caps.maxMatches) return decision
-    // The spill artifact holds the COMPLETE result: preview each line, but keep
-    // every match (no inline cap), so the recovery file is the full search.
-    const previewedAll = matches.map(match => ({ ...match, line: previewLine(match.line, caps.maxLineBytes) }))
-    const spillRef = await trySaveFormattedResult(
-      ctx,
-      exec,
-      'grep-results.txt',
-      `Found ${matches.length} ${matchNoun(matches.length)}\n\n${formatGrepMatches(previewedAll)}`,
-    )
+    const page = pageFor(matches)
+    const spillRef = await trySaveFormattedResult(ctx, exec, 'grep-results.txt', () => {
+      const previewedAll = matches.map((match, index) =>
+        page.items[index] ?? { ...match, line: previewLine(match.line, caps.maxLineBytes) })
+      return `Found ${matches.length} ${matchNoun(matches.length)}\n\n${formatGrepMatches(previewedAll)}`
+    })
     return {
       kind: 'accept',
       content: [{
         type: 'text',
         text: withPartialDiagnostics(
-          formatRetainedGrep(retainGrepMatches(matches, caps.maxMatches, caps.maxLineBytes), spillRef),
+          formatRetainedGrep(page, spillRef),
           value.incomplete,
         ),
       }],

@@ -23,15 +23,15 @@ export interface ExecHostSearchRequest {
   readonly cwd: string | undefined
 }
 
-/** The outcome of one exec-host search: ripgrep's exec result and the directory it ran in. */
-export type ExecHostSearchResult = ExecHostExecResult & { readonly workdir: string }
+/** The outcome of one exec-host search: ripgrep's exec result, working directory and execution platform. */
+export type ExecHostSearchResult = ExecHostExecResult & { readonly workdir: string; readonly platform: string }
 
 /**
  * Exec-host side of both tools; sent as source text, so it references only its parameters. It runs ripgrep with
  * `--no-config` before the request's arguments, so a configuration file on that machine cannot add a preprocessor.
  * @param request - ripgrep arguments and working directory.
  * @param host - the exec-host context the daemon passes to the function.
- * @returns ripgrep's exec result and the directory it ran in.
+ * @returns ripgrep's exec result, working directory and execution platform.
  * @throws Error when the exec host has no ripgrep executable, or the exec call's own failure.
  */
 export async function execHostSearch(request: ExecHostSearchRequest, host: ExecHostContext): Promise<ExecHostSearchResult> {
@@ -40,13 +40,13 @@ export async function execHostSearch(request: ExecHostSearchRequest, host: ExecH
       + 'or @vscode/ripgrep has no build for its architecture; the Harness log names the cause')
   }
   const workdir = request.cwd ?? host.cwd
-  return { ...await host.exec([host.ripgrep, '--no-config', ...request.argv], { cwd: workdir }), workdir }
+  return { ...await host.exec([host.ripgrep, '--no-config', ...request.argv], { cwd: workdir }), workdir, platform: host.platform }
 }
 
 /** Valid result of {@link execHostSearch}. */
 const searchResult = z.object({
   exitCode: z.number().int().nullable(), signal: z.string().nullable(), stdout: z.string(), stderr: z.string(),
-  stdoutTruncated: z.boolean(), stderrTruncated: z.boolean(), workdir: z.string(),
+  stdoutTruncated: z.boolean(), stderrTruncated: z.boolean(), workdir: z.string(), platform: z.string().min(1),
 })
 
 /**
@@ -98,6 +98,9 @@ export function createExecHostSearch(ctx: Context): ExecHostSearch {
       throw new SearchError(`${toolName} search failed: ${failure.message}`, 'SEARCH_FAILED', { cause: error })
     }
     const discarded = 'produced more raw output than the exec host returns, so the exec host discarded earlier output'
-    return { ...interpretRipgrep(toolName, exec.signal, result, rawOutputMaxBytes, discarded), workdir: result.workdir }
+    return {
+      ...interpretRipgrep(toolName, exec.signal, result, rawOutputMaxBytes, discarded),
+      workdir: result.workdir, platform: result.platform,
+    }
   }
 }

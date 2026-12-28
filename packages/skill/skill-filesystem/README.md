@@ -75,7 +75,7 @@ Load the plugin alongside the skill registry; it requires `ctx.skills`.
 | `bundledSkillDir` | — | Bundled skill root scanned at rank 600 when configured |
 | `excludeSkills` | `[]` | Nonempty frontmatter `name` values to exclude from discovery and loading across all local and execution-host roots scanned by this provider |
 
-`excludeSkills` matches names exactly, including case. Discovery still reads the files to parse their names. On load, the provider checks the candidate name before reading the file and checks the current frontmatter again before returning the body. Other providers can still supply the same name.
+`excludeSkills` matches names exactly, including case. Discovery still reads the files to parse their names. On load, the provider checks the candidate name before reading the file and checks the current frontmatter again before returning the body. If a reread finds an excluded name, the provider invalidates the local catalog even with watching off. Other providers can still supply the same name.
 
 The remaining `watch*` fields tune Chokidar behavior — polling, stability window, interval, project cap, and symlink following. The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-skill-filesystem) is the exhaustive source for every field.
 

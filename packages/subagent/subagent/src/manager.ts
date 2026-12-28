@@ -55,8 +55,6 @@ type ChildDeliveryOptions = {
   readonly delivery: SubagentDelivery
   readonly source: MessageSource
   readonly signal: AbortSignal
-  /** Original caller signal passed to model capability lookups before inbox admission. */
-  readonly callerSignal?: AbortSignal
   /** Recheck the original model caller at final inbox admission. */
   readonly authorize?: () => void
   /** Record successful inbox admission before another asynchronous operation can intervene. */
@@ -97,6 +95,8 @@ type MaterializeInputs = MaterializeBase & (
      * so a resume never re-captures the parent's policy.
      */
     create?: {
+      /** Limits of the provider selected at dispatch, including an unbounded choice. */
+      limits: SubagentMessageLimits | undefined
       /** Live creator used only while establishing the child. */
       parent: Agent
       /** Absolute initial directory for the child. */
@@ -460,6 +460,7 @@ export class SubagentManager {
           ...ancestry,
           path,
           create: {
+            limits: currentProvider().messageLimits,
             parent,
             cwd,
             forkAt,
@@ -649,7 +650,7 @@ export class SubagentManager {
     const ancestors = target?.root === root ? target.ancestors : undefined
     return this.trackStartup({ root, ancestors, targetId }, options.signal, (signal, pending) =>
       this.deliverToMember(pending, targetId, [...message.content], {
-        signal, callerSignal: options.signal, delivery: 'steer', source: message.source,
+        signal, delivery: 'steer', source: message.source,
         authorize: () => { this.assertAdmitting(sender) },
         onAccepted: () => {
           if (activation?.kind === 'local' && activation.ancestors.at(-1) === targetId) {
@@ -706,6 +707,7 @@ export class SubagentManager {
     const live = this.resident.get(childId)
     if (live !== undefined) return start(live)
     const stops = new WeakMap<Agent, Set<SessionId>>()
+    let pending: Promise<T>
     this.discoveries.add(stops)
     try {
       using source = await this.observeContinuation(childId, signal)
@@ -713,10 +715,11 @@ export class SubagentManager {
       signal.throwIfAborted()
       const stopped = stops.get(ancestry.root)
       if (stopped?.has(childId) || ancestry.ancestors.some(id => stopped?.has(id))) throw limitCancellation()
-      return start(ancestry)
+      pending = start(ancestry)
     } finally {
       this.discoveries.delete(stops)
     }
+    return pending
   }
 
   /**
@@ -734,7 +737,7 @@ export class SubagentManager {
   ): Promise<MessageId> {
     options.signal.throwIfAborted()
     return this.withTarget(childId, options.signal, (signal, pending) =>
-      this.deliverToMember(pending, childId, content, { ...options, signal, callerSignal: options.signal }))
+      this.deliverToMember(pending, childId, content, { ...options, signal }))
   }
 
   /**
@@ -1009,6 +1012,9 @@ export class SubagentManager {
     if (activation.kind === 'local') activation.budget?.stop()
     const completion = Promise.withResolvers<void>()
     activation.closing = completion.promise
+    if (activation.kind === 'local') {
+      activation.imageLookup?.abort(new SubagentError(`subagent "${activation.childId}" is closing`, 'ACTIVATION_CLOSING'))
+    }
     void release().then(completion.resolve, completion.reject)
     return completion.promise
   }
@@ -1185,7 +1191,10 @@ export class SubagentManager {
         activation.handle.agent.ctx.on('session/event', (_session, event) => {
           if (event.type === 'tool/call') activation.omitClosingText = false
         })
-        if (!activation.maintenance) this.enforceMessageLimits(activation)
+        if (!activation.maintenance && inputs.kind === 'local') {
+          const limits = inputs.create === undefined ? this.host.messageLimits(provider) : inputs.create.limits
+          this.enforceMessageLimits(activation, limits)
+        }
       }
       // Listeners may read the resident Agent or drain it immediately. Publish
       // after residency and inbox listeners, as the last rollback-protected step.
@@ -1450,7 +1459,7 @@ export class SubagentManager {
       const result = await this.locks.run(childId, async () => {
         options.signal.throwIfAborted()
         if (childId === root.id) {
-          if (contentHasImage(content)) await this.assertImageCapable(root, options.callerSignal ?? options.signal)
+          if (contentHasImage(content)) await this.assertImageCapable(root, options.signal)
           options.signal.throwIfAborted()
           options.authorize?.()
           this.assertAdmitting(root)
@@ -1468,7 +1477,7 @@ export class SubagentManager {
         this.verifyTarget(pending, activation.ancestors, options.signal)
         requireLocalActivation(activation)
         if (activation.closing === undefined && contentHasImage(content)) {
-          await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.callerSignal ?? options.signal)
+          await this.assertChildImageCapable(requireLocalActivation(activation), options.signal)
         }
         if (activation.closing !== undefined) return { closing: activation.closing }
         const messageId = this.submitAdmitted(activation, content, options, root)
@@ -1584,11 +1593,14 @@ export class SubagentManager {
   ): Promise<MessageId> {
     try {
       if (contentHasImage(content)) {
-        await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.callerSignal ?? options.signal)
-        if (activation.closing !== undefined || this.draining || this.closingRoots.has(parent)) {
-          throw new SubagentError(`subagent "${activation.childId}" is closing`, 'ACTIVATION_CLOSING')
+        try {
+          await this.assertChildImageCapable(requireLocalActivation(activation), options.signal)
+          options.signal.throwIfAborted()
+        } catch (error: unknown) {
+          if (options.signal.reason instanceof SubagentError) throw options.signal.reason
+          if (activation.closing === undefined && !this.draining && !this.closingRoots.has(parent)) throw error
+          throw new SubagentError(`subagent "${activation.childId}" is closing`, 'ACTIVATION_CLOSING', { cause: error })
         }
-        options.signal.throwIfAborted()
       }
       const messageId = this.submitAdmitted(activation, content, options, parent)
       commit?.()
@@ -1637,14 +1649,13 @@ export class SubagentManager {
   }
 
   /** Attach once per local execution, before publishing its start. */
-  private enforceMessageLimits(activation: LocalActivation): void {
-    const limits = this.host.messageLimits(activation.provider)
+  private enforceMessageLimits(activation: LocalActivation, limits: SubagentMessageLimits | undefined): void {
     if (limits === undefined
       || (limits.maxSteps === undefined && limits.deadlineMs === undefined && limits.stallMs === undefined)) return
     const child = activation.handle.agent
     const budget = new MessageBudget(
       limits,
-      diagnostic => this.stopAtLimit(activation, diagnostic),
+      (diagnostic) => { this.stopAtLimit(activation, diagnostic) },
       id => child.inbox.nextTurn.some(message => message.id === id)
         || child.inbox.nextStep.some(message => message.id === id),
     )
@@ -1662,12 +1673,17 @@ export class SubagentManager {
 
     // Consecutive turns can change signals without an intervening idle event.
     // Assembly and outer pre-step work can both block before the step decision.
-    const watched = new WeakSet<AbortSignal>()
+    let watched: AbortSignal | undefined
+    const cancel = (): void => { budget.cancelled() }
     const watch = (signal: AbortSignal): void => {
-      if (watched.has(signal)) return
-      watched.add(signal)
+      if (signal === watched) return
+      watched?.removeEventListener('abort', cancel)
+      watched = signal
       if (signal.aborted) budget.cancelled()
-      else signal.addEventListener('abort', () => { budget.cancelled() }, { once: true })
+      else {
+        signal.addEventListener('abort', cancel, { once: true })
+        budget.turnStarted()
+      }
     }
     child.ctx.on('system-prompt/assemble', (_assembly, context, next) => {
       if (context.agent === child && context.modelSelection !== undefined && context.signal !== undefined) {
@@ -1719,6 +1735,21 @@ export class SubagentManager {
     ).catch((error: unknown) => { this.reportTeardownFailure(activation, error) })
   }
 
+  /** Dispose can close this exact activation without draining its whole tree. */
+  private async assertChildImageCapable(activation: LocalActivation, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (activation.closing !== undefined) {
+      throw new SubagentError(`subagent "${activation.childId}" is closing`, 'ACTIVATION_CLOSING')
+    }
+    const lookup = new AbortController()
+    activation.imageLookup = lookup
+    try {
+      await this.assertImageCapable(activation.handle.agent, AbortSignal.any([signal, lookup.signal]))
+    } finally {
+      delete activation.imageLookup
+    }
+  }
+
   /** Refuse image content for the selection held through inbox admission. */
   private async assertImageCapable(
     agent: Agent,
@@ -1730,7 +1761,11 @@ export class SubagentManager {
     const llm = this.ctx.get('llm')
     /* v8 ignore next -- without an LLM registry, delivery defers to projection. */
     if (llm === undefined) return
-    const info = await llm.resolveModelInfo(provider, model, signal)
+    const info = await llm.resolveModelInfo(provider, model, signal).catch((error: unknown) => {
+      signal.throwIfAborted()
+      throw error
+    })
+    signal.throwIfAborted()
     if (info.inputModalities !== undefined && !info.inputModalities.includes('image')) {
       throw new SubagentError(
         `Model "${model}" does not support image input.`,

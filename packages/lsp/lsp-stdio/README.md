@@ -57,8 +57,8 @@ The `servers` record maps each stable provider id to one server command. The pro
 | `maxMessageBytes` | `16000000` | Largest single framed message accepted from the server |
 | `maxStderrBytes` | `1000000` | Largest stderr tail retained for diagnostics |
 | `maxDocumentBytes` | `4000000` | Largest source file this host opens |
-| `shutdownTimeoutMs` | `5000` | Graceful `shutdown`/`exit` budget before escalation |
-| `killGraceMs` | `2000` | Request-cancel and SIGTERM→SIGKILL escalation grace |
+| `shutdownTimeoutMs` | `2000` | Graceful `shutdown`/`exit` budget before escalation |
+| `killGraceMs` | `2000` | Grace for request cancellation, `didClose` writes and SIGTERM→SIGKILL escalation |
 
 `servers` must contain at least one entry with non-empty ids; timer budgets must be positive integers within Node's timer range, and byte caps must be positive. The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-aidsh-lsp-stdio) is the exhaustive source for every accepted field.
 
