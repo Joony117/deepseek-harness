@@ -983,6 +983,47 @@ describe('same-session goal driving', () => {
     return { add, settle, emit, list, listeners, subscribed: subscribed.promise, dispose }
   }
 
+  it('skips job scans on ordinary idle and settlement notifications without a goal', async () => {
+    const test = await harness([textResponse('plain answer')])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const pending = jobs.add({ owner: test.agent.session.id, status: 'running' })
+
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'check progress' }], source: { kind: 'user' } }))
+    await test.agent.whenIdle()
+    expect(test.adapter.requests).toHaveLength(1)
+    expect(jobs.list).not.toHaveBeenCalled()
+
+    jobs.settle(pending)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(jobs.list).not.toHaveBeenCalled()
+  })
+
+  it('waits for owned work to checkpoint a paused goal, then skips further job scans', async () => {
+    const test = await harness([])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
+    const owner = test.agent.session.id
+    const pending = jobs.add({ owner, status: 'stopping' })
+    const flush = vi.spyOn(test.ctx.sessions, 'flush')
+    const goal = test.ctx.goals.create(test.agent, { objective: 'pause before checkpoint' })
+    test.ctx.goals.pause(test.agent, goal)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(jobs.list).toHaveBeenCalledWith(owner)
+    expect(flush).not.toHaveBeenCalled()
+
+    jobs.list.mockClear()
+    const settled = jobs.settle(pending)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(flush).toHaveBeenCalledWith(test.agent.session)
+    expect(jobs.list).toHaveBeenCalledTimes(1)
+    jobs.list.mockClear()
+    jobs.emit(settled)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect(jobs.list).not.toHaveBeenCalled()
+    expect(test.adapter.requests).toHaveLength(0)
+  })
+
   it('waits for both owned jobs to settle out of order and reserves one round on repeated notifications', async () => {
     const test = await harness([textResponse('one round')])
     const jobs = provideJobs(test.ctx)
@@ -1132,7 +1173,12 @@ describe('same-session goal driving', () => {
     return { settle, waitForTreeWork }
   }
 
-  it.each(['checkpoint', 'descendants'])('rechecks jobs that start while waiting for %s', async (stage) => {
+  it.each([
+    ['checkpoint', 'running'],
+    ['checkpoint', 'stopping'],
+    ['descendants', 'running'],
+    ['descendants', 'stopping'],
+  ] as const)('rechecks jobs after waiting for %s while the goal is armed (job %s)', async (stage, status) => {
     const test = await harness([textResponse('all work settled')])
     const jobs = provideJobs(test.ctx)
     await jobs.subscribed
@@ -1150,7 +1196,7 @@ describe('same-session goal driving', () => {
     }
 
     jobs.list.mockClear()
-    const pending = jobs.add({ owner, status: 'running' })
+    const pending = jobs.add({ owner, status })
     if (stage === 'checkpoint') checkpoint.resolve(undefined)
     descendants.settle()
     await vi.waitFor(() => { expect(jobs.list).toHaveBeenCalledWith(owner) })
@@ -1262,6 +1308,8 @@ describe('same-session goal driving', () => {
 
   it.each([false, true])('rechecks activation after descendants settle (at round cap: %s)', async (atCap) => {
     const test = await harness([textResponse('one round')])
+    const jobs = provideJobs(test.ctx)
+    await jobs.subscribed
     const descendants = provideDescendants(test.ctx)
     if (atCap) descendants.waitForTreeWork.mockResolvedValueOnce(false)
     const followup = vi.spyOn(test.agent, 'followup')
@@ -1269,10 +1317,12 @@ describe('same-session goal driving', () => {
     test.ctx.goals.create(test.agent, { objective: 'stop automatic work', maxGoalRounds: 1 })
     await vi.waitFor(() => { expect(descendants.waitForTreeWork).toHaveBeenCalledTimes(atCap ? 2 : 1) })
     followup.mockClear()
+    jobs.list.mockClear()
     test.ctx.goals.disarm(test.agent)
     descendants.settle()
     await new Promise<void>(resolve => setImmediate(resolve))
 
+    expect(jobs.list).not.toHaveBeenCalled()
     expect(followup).not.toHaveBeenCalled()
     expect(block).not.toHaveBeenCalled()
     expect(test.ctx.goals.get(test.agent)).toMatchObject({ phase: 'active', activation: 'disarmed' })

@@ -117,24 +117,34 @@ export function apply(ctx: Context): void {
   }
 
   /** Whether this exact lifecycle is quiescent with no competing prompt. */
-  function readyToDrive(state: DriverState): boolean {
+  function quiescent(state: DriverState): boolean {
     const { agent } = state
-    if (ctx.fiber.state !== FiberState.ACTIVE
-      || state.stopping
-      || ctx.agents.get(agent.id) !== agent
-      || agent.status !== 'idle'
-      || state.attempt !== undefined
-      || state.competingQueued) return false
-
-    const owner = agent.session.id
-    state.deferredForJobs = ctx.get('jobs')?.list(owner).some(job =>
-      job.owner === owner && (job.status === 'running' || job.status === 'stopping')) ?? false
-    return !state.deferredForJobs
+    return ctx.fiber.state === FiberState.ACTIVE
+      && !state.stopping
+      && ctx.agents.get(agent.id) === agent
+      && agent.status === 'idle'
+      && state.attempt === undefined
+      && !state.competingQueued
   }
 
-  /** Recheck every condition that an awaited checkpoint may have changed. */
-  function readyAfterCheckpoint(state: DriverState): boolean {
-    return readyToDrive(state) && !state.needsCheckpoint
+  /** Both checkpoints and round reservations wait for the session's active jobs. */
+  function deferForJobs(state: DriverState): boolean {
+    const owner = state.agent.session.id
+    state.deferredForJobs = ctx.get('jobs')?.list(owner).some(job =>
+      job.owner === owner && (job.status === 'running' || job.status === 'stopping')) ?? false
+    return state.deferredForJobs
+  }
+
+  /** Recheck authority after each wait, before scanning jobs for a possible reservation. */
+  function readyGoal(state: DriverState): GoalView | undefined {
+    if (state.needsCheckpoint || !quiescent(state)) return
+    const goal = ctx.goals.get(state.agent)
+    if (!drivable(goal)) {
+      state.deferredForJobs = false
+      return
+    }
+    if (deferForJobs(state)) return
+    return goal
   }
 
   /** Remove automatic authority while preserving the durable phase. */
@@ -161,9 +171,8 @@ export function apply(ctx: Context): void {
   /** Process admitted work at quiescence, then reserve at most one next round. */
   async function drive(state: DriverState): Promise<void> {
     const { agent } = state
-    if (!readyToDrive(state)) return
-
     if (state.needsCheckpoint) {
+      if (!quiescent(state) || deferForJobs(state)) return
       state.needsCheckpoint = false
       try {
         await ctx.sessions.flush(agent.session)
@@ -172,20 +181,16 @@ export function apply(ctx: Context): void {
         disarm(state)
         return
       }
-      // A mutation or ordinary prompt may have arrived while the checkpoint
-      // was settling. Give it its own checkpoint / turn before reserving.
-      if (!readyAfterCheckpoint(state)) return
     }
 
-    let goal = currentGoal(state)
-    if (!drivable(goal)) return
+    let goal = readyGoal(state)
+    if (goal === undefined) return
     const subagents = ctx.get('subagents')
     if (subagents !== undefined) {
       await Promise.race([subagents.waitForTreeWork(agent), unloading.promise])
-      if (!readyAfterCheckpoint(state)) return
       // Disarming changes runtime authority without requesting a durable checkpoint.
-      const latest = currentGoal(state)
-      if (!drivable(latest) || latest.id !== goal.id || latest.revision !== goal.revision) return
+      const latest = readyGoal(state)
+      if (latest === undefined || latest.id !== goal.id || latest.revision !== goal.revision) return
       goal = latest
     }
     if (goal.roundsStarted >= goal.maxGoalRounds) {

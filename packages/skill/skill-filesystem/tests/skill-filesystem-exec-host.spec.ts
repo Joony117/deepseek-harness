@@ -4,6 +4,7 @@
  * function is self-contained and executes in a single RPC; in-process execution host tests cover error, bound, and
  * cancellation paths.
  */
+import { writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -24,7 +25,7 @@ import ExecHostRegistry, {
   type ExecHostValue,
 } from '@deepseek-ai/dsh-exec-host'
 import { serveConnection } from '@deepseek-ai/dsh-exec-host/src/daemon.ts'
-import SkillRegistry, { SkillError } from '@deepseek-ai/dsh-skill'
+import SkillRegistry, { isModelInvocable, SkillError } from '@deepseek-ai/dsh-skill'
 import { fileOperation, fileOperationError, fileOperations } from '@deepseek-ai/dsh-util-file-operations'
 import * as SkillFileSystem from '../src/index.ts'
 
@@ -288,6 +289,27 @@ function listUnitsForEntries(entries: readonly { name: string; fullPath: string 
 }
 
 describe('skill roots in a non-local execution host', () => {
+  it('discovers remote project roots once and reparses the winning file after selection', async () => {
+    const { home, workspace } = await checkouts()
+    const { ctx, registry } = await countingSetup(home, { home })
+    try {
+      const lookup = { cwd: workspace, host: 'build' }
+      const result = await ctx.skills.resolve('project-skill', lookup, (summary) => {
+        writeFileSync(join(workspace, '.agents/skills/project-skill/SKILL.md'),
+          '---\nname: project-skill\ndescription: Updated\ndisable-model-invocation: true\n---\nNew body.\n')
+        return isModelInvocable(summary)
+      })
+      expect(registry.requests.filter(request => typeof request === 'object' && request !== null && 'projectCwd' in request))
+        .toEqual([{ projectCwd: workspace }])
+      expect(result?.summary.description).toBe('ExecHost project skill')
+      expect(result?.definition).toMatchObject({
+        description: 'Updated', content: 'New body.', invocation: { modelInvocable: false },
+      })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('reads project skills, bodies, and resource bases in the execution host and installed skills on the local host', async () => {
     const { home, local, workspace } = await checkouts()
     const ctx = await setup(home, true)

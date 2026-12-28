@@ -832,6 +832,7 @@ describe('Windows Job runner protocol owner', () => {
     await running
     expect(native.terminateJob).toHaveBeenCalledWith(expect.anything(), 20n, 1)
     expect(native.closeHandleChecked).toHaveBeenCalledWith(expect.anything(), 20n, 'ordinary process Job cleanup')
+    expect(native.closeHandleChecked).toHaveBeenCalledWith(expect.anything(), 10n, 'ordinary direct process cleanup')
     expect(host.exitCode).toBe(127)
   })
 
@@ -930,32 +931,70 @@ describe('Windows Job runner protocol owner', () => {
     }
   })
 
-  it('cleans a direct handle after the Job identity was already cleared', async () => {
-    let tick: (() => void) | undefined
-    const interval = vi.spyOn(globalThis, 'setInterval').mockImplementation((callback: () => void) => {
-      tick = callback
-      return 1 as unknown as ReturnType<typeof setInterval>
-    })
+  it('delivers a fast exit and closes the empty Job before the first interval tick', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const host = new FakeRunnerHost()
+    const send = vi.spyOn(host, 'send').mockReturnValue(true)
+    const native = internals()
+    const running = runWindows(host, native)
     try {
-      const host = new FakeRunnerHost()
-      const native = internals({ pollProcessExit: vi.fn(() => undefined), isJobEmpty: vi.fn(() => true) })
-      const running = runSpawnRunner(
-        WINDOWS_RUNNER_SELECTION,
-        ['--', 'tool.exe'],
-        hostArgument(host),
-        native,
-      )
-      host.emit('message', { type: 'start', cwd: 'C:\\target', env: {} })
       await new Promise<void>((resolveImmediate) => { setImmediate(resolveImmediate) })
-      tick?.()
-      host.emit('message', { type: 'terminate' })
+      expect(send).toHaveBeenCalledExactlyOnceWith({ type: 'target-exit', exitCode: 0 }, expect.any(Function))
+      expect(native.isJobEmpty).toHaveBeenCalledTimes(1)
+      expect(native.closeHandleChecked).toHaveBeenLastCalledWith(expect.anything(), 20n, 'ordinary process Job')
+      expect(host.exitCode).toBeUndefined()
+      expect(host.connected).toBe(true)
+      send.mock.calls[0]?.[1]?.(null)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(host.exitCode).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
       host.disconnect()
       await running
-      expect(native.closeHandleChecked).toHaveBeenCalledWith(
-        expect.anything(), 10n, 'ordinary direct process cleanup',
-      )
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts checking the Job on the direct exit poll and retains it until descendants finish', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const host = new FakeRunnerHost()
+    let exitCode: number | undefined
+    let empty = false
+    const native = internals({
+      pollProcessExit: vi.fn(() => exitCode),
+      isJobEmpty: vi.fn(() => empty),
+    })
+    const running = runWindows(host, native)
+    try {
+      await new Promise<void>((resolveImmediate) => { setImmediate(resolveImmediate) })
+      await vi.advanceTimersByTimeAsync(30)
+      expect(native.isJobEmpty).not.toHaveBeenCalled()
+      expect(native.pollProcessExit).toHaveBeenCalledTimes(4)
+      expect(host.sent).toEqual([])
+
+      exitCode = 7
+      await vi.advanceTimersByTimeAsync(10)
+      expect(host.sent).toEqual([{ type: 'target-exit', exitCode: 7 }])
+      expect(native.isJobEmpty).toHaveBeenCalledTimes(1)
+      expect(native.closeHandleChecked).toHaveBeenCalledTimes(1)
+      expect(native.closeHandleChecked).toHaveBeenCalledWith(expect.anything(), 10n, 'ordinary direct process')
+      await vi.advanceTimersByTimeAsync(10)
+      expect(native.isJobEmpty).toHaveBeenCalledTimes(2)
+      expect(host.connected).toBe(true)
+      expect(host.exitCode).toBeUndefined()
+
+      empty = true
+      await vi.advanceTimersByTimeAsync(10)
+      expect(native.isJobEmpty).toHaveBeenCalledTimes(3)
+      expect(native.pollProcessExit).toHaveBeenCalledTimes(5)
+      expect(native.closeHandleChecked).toHaveBeenLastCalledWith(expect.anything(), 20n, 'ordinary process Job')
+      expect(host.sent).toHaveLength(1)
+      expect(host.exitCode).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
     } finally {
-      interval.mockRestore()
+      host.disconnect()
+      await running
+      vi.useRealTimers()
     }
   })
 

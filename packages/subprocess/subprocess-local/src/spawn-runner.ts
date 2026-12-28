@@ -318,6 +318,7 @@ class WindowsJobRunner {
         this.internals.closeFileDescriptor(fileDescriptor)
       }
       this.pollTimer = setInterval(() => { this.poll() }, 10)
+      this.poll()
     } catch (error) {
       if (this.jobHandle === undefined && error instanceof Win32Error && error.api === 'CreateProcessW') {
         await this.publishTerminalResult({
@@ -356,11 +357,11 @@ class WindowsJobRunner {
     try {
       if (this.processHandle !== undefined) {
         const exitCode = this.internals.pollProcessExit(this.api, this.processHandle)
-        if (exitCode !== undefined) {
-          this.internals.closeHandleChecked(this.api, this.processHandle, 'ordinary direct process')
-          this.processHandle = undefined
-          void this.publishTerminalResult({ type: 'target-exit', exitCode })
-        }
+        // The target was assigned to the Job before resume, so a live target rules out an empty Job.
+        if (exitCode === undefined) return
+        this.internals.closeHandleChecked(this.api, this.processHandle, 'ordinary direct process')
+        this.processHandle = undefined
+        void this.publishTerminalResult({ type: 'target-exit', exitCode })
       }
       if (this.jobHandle !== undefined && this.internals.isJobEmpty(this.api, this.jobHandle)) {
         this.internals.closeHandleChecked(this.api, this.jobHandle, 'ordinary process Job')

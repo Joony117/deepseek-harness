@@ -701,6 +701,75 @@ describe('SkillRegistry registry', () => {
     expect(lookups.map(options => options.host)).toEqual(['build', 'build', undefined])
   })
 
+  it('checks and loads the exact scoped winner from one remote discovery per resolution', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SkillRegistry)
+    const global = new MemoryProvider([memorySkill('shared', 'Global', 1), memorySkill('other', 'Other', 1)])
+    registerProvider(ctx, global)
+    const preset = createScope(ctx, { preset: 'remote' })
+    const winner = memorySkill('shared', 'Scoped', 900, 'Scoped body.')
+    const scoped = new MemoryProvider([winner])
+    const get = vi.spyOn(scoped, 'get')
+    scopedSkills(preset.ctx).registerProvider(() => scoped)
+    const options = { host: 'build', cwd: '/srv/app', scope: scopeOf(preset.ctx) }
+    try {
+      const check = vi.fn(isModelInvocable)
+      const result = await ctx.skills.resolve('shared', options, check)
+      expect(result?.summary).toMatchObject({ name: 'shared', description: 'Scoped' })
+      expect(result?.summary).not.toHaveProperty('locator')
+      expect(check).toHaveBeenCalledExactlyOnceWith(result?.summary)
+      expect(result?.definition?.content).toBe('Scoped body.')
+      expect(result?.names.toSorted()).toEqual(['other', 'shared'])
+      expect(get.mock.calls[0]?.[0]).toBe(winner)
+      expect(global.listCalls).toBe(1)
+      expect(scoped.listCalls).toBe(1)
+
+      scoped.replace([{ ...winner, invocation: { modelInvocable: false, userInvocable: true } }])
+      const denied = await ctx.skills.resolve('shared', options, check)
+      expect(denied?.summary.invocation.modelInvocable).toBe(false)
+      expect(denied?.definition).toBeUndefined()
+      expect(get).toHaveBeenCalledTimes(1)
+      expect(global.listCalls).toBe(2)
+      expect(scoped.listCalls).toBe(2)
+    } finally {
+      await preset.dispose()
+    }
+  })
+
+  it('skips absent and invalid names and honors cancellation before and during a resolved load', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SkillRegistry)
+    const started = Promise.withResolvers<undefined>()
+    const pending = Promise.withResolvers<SkillDefinition | undefined>()
+    const get = vi.fn(() => {
+      started.resolve(undefined)
+      return pending.promise
+    })
+    const list = vi.fn(async () => [memorySkill('visible', 'Visible', 1)])
+    registerProvider(ctx, { name: 'memory', list, get })
+    const check = vi.fn(isModelInvocable)
+    expect(await ctx.skills.resolve('Bad_Name', {}, check)).toBeUndefined()
+    expect(list).not.toHaveBeenCalled()
+    expect(await ctx.skills.resolve('missing', {}, check)).toBeUndefined()
+    expect(check).not.toHaveBeenCalled()
+
+    const before = new AbortController()
+    const reason = new Error('cancel lookup')
+    await expect(ctx.skills.resolve('visible', { signal: before.signal }, () => {
+      before.abort(reason)
+      return true
+    })).rejects.toBe(reason)
+    expect(get).not.toHaveBeenCalled()
+
+    const during = new AbortController()
+    const loading = ctx.skills.resolve('visible', { signal: during.signal, host: 'build' }, check)
+    await started.promise
+    during.abort(reason)
+    await expect(loading).rejects.toBe(reason)
+    pending.resolve(undefined)
+    expect(get).toHaveBeenCalledTimes(1)
+  })
+
   it('keeps candidates from incomplete provider observations loadable without caching them', async () => {
     const ctx = new Context()
     await ctx.plugin(SkillRegistry)
@@ -881,7 +950,7 @@ describe('SkillRegistry registry', () => {
     expect(listCalls).toBe(4)
   })
 
-  it('invalidates a provider whose loaded definition changed identity', async () => {
+  it.each(['get', 'resolve'] as const)('invalidates a provider whose loaded definition changed identity during %s', async (method) => {
     const ctx = new Context()
     await ctx.plugin(SkillRegistry)
     let listCalls = 0
@@ -905,7 +974,13 @@ describe('SkillRegistry registry', () => {
     }
     registerProvider(ctx, provider)
 
-    expect(await ctx.skills.get('old-name')).toBeUndefined()
+    if (method === 'get') {
+      expect(await ctx.skills.get('old-name')).toBeUndefined()
+    } else {
+      expect(await ctx.skills.resolve('old-name', {}, isModelInvocable)).toMatchObject({
+        summary: { name: 'old-name' }, definition: undefined,
+      })
+    }
     await ctx.skills.list()
     expect(listCalls).toBe(2)
   })

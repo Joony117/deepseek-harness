@@ -122,7 +122,10 @@ function visibleCall(messages: readonly Message[], callId: ToolCallId, name: str
 /** Only the current plugin instance can attest to the lookup behind a projected result. */
 class VisibleSkillLoads {
   private readonly executing = new WeakMap<ToolExecution, {
-    value: SkillValue; lookup: SkillLookup; skills: SkillSummary[]; skill: SkillDefinition
+    value: SkillValue
+    lookup: SkillLookup
+    names: readonly string[]
+    skill: SkillDefinition
   }>()
   private readonly full = new WeakMap<Agent, Map<string, { call: Message['id']; callId: ToolCallId; identity: string }>>()
   private readonly pending = new WeakMap<Agent, {
@@ -133,10 +136,10 @@ class VisibleSkillLoads {
 
   constructor(private readonly ctx: Context) {}
 
-  record(exec: ToolExecution, lookup: SkillLookup, skills: SkillSummary[], skill: SkillDefinition, value: SkillValue): void {
+  record(exec: ToolExecution, lookup: SkillLookup, names: readonly string[], skill: SkillDefinition, value: SkillValue): void {
     const { agent } = exec
     if (agent === undefined || exec.toolStep?.agent !== agent || exec.parent !== undefined || exec.rootCallId !== exec.callId) return
-    this.executing.set(exec, { value, lookup, skills, skill })
+    this.executing.set(exec, { value, lookup, names, skill })
   }
 
   finalize(exec: ToolExecution, result: ToolExecutionResult): ContentBlock[] | undefined {
@@ -144,7 +147,7 @@ class VisibleSkillLoads {
     this.executing.delete(exec)
     const { agent, callId } = exec
     if (load === undefined || agent === undefined || result.isError || exec.signal.aborted) return
-    const { value, lookup, skills, skill } = load
+    const { value, lookup, skill } = load
     if (!isDeepStrictEqual(result.value, value)
       || !isDeepStrictEqual(result.content, [{ type: 'text', text: renderSkillContent(value) }])) return
     const messages = agent.session.deriveMessages()
@@ -161,7 +164,7 @@ class VisibleSkillLoads {
       calls = new Map()
       this.full.set(agent, calls)
     } else {
-      const names = new Set(skills.map(entry => entry.name))
+      const names = new Set(load.names)
       for (const name of calls.keys()) if (!names.has(name)) calls.delete(name)
     }
     const prior = calls.get(value.name)
@@ -321,29 +324,28 @@ export function apply(ctx: Context, config: Config = {}): void {
       if (!isSkillName(args.name)) {
         throw new ToolArgsError([`invalid skill name "${args.name}"`])
       }
-      const lookup: SkillLookup = exec.agent === undefined ? { signal: exec.signal, switchable: false } : await lookupFor(exec.agent, exec.signal)
-      const skills = await ctx.skills.list(lookup)
-      const summary = skills.find(skill => skill.name === args.name && usable(lookup, skill))
-      if (!summary || excludedSkills.has(args.name)) {
+      const lookup: SkillLookup = exec.agent === undefined
+        ? { signal: exec.signal, switchable: false }
+        : await lookupFor(exec.agent, exec.signal)
+      const canLoad = (skill: SkillSummary): boolean => {
+        if (excludedSkills.has(skill.name) || !usable(lookup, skill)) return false
+        if (!isModelInvocable(skill)) {
+          throw new SkillError(`skill "${args.name}" is not available for model invocation`, 'SKILL_NOT_MODEL_INVOCABLE')
+        }
+        return true
+      }
+      const resolved = await ctx.skills.resolve(args.name, lookup, canLoad)
+      if (!resolved?.definition || !canLoad(resolved.definition)) {
         throw new SkillError(`skill "${args.name}" is unknown or no longer available`, 'SKILL_NOT_FOUND')
       }
-      if (!isModelInvocable(summary)) {
-        throw new SkillError(`skill "${args.name}" is not available for model invocation`, 'SKILL_NOT_MODEL_INVOCABLE')
-      }
-      const skill = await ctx.skills.get(args.name, lookup)
-      if (!skill || !usable(lookup, skill)) {
-        throw new SkillError(`skill "${args.name}" is unknown or no longer available`, 'SKILL_NOT_FOUND')
-      }
-      if (!isModelInvocable(skill)) {
-        throw new SkillError(`skill "${args.name}" is not available for model invocation`, 'SKILL_NOT_MODEL_INVOCABLE')
-      }
+      const skill = resolved.definition
       const value = {
         name: skill.name,
         provider: skill.provider,
         ...located(skill.resourceBase, lookup),
         content: skill.content,
       }
-      if (exec.definition === skillTool) visibleLoads?.record(exec, lookup, skills, skill, value)
+      if (exec.definition === skillTool) visibleLoads?.record(exec, lookup, resolved.names, skill, value)
       return value
     },
     finalizeContent(exec, result) {

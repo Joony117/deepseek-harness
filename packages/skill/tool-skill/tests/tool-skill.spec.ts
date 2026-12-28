@@ -293,10 +293,12 @@ describe('dsh-tool-skill', () => {
 
     const catalog = JSON.stringify(await composePrefixForAgent(ctx, agent))
     expect(catalog).toContain('Checkout skill on build')
+    const beforeLoad = lookups.length
     const loaded = await executeToolFixture(ctx, {
       signal: testToolSignal, callId: brandString<ToolCallId>('checkout-load'), name: 'skill', arguments: { name: 'checkout-skill' }, agent,
     })
     expect(JSON.stringify(loaded.content)).toContain('Body from build read in build.')
+    expect(lookups.slice(beforeLoad)).toEqual([{ cwd: '/srv/app', host: 'build' }])
     const invoked = await proposeStep(ctx, agent, [createUserMessage({ content: [{ type: 'text', text: '/checkout-skill' }], source: { kind: 'user' } })])
     if (invoked.kind !== 'enter') throw new Error('expected enter')
     expect(JSON.stringify(invoked.messages.at(-1)?.content)).toContain('Body from build read in build.')
@@ -305,6 +307,42 @@ describe('dsh-tool-skill', () => {
     selected.delete(agent.session)
     expect(JSON.stringify(await composePrefixForAgent(ctx, agent))).toContain('Local checkout skill')
     expect(lookups.at(-1)).toEqual({ cwd: '/workspace/local', host: undefined })
+  })
+
+  it('loads one remote winner per call and never reads excluded, misplaced or model-disabled bodies', async () => {
+    const home = await tempDir('remote-load')
+    const ctx = await setup(home, { excludedSkills: ['excluded'] }, () => ({ id: 'build', cwd: '/srv/app' }), hostSwitching(false))
+    const agent = await agentForCwd(ctx, home)
+    const reads: string[] = []
+    let discoveries = 0
+    ctx.skills.registerProvider(() => ({
+      name: 'remote',
+      async list() {
+        discoveries += 1
+        return ['visible', 'excluded', 'misplaced', 'disabled'].map(name => ({
+          name, description: name, source: 'project-dsh', provider: 'remote', rank: 1,
+          invocation: { modelInvocable: name === 'visible', userInvocable: true },
+          resourceBase: { kind: 'directory' as const, path: '/skills', host: name === 'misplaced' ? 'other' : 'build' },
+          locator: discoveries,
+        }))
+      },
+      async get(candidate) {
+        reads.push(candidate.name)
+        return { ...candidate, content: `Body from discovery ${String(candidate.locator)}.` }
+      },
+    }))
+    const load = (name: string) => executeToolFixture(ctx, {
+      signal: testToolSignal, callId: brandString<ToolCallId>(`load-${name}-${discoveries}`), name: 'skill', arguments: { name }, agent,
+    })
+
+    expect((await load('visible')).value).toMatchObject({ content: 'Body from discovery 1.' })
+    expect((await load('visible')).value).toMatchObject({ content: 'Body from discovery 2.' })
+    expect(discoveries).toBe(2)
+    for (const name of ['excluded', 'misplaced', 'missing']) {
+      expect((await load(name)).error?.info).toEqual({ name: 'SkillError', code: 'SKILL_NOT_FOUND' })
+    }
+    expect((await load('disabled')).error?.info).toEqual({ name: 'SkillError', code: 'SKILL_NOT_MODEL_INVOCABLE' })
+    expect(reads).toEqual(['visible', 'visible'])
   })
 
   it('names the host of a base directory while the model can switch hosts, and none otherwise', async () => {

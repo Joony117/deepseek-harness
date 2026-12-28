@@ -538,6 +538,39 @@ export class SkillRegistry extends Service {
     throwIfAborted(options.signal)
     const match = collected.entries.get(name)
     if (match === undefined) return undefined
+    return this.loadDefinition(match, options)
+  }
+
+  /**
+   * Check the winning summary and optionally load its current body from the same catalog observation.
+   * Recheck policy on the returned definition because provider metadata can change during loading.
+   * @param name - exact kebab-case skill name.
+   * @param options - scope and workspace for discovery and loading. A named host bypasses the catalog cache.
+   *   The signal cancels both operations, including a load after a cache hit.
+   * @param shouldLoad - synchronous policy check called once for a match and never retained. A thrown error
+   *   rejects the lookup without reading the body.
+   * @returns undefined for an invalid or absent name. A match includes its summary, the catalog's winning
+   *   names and the validated definition. The definition is undefined if policy declined the load or the
+   *   provider lost or renamed the skill. A changed name invalidates the live provider's catalog.
+   */
+  async resolve(
+    name: string,
+    options: SkillViewOptions,
+    shouldLoad: (summary: SkillSummary) => boolean,
+  ): Promise<{ summary: SkillSummary; definition: SkillDefinition | undefined; readonly names: readonly string[] } | undefined> {
+    if (!isSkillName(name)) return undefined
+    const { entries } = await this.collect(options)
+    throwIfAborted(options.signal)
+    const match = entries.get(name)
+    if (match === undefined) return undefined
+    const summary = toSummary(match.candidate)
+    const load = shouldLoad(summary)
+    throwIfAborted(options.signal)
+    const definition = load ? await this.loadDefinition(match, options) : undefined
+    return { summary, definition, get names() { return [...entries.keys()] } }
+  }
+
+  private async loadDefinition(match: IndexedCandidate, options: SkillViewOptions): Promise<SkillDefinition | undefined> {
     const definition = await waitWithAbort(
       match.provider.get(match.candidate, options),
       options.signal,
