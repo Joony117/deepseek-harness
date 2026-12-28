@@ -30,8 +30,14 @@ export class SummaryTooLargeError extends HarnessError {
    * @param message - names the estimated input, the minimum output, and the summary route.
    * @param inputBudgetTokens - largest prefix estimate the same route accepts.
    * @param inputTokens - target-priced prefix to compare with the region meter during recovery.
+   * @param estimatePrefixTokens - price replacement messages with this route's tools and model, when available.
    */
-  constructor(message: string, readonly inputBudgetTokens: number, readonly inputTokens?: number) {
+  constructor(
+    message: string,
+    readonly inputBudgetTokens: number,
+    readonly inputTokens?: number,
+    readonly estimatePrefixTokens?: (messages: readonly RequestMessage[]) => number,
+  ) {
     super(message, 'COMPACTION_SUMMARY_TOO_LARGE')
     this.name = 'SummaryTooLargeError'
   }
@@ -255,6 +261,7 @@ export async function summarizeWithLlm(
         + `in the ${contextWindow}-token context window of ${target.provider}/${target.model}`,
         inputBudget(config.minSummaryTokens, contextWindow) - reservation,
         prefixTokens,
+        messages => ctx.llm.estimateInputTokens({ ...prefix, messages: [...messages] }, info),
       )
     }
   }
@@ -329,19 +336,20 @@ async function streamSummary(ctx: Context, options: GenerateOptions, retryUsed: 
   }
   // Join across block boundaries before matching split tags and headings.
   const rawText = rawOutput.filter(block => block.type === 'text').map(block => block.text).join('')
-  const text = normalizeSummaryText(rawText)
+  const { text, hiddenHeadingInScratchpad } = normalizeSummaryText(rawText)
   const summary = text.length === 0 ? [] : [{ type: 'text' as const, text }]
   const truncated = finish.kind === 'max-tokens'
   const retry = truncated
     ? summary.length === 0 && rawOutput.some(block => block.type === 'reasoning' && block.text.trim().length > 0)
-    : needsVisibleAnswer(rawOutput, rawText, text)
+    : needsVisibleAnswer(rawOutput, text, hiddenHeadingInScratchpad)
   return { rawOutput, summary, retry, truncated, usage: assembler.usage }
 }
 
-function needsVisibleAnswer(blocks: readonly ContentBlock[], rawText: string, visible: string): boolean {
-  if (!visible && (FIRST_SECTION_HEADING_RE.test(rawText) || blocks.some(block => block.type === 'tool-call'))) return true
-  return !FIRST_SECTION_HEADING_RE.test(visible)
-    && blocks.some(block => block.type === 'reasoning' && FIRST_SECTION_HEADING_RE.test(block.text))
+function needsVisibleAnswer(blocks: readonly ContentBlock[], visible: string, hiddenHeadingInScratchpad: boolean): boolean {
+  if (!visible && blocks.some(block => block.type === 'tool-call')) return true
+  // Normalization puts a heading outside code on the first line.
+  return FIRST_SECTION_HEADING_RE.exec(visible)?.index !== 0
+    && (hiddenHeadingInScratchpad || blocks.some(block => block.type === 'reasoning' && FIRST_SECTION_HEADING_RE.test(block.text)))
 }
 
 /**
@@ -374,20 +382,35 @@ export function frameSummary(
 }
 
 /** Keep code examples literal and hide nested or unfinished scratchpads across text blocks. */
-function normalizeSummaryText(raw: string): string {
+function normalizeSummaryText(raw: string): { text: string; hiddenHeadingInScratchpad: boolean } {
   const stack: string[] = []
   const parts: string[] = []
+  let hiddenHeadingInScratchpad = false
+  let anchored = false
   let start = 0
+  const collect = (end: number): void => {
+    const segment = raw.slice(start, end)
+    if (stack.length > 0) {
+      hiddenHeadingInScratchpad ||= FIRST_SECTION_HEADING_RE.test(segment)
+      return
+    }
+    const heading = anchored ? null : FIRST_SECTION_HEADING_RE.exec(segment)
+    if (heading !== null) {
+      parts.length = 0
+      anchored = true
+    }
+    parts.push(segment.slice(heading?.index ?? 0))
+  }
   for (const match of raw.matchAll(SCRATCHPAD_OR_CODE_RE)) {
     const tag = match[2]?.toLowerCase()
-    if (tag === undefined) continue
-    if (stack.length === 0) parts.push(raw.slice(start, match.index))
-    if (match[1] === '') stack.push(tag)
+    collect(match.index)
+    if (tag === undefined) {
+      if (stack.length === 0) parts.push(match[0])
+    } else if (match[1] === '') stack.push(tag)
     else if (stack.at(-1) === tag) stack.pop()
     start = match.index + match[0].length
   }
-  if (stack.length === 0) parts.push(raw.slice(start))
-  const visible = parts.join('')
-  const heading = FIRST_SECTION_HEADING_RE.exec(visible)
-  return visible.slice(heading?.index ?? 0).trim().replace(LEADING_WRAPPER_RE, '').replace(TRAILING_WRAPPER_CLOSE_RE, '').trim()
+  collect(raw.length)
+  const text = parts.join('').trim().replace(LEADING_WRAPPER_RE, '').replace(TRAILING_WRAPPER_CLOSE_RE, '').trim()
+  return { text, hiddenHeadingInScratchpad }
 }

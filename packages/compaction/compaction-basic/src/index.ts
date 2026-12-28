@@ -35,6 +35,7 @@ import {
 } from './config.ts'
 import {
   advanceCompactionLock,
+  assertCompactionInactive,
   assertNoActiveCompaction,
   compactSurfaceRegion,
   selectCompactableRange,
@@ -261,7 +262,7 @@ export class BasicCompactionEngine extends CompactionEngine {
 
   private readonly warnedPressureConfigTargets = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
-  private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private readonly recoveryAgents = new WeakMap<Session, Agent>()
   /** Consecutive failed step-boundary compactions per agent, counted for one routed provider/model. */
   private readonly pressureFailures = new WeakMap<Agent, { target: string; count: number }>()
   /** Registered at construction; `summarize()` awaits it, so no read precedes readiness. */
@@ -359,6 +360,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       try {
         result = await this.compactIfNeeded(agent, 'pressure', signal)
       } catch (error: unknown) {
+        if (error instanceof LlmError && error.code === 'INVALID_REPLAY_STATE') throw error
         if (error instanceof TargetPressureConfigError) {
           if (this.warnedPressureConfigTargets.has(error.targetKey)) return next()
           this.warnedPressureConfigTargets.add(error.targetKey)
@@ -377,9 +379,15 @@ export class BasicCompactionEngine extends CompactionEngine {
     // A successful response starts a fresh overflow-recovery sequence even
     // when tool calls continue the same turn into another request.
     ctx.on('session/event', (session, event) => {
-      if (event.type !== 'assistant/message') return
-      const agent = this.overflowAgents.get(session)
-      if (agent !== undefined) this.overflowRetries.delete(agent)
+      if (event.type !== 'assistant/message' && event.type !== 'request/header') return
+      const agent = this.recoveryAgents.get(session)
+      if (agent === undefined) return
+      if (event.type === 'assistant/message') {
+        this.overflowRetries.delete(agent)
+        return
+      }
+      const paused = this.pressureFailures.get(agent)
+      if (paused !== undefined && paused.target !== routeKey(event.data.header.config)) this.pressureFailures.delete(agent)
     })
 
     ctx.on('agent/request-finish', async (
@@ -391,8 +399,9 @@ export class BasicCompactionEngine extends CompactionEngine {
       const cut = reason.kind === 'max-tokens' && reason.maxTokens !== undefined
       const overflowed = (reason.kind === 'error' || reason.kind === 'aborted')
         && reason.failure.code === CONTEXT_WINDOW_EXCEEDED_CODE
-      if ((!cut && !overflowed) || signal.aborted) return next()
-      this.overflowAgents.set(agent.session, agent)
+      const aborted = (): boolean => signal.aborted
+      if ((!cut && !overflowed) || aborted()) return next()
+      this.recoveryAgents.set(agent.session, agent)
       const retries = this.overflowRetries.get(agent) ?? 0
       const preflight = agent.session.seq
       let eligible: boolean
@@ -411,7 +420,7 @@ export class BasicCompactionEngine extends CompactionEngine {
         return next()
       }
 
-      if (!eligible || signal.aborted) return next()
+      if (!eligible || aborted()) return next()
 
       // Resolves whether the compaction replaced the surface the retry is built from.
       const recover = async (): Promise<boolean> => {
@@ -441,7 +450,7 @@ export class BasicCompactionEngine extends CompactionEngine {
           )
           return false
         }
-        if (signal.aborted || agent.session.surface.replaceGeneration <= generation) return false
+        if (aborted() || agent.session.surface.replaceGeneration <= generation) return false
         if (result !== null) logResult(result, 'context overflow recovery')
         return true
       }
@@ -558,8 +567,8 @@ export class BasicCompactionEngine extends CompactionEngine {
    * Step-boundary pressure on the routed model. After `maxPressureFailures`
    * consecutive failures, or one failure because the summary request does not
    * fit the context window, the check pauses for this route. A committed
-   * manual or overflow compaction releases the pause. Switch probes leave
-   * it alone. A failed attempt counts even when its own compaction committed.
+   * manual or overflow compaction or a committed route change releases the pause.
+   * Switch probes leave it alone. A failed attempt counts even when its own compaction committed.
    */
   private async compactStepPressure(
     agent: Agent,
@@ -574,9 +583,11 @@ export class BasicCompactionEngine extends CompactionEngine {
     try {
       return await this.compactPressure(agent, header, signal, false)
     } catch (error: unknown) {
+      if (error instanceof LlmError && error.code === 'INVALID_REPLAY_STATE') throw error
       if (!(error instanceof TargetPressureConfigError) && !cancelled(error, signal)) {
         const tooLarge = isSummarySizeFailure(error)
         const count = tooLarge ? maxFailures : failures + 1
+        this.recoveryAgents.set(agent.session, agent)
         this.pressureFailures.set(agent, { target, count })
         if (count >= maxFailures) {
           this.report('warn',
@@ -606,8 +617,10 @@ export class BasicCompactionEngine extends CompactionEngine {
     const meter = this.ctx.tokenMeter
     let measurement = meter.measure(agent.session, header)
     const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+    const automatic = await this.automatic
     signal.throwIfAborted()
-    assertNoActiveCompaction(agent.session, 'automatic pressure compaction')
+    if (automatic === undefined) assertNoActiveCompaction(agent.session, 'automatic pressure compaction')
+    else assertCompactionInactive(automatic.stateOf(agent.session).active, 'automatic pressure compaction')
     if (info.context === undefined) {
       throw new TargetPressureConfigError(
         routeKey(target),

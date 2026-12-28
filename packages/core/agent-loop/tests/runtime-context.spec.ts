@@ -112,10 +112,15 @@ describe('runtime context admission', () => {
 })
 
 describe('RuntimeContextProjection', () => {
-  it('restores the latest visible owned snapshot and ignores other sessions', async () => {
+  it.each([false, true])('uses the latest surviving snapshot after an interior replacement (resume: %s)', async (resume) => {
     const { ctx, session } = await harness()
+    const live = new RuntimeContextProjection(ctx, session)
+    session.append('user/message', contextMessage('earliest', sections('earliest')), { surfaceOp: 'append' })
     const retained = session.append('user/message', contextMessage(INITIAL, sections('retained')), { surfaceOp: 'append' })
     const shadowed = session.append('user/message', contextMessage('shadowed'), { surfaceOp: 'append' })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'new question' }], source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'summary' }],
       source: { kind: 'test-compaction' },
@@ -124,7 +129,7 @@ describe('RuntimeContextProjection', () => {
       sourceEventSeqs: [shadowed.seq],
     })
 
-    const projection = new RuntimeContextProjection(ctx, session)
+    const projection = resume ? new RuntimeContextProjection(ctx, session) : live
     expect(session.surface.nodes).toContain(retained.seq)
     expect(projection.project(sections('retained'))).toBeUndefined()
     expect(projection.project(sections('next'))).toMatchObject({

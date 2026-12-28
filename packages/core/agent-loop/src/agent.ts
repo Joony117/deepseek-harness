@@ -439,7 +439,7 @@ export class ReactLoopAgent implements Agent {
         this.throwError(error)
       }
     }
-    if (!this.inbox.hasPending) return false
+    if (signal.aborted || !this.inbox.hasPending) return false
     phase.abort = new AbortController()
     // A fresh controller makes a latch set on the old one stale: the live driver claims the queue itself.
     phase.wakeRequested = false
@@ -455,8 +455,16 @@ export class ReactLoopAgent implements Agent {
 
     const { assembly } = decision
     let firstAttempt = true
+    let surfaceGeneration = this.session.surface.replaceGeneration
     while (true) {
       const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
+      let messages: readonly UserMessage[] = firstAttempt ? decision.messages : []
+      if (!firstAttempt && this.session.surface.replaceGeneration !== surfaceGeneration) {
+        messages = await this.dispatch.waterfall(
+          'agent/retry-context', { turn, step, signal }, () => Promise.resolve<readonly UserMessage[]>([]),
+        )
+        signal.throwIfAborted()
+      }
       const currentContext = this.loopCtx.systemPrompt.refreshContext(assembly, {
         ...assembleContextFor(this, signal), modelSelection: decision.selection,
       })
@@ -469,22 +477,21 @@ export class ReactLoopAgent implements Agent {
       for (const { message, intent } of assembly.systemUpdates(!firstAttempt)) {
         this.session.append('system/message', { turn, step, message }, intent)
       }
-      if (firstAttempt) {
-        for (const message of decision.messages) {
-          if (message.source.kind === 'runtime-context') {
-            if (context !== undefined && !contextAdmitted) {
-              this.session.append('user/message', context, { surfaceOp: 'append' })
-              contextAdmitted = true
-            }
-          } else {
-            this.session.append('user/message', message, { surfaceOp: 'append' })
+      for (const message of messages) {
+        if (message.source.kind === 'runtime-context') {
+          if (context !== undefined && !contextAdmitted) {
+            this.session.append('user/message', context, { surfaceOp: 'append' })
+            contextAdmitted = true
           }
+        } else {
+          this.session.append('user/message', message, { surfaceOp: 'append' })
         }
       }
       if (context !== undefined && !contextAdmitted) {
         this.session.append('user/message', context, { surfaceOp: 'append' })
       }
       firstAttempt = false
+      surfaceGeneration = this.session.surface.replaceGeneration
       const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
       const live = new AssistantStreamAttempt(
         this.session.id,

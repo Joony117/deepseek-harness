@@ -5,7 +5,8 @@
  * @module @deepseek-ai/dsh-compaction/tool-pairing
  */
 
-import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import { HarnessError, type ToolCallId } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 
 /** Incremental balance state for one session surface generation. */
 interface BalanceCache {
@@ -19,23 +20,11 @@ interface BalanceCache {
   cutBalanced: readonly boolean[]
   /** Current surface position of each event seq, indexing {@link cutBalanced}. */
   indexBySeq: Map<SessionSeq, number>
-  /** In-progress tool-call count after the processed surface tail. */
-  inProgressToolCalls: number
+  /** Unanswered calls at the processed tail. A completed group releases its IDs. */
+  pending: ReadonlySet<ToolCallId>
 }
 
 const balanceCacheBySession = new WeakMap<Session, BalanceCache>()
-
-/** Return how one surface event changes the in-progress tool-call count. */
-function eventDelta(event: SessionEvent): number {
-  switch (event.type) {
-    case 'assistant/message':
-      return event.data.message.content.filter(block => block.type === 'tool-call').length
-    case 'tool/result':
-      return -1
-    default:
-      return 0
-  }
-}
 
 /** Fold surface sequences not yet in the cache into its balance state. */
 function extendCache(
@@ -48,23 +37,33 @@ function extendCache(
   // Validate the unseen tail before mutating the live cache, so a corrupt
   // append cannot leave a partially advanced state behind.
   const pendingCuts: boolean[] = []
-  let inProgressToolCalls = cache.inProgressToolCalls
+  const pending = new Set(cache.pending)
   for (const seq of tail) {
     // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
     const event = session.eventAt(seq)
     if (event === undefined || event.seq !== seq) {
       throw new Error(`tool-pairing balance: surface seq ${seq} has no matching session event (corrupt surface)`)
     }
-    inProgressToolCalls += eventDelta(event)
-    if (inProgressToolCalls < 0) {
-      throw new Error(`tool-pairing balance: tool/result at surface seq ${seq} has no matching tool-call (corrupt surface)`)
+    if (event.type === 'assistant/message') {
+      for (const block of event.data.message.content) {
+        if (block.type !== 'tool-call') continue
+        if (pending.has(block.id)) {
+          throw new HarnessError(`tool-pairing balance: duplicate tool-call at surface seq ${seq}`, 'COMPACTION_INVALID_TOOL_PAIR')
+        }
+        pending.add(block.id)
+      }
+    } else if (event.type === 'tool/result' && !pending.delete(event.data.message.toolCallId)) {
+      throw new HarnessError(
+        `tool-pairing balance: tool/result at surface seq ${seq} has no matching tool-call (corrupt surface)`,
+        'COMPACTION_INVALID_TOOL_PAIR',
+      )
     }
-    pendingCuts.push(inProgressToolCalls === 0)
+    pendingCuts.push(pending.size === 0)
   }
 
   tail.forEach((seq, offset) => cache.indexBySeq.set(seq, processed + offset))
   cache.cutBalanced = cache.cutBalanced.concat(pendingCuts)
-  cache.inProgressToolCalls = inProgressToolCalls
+  cache.pending = pending
   return cache
 }
 
@@ -82,7 +81,7 @@ function balanceCache(session: Session): BalanceCache {
       generation,
       cutBalanced: [true],
       indexBySeq: new Map(),
-      inProgressToolCalls: 0,
+      pending: new Set(),
     }, seqs)
     balanceCacheBySession.set(session, rebuilt)
     return rebuilt
@@ -107,7 +106,7 @@ function cutBalance(cache: BalanceCache, seq: SessionSeq, offset: 0 | 1): boolea
  * @param seq - event sequence whose leading cut is checked.
  * @returns true when no unanswered tool call crosses the cut.
  * @throws when the seq is absent from the current surface, a surface sequence has no
- * matching log event, or a tool result has no preceding open call.
+ * matching log event, a pending call ID repeats, or a result has no matching open call.
  */
 export function toolPairingBalancedBefore(session: Session, seq: SessionSeq): boolean {
   return cutBalance(balanceCache(session), seq, 0)
@@ -119,7 +118,7 @@ export function toolPairingBalancedBefore(session: Session, seq: SessionSeq): bo
  * @param seq - event sequence whose trailing cut is checked.
  * @returns true when no unanswered tool call crosses the cut.
  * @throws when the seq is absent from the current surface, a surface sequence has no
- * matching log event, or a tool result has no preceding open call.
+ * matching log event, a pending call ID repeats, or a result has no matching open call.
  */
 export function toolPairingBalancedAfter(session: Session, seq: SessionSeq): boolean {
   return cutBalance(balanceCache(session), seq, 1)

@@ -3,7 +3,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { agentEvents, type Agent } from '@deepseek-ai/dsh-agent'
-import { createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import { createLiveSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
 import BasicCompactionEngine, { type BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import type { SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
@@ -89,6 +89,26 @@ async function markers(session: Session) {
 }
 
 describe('automatic compaction failure bracket', () => {
+  it('stops step admission when the recorded summary context differs from the retained suffix', async () => {
+    const { ctx, session, step, next } = await fixture({ maxPressureFailures: 1 })
+    ctx.on('compaction/summary-context', () => session.surface.nodes)
+    await expect(step()).rejects.toMatchObject({ code: 'INVALID_REPLAY_STATE' })
+    await expect(step()).rejects.toMatchObject({ code: 'INVALID_REPLAY_STATE' })
+    expect(next).not.toHaveBeenCalled()
+    expect(session.surface.replaceGeneration).toBe(0)
+  })
+
+  it('checks a warm below-threshold session without reading the log back to its start', async () => {
+    const { ctx, engine } = await fixture({ thresholdRatio: 0.8 })
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('warm-pressure') })
+    history(session, 1)
+    const owner = ownerOf(session)
+    await expect(engine.compactIfNeeded(owner, 'pressure', signal)).resolves.toBeNull()
+    const reads = vi.spyOn(session, 'eventAt')
+    await expect(engine.compactIfNeeded(owner, 'pressure', signal)).resolves.toBeNull()
+    expect(reads).not.toHaveBeenCalledWith(0)
+  })
+
   it('appends adjacent markers in one batch for each failed lookup in the open turn', async () => {
     const { step, next, session, info } = await fixture()
     const append = vi.spyOn(session, 'append')
@@ -99,7 +119,7 @@ describe('automatic compaction failure bracket', () => {
     expect(append).toHaveBeenCalledTimes(2)
     expect(append).toHaveBeenCalledWith([
       ['compaction/start', expect.objectContaining({ turn: 2 })],
-      ['compaction/end', expect.objectContaining({ turn: 2, error: expect.stringContaining('route offline') })],
+      ['compaction/end', expect.objectContaining({ turn: 2, error: 'automatic compaction (step pressure) failed: route offline' })],
     ])
     const events = await markers(session)
     expect(events).toHaveLength(4)
@@ -166,7 +186,7 @@ describe('automatic compaction failure bracket', () => {
     await step(route, signal, ownerOf(restored))
     expect(await markers(restored)).toMatchObject([
       { type: 'compaction/start' }, { type: 'compaction/start' },
-      { type: 'compaction/end', data: { error: expect.stringContaining('new lifecycle') } },
+      { type: 'compaction/end', data: { error: 'automatic compaction (step pressure) failed: new lifecycle' } },
     ])
   })
 
@@ -221,7 +241,7 @@ describe('automatic compaction failure bracket', () => {
     const events = await markers(session)
     expect(events).toHaveLength(4)
     expect(events[1]?.data).not.toHaveProperty('error')
-    expect(events[3]?.data).toMatchObject({ error: expect.stringContaining('still above threshold') })
+    expect(events[3]?.data).toHaveProperty('error', expect.stringContaining('still above threshold'))
     expect(events[1]?.data.compactionId).not.toBe(events[3]?.data.compactionId)
   })
 
@@ -246,6 +266,28 @@ describe('automatic compaction failure bracket', () => {
     await step(switched)
     expect(info).toHaveBeenCalledTimes(5)
     expect(engine.config.maxPressureFailures).toBe(1)
+  })
+
+  it('resumes pressure after a committed round trip through a model below threshold', async () => {
+    const { ctx, engine, info } = await fixture({ maxPressureFailures: 1 })
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('committed-route') })
+    history(session, 1)
+    session.append('turn/start', { turn: 2 })
+    const owner = ownerOf(session)
+    const check = () => engine.compactIfNeeded(owner, 'pressure', signal)
+    info.mockRejectedValueOnce(new Error('offline'))
+    await expect(check()).rejects.toThrow('offline')
+    session.append('request/header', { header: { config: { ...route, maxTokens: 32 } }, reason: 'change' })
+    await expect(check()).resolves.toBeNull()
+    expect(info).toHaveBeenCalledTimes(1)
+    session.append('request/header', { header: { config: switched }, reason: 'change' })
+    info.mockResolvedValueOnce({
+      provider: switched.provider, id: switched.model, name: switched.model, context: { contextWindow: 80_000 },
+    })
+    await expect(check()).resolves.toBeNull()
+    session.append('request/header', { header: { config: route }, reason: 'change' })
+    await expect(check()).resolves.not.toBeNull()
+    expect(info).toHaveBeenCalledTimes(3)
   })
 
   it('separates pause and warning state when slash-joined route labels coincide', async () => {

@@ -1914,6 +1914,16 @@ describe('pressure compaction with the tool-result pruner mounted', () => {
 })
 
 describe('compaction region transaction', () => {
+  it('does not re-derive the replaced history for a disabled recent-message quote', async () => {
+    const session = await conversation(fixtureCtx, 3)
+    const compact = service({ auto: false, quoteTokens: 0 })
+    const nodes = [...session.surface.nodes]
+    const derive = vi.spyOn(session, 'deriveEventMessage')
+    compact.mutateDuringSummary = () => { derive.mockClear() }
+    await compact.compactRegion(nodes[0]!, nodes.at(-1)!, agent(session, MODEL))
+    expect(derive.mock.calls.some(([event]) => nodes.includes(event.seq))).toBe(false)
+    expect(checkpointText(session)).not.toContain('<recent-messages>')
+  })
 
   it('lands a framed, replayable checkpoint with exact source seqs and token price', async () => {
     const compact = service()
@@ -2743,6 +2753,7 @@ describe('default checkpoint summarizer', () => {
   const visible = { type: 'text', text: `${heading}\n- Continue the task.` } satisfies ContentBlock
   const tool = { type: 'tool-call', id: brandString<ToolCallId>('discarded'), name: 'inspect', arguments: '{}' } satisfies ContentBlock
   const reasoning = { type: 'reasoning', text: `draft\n${heading}\nprivate answer` } satisfies ContentBlock
+  const hiddenStub = { type: 'text', text: `<think>${heading}\nprivate answer</think>Done.` } satisfies ContentBlock
 
   it('joins split text, removes closed scratchpads before anchoring and keeps the complete raw output', async () => {
     const raw: ContentBlock[] = [
@@ -2771,10 +2782,11 @@ describe('default checkpoint summarizer', () => {
   })
 
   it('keeps scratchpad tags in code samples literal', async () => {
-    const text = 'Keep `<think>` and this example:\n```xml\n<analysis>literal</analysis>\n```'
-    const { compact, ctx } = await summarizerHarness([{ type: 'text', text }])
+    const text = `Keep \`<think>\` and this example:\n\`\`\`xml\n${hiddenStub.text}\n<analysis>\n${heading}\n</analysis>\n\`\`\``
+    const { compact, ctx, adapter } = await summarizerHarness([{ type: 'text', text }])
     const result = await compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL))
     expect(result.summary).toEqual([{ type: 'text', text }])
+    expect(adapter.calls).toHaveLength(1)
   })
 
   it('preserves heading-free content and embedded closing tags', async () => {
@@ -2788,6 +2800,8 @@ describe('default checkpoint summarizer', () => {
     ['tool calls', [tool], { kind: 'tool-calls' }],
     ['a hidden checkpoint', [reasoning], { kind: 'stop' }],
     ['a visible stub', [reasoning, { type: 'text', text: 'Done.' }], { kind: 'stop' }],
+    ['a stub after a tagged checkpoint', [hiddenStub], { kind: 'stop' }],
+    ['an unfinished tagged checkpoint', [{ type: 'text', text: `Done.<analysis>${heading}\nprivate answer` }], { kind: 'stop' }],
     ['reasoning at the cap', [{ type: 'reasoning', text: 'still drafting' }], { kind: 'max-tokens' }],
   ] satisfies Array<[string, ContentBlock[], FinishReason]>)('retries %s once on the same prefix and logs only final usage', async (_case, rejected, finish) => {
     const { adapter, compact, ctx } = await summarizerHarness([reasoning, visible])
@@ -2846,6 +2860,7 @@ describe('default checkpoint summarizer', () => {
   it.each([
     ['another tool call', [tool], { kind: 'stop' }],
     ['another hidden checkpoint', [reasoning], { kind: 'stop' }],
+    ['another stub after a tagged checkpoint', [hiddenStub], { kind: 'stop' }],
     ['another reasoning-only cap', [reasoning], { kind: 'max-tokens' }],
     ['a truncated visible answer', [visible], { kind: 'max-tokens' }],
     ['a blank answer', [{ type: 'text', text: '  ' }], { kind: 'stop' }],
@@ -2914,6 +2929,44 @@ describe('default checkpoint summarizer', () => {
     const owner = agent(await conversation(ctx, 1), MODEL)
     await expect(compact.runSummarize(promptInput('history'), owner, controller.signal)).rejects.toBeDefined()
     expect(stream).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops only the oldest expensive image when the remaining prefix fits the summary route', async () => {
+    const route = { provider: 'backup', model: 'vision' }
+    const { ctx, compact, adapter } = await summarizerHarness([], undefined, MODEL, {
+      auto: false, maxTokens: 512, maxSummaryOmissions: 1, quoteTokens: 0,
+      summarizationProvider: route.provider, summarizationModel: route.model,
+    })
+    vi.spyOn(adapter, 'imageRequestPricing').mockReturnValue({
+      priceImages: images => images.map(() => ({ visualTokens: 0, text: 'image omitted' })),
+    })
+    const vision = new WindowedScriptedAdapter([visible])
+    vi.spyOn(vision, 'imageRequestPricing').mockReturnValue({
+      priceImages: images => images.map(() => ({ visualTokens: 25_000, text: 'preview handle' })),
+    })
+    ctx.llm.registerAdapter([route.provider], vision)
+    const session = await conversation(ctx, 0)
+    session.append('request/header', { header: { config: { provider: MODEL, model: MODEL } }, reason: 'initial' })
+    session.append('user/message', createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'image', attachment: {
+        attachmentId: brandString<AttachmentId>(`sha256:${'b'.repeat(64)}`),
+        mediaType: 'image/png', bytes: 75_000, width: 1_024, height: 768,
+      } }],
+    }), { surfaceOp: 'append' })
+    for (const text of ['first retained', 'last retained']) {
+      session.append('user/message', createUserMessage({
+        source: { kind: 'user' }, content: [{ type: 'text', text: text.repeat(300) }],
+      }), { surfaceOp: 'append' })
+    }
+    const nodes = [...session.surface.nodes]
+    const result = await compact.compactRegion(nodes[0]!, nodes.at(-1)!, agent(session, MODEL), SIGNAL)
+    expect(session.snapshotEvents()[result.summarySeq]?.data).toMatchObject({ ...route, omittedSeqs: [nodes[0]] })
+    expect(vision.calls).toHaveLength(1)
+    expect(vision.calls[0]?.messages.map(message => message.content[0])).toEqual([
+      { type: 'text', text: 'first retained'.repeat(300) },
+      { type: 'text', text: 'last retained'.repeat(300) },
+    ])
   })
 
   it.each([204_800, 262_144])('shrinks a text-only prefix before either vision fallback call at %i tokens', async (window) => {

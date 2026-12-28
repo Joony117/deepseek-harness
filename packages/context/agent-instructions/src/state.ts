@@ -27,6 +27,7 @@ import {
 import {
   candidateScopeKey,
   decodeScopeKey,
+  displayPathFunctions,
   instructionCandidateGroup,
   instructionScopeKey,
   inUserGlobalChain,
@@ -327,12 +328,22 @@ export async function reconcileInstructionContext(
   for (const touchedPath of options.touchedPaths) {
     for (const dir of descendantDirsBetween(cwd, touchedPath)) addProjectScopes(scopes, dir)
   }
-  // Visible and claimed instructions still need updates and removal notices.
-  if (options.suppressedNestedScopes !== undefined) {
+  // Keep the spelling of a visible scope when a later Windows touch changes only its case.
+  const windows = displayPathFunctions(projectRoot).sep === '\\'
+  if (windows || options.suppressedNestedScopes !== undefined) {
+    const seen = new Set<string>()
+    const suppressed = options.suppressedNestedScopes
+    const admitted = windows && suppressed !== undefined
+      ? new Set(Array.from(suppressed, scope => scope.toLowerCase()))
+      : suppressed
     for (const scope of scopes) {
-      if (!baselineScopes.has(scope) && !effective.has(scope) && options.suppressedNestedScopes.has(scope)) {
+      if (inUserGlobalChain(decodeScopeKey(scope).directory)) continue
+      const key = windows ? scope.toLowerCase() : scope
+      // Visible and claimed instructions still need updates and removal notices.
+      if (seen.has(key) || (!baselineScopes.has(scope) && !effective.has(scope) && admitted?.has(key))) {
         scopes.delete(scope)
       }
+      seen.add(key)
     }
   }
 

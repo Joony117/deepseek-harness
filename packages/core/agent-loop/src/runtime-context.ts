@@ -44,26 +44,30 @@ export class RuntimeContextProjection {
    * @param session - session receiving projected messages.
    */
   constructor(ctx: Context, session: Session) {
-    const surface = new Set(session.surface.nodes)
-    for (const event of eventsNewestFirst(session)) {
-      if (event.type !== 'user/message' || !isOwned(event.data)) continue
-      this.retained ??= null
-      if (surface.has(event.seq)) {
-        this.retained = { seq: event.seq, sections: sectionsOf(event.data) }
-        break
-      }
-    }
-
+    this.restore(session)
     ctx.on('session/event', (subject, event) => {
       if (subject !== session) return
       if (event.type === 'user/message' && isOwned(event.data)) {
         this.retained = { seq: event.seq, sections: sectionsOf(event.data) }
       } else if (this.retained
         && isReplacementSurfaceEvent(event)
-        && event.sourceEventSeqs?.includes(this.retained.seq) === true) {
-        this.retained = null
+        && !session.surface.nodes.includes(this.retained.seq)) {
+        this.restore(session)
       }
     })
+  }
+
+  private restore(session: Session): void {
+    const surface = new Set(session.surface.nodes)
+    this.retained = undefined
+    for (const event of eventsNewestFirst(session)) {
+      if (event.type !== 'user/message' || !isOwned(event.data)) continue
+      this.retained = null
+      if (surface.has(event.seq)) {
+        this.retained = { seq: event.seq, sections: sectionsOf(event.data) }
+        break
+      }
+    }
   }
 
   /**

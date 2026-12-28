@@ -4,9 +4,9 @@
  * @module @deepseek-ai/dsh-agent-instructions/config
  */
 
-import { relative } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { resolveAgentsHome, resolveDshHome } from '@deepseek-ai/dsh-home-paths'
+import { displayPathFunctions } from './render.ts'
 
 const DEFAULT_PROJECT_ROOT_MARKERS = ['.git'] as const
 const DEFAULT_INSTRUCTION_FILE_CANDIDATES = ['AGENTS.md', 'CLAUDE.md'] as const
@@ -87,7 +87,7 @@ export function workspaceBaselineIdentity(
   projectRoot: string,
 ): string {
   return JSON.stringify({
-    projectRoot: relative(cwd, projectRoot),
+    projectRoot: displayPathFunctions(cwd).relative(cwd, projectRoot),
     projectRootMarkers: config.projectRootMarkers,
     maxBytes: config.maxBytes,
     maxSourceBytes: config.maxSourceBytes,

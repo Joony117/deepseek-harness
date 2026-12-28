@@ -6,7 +6,7 @@
 
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { dirname, isAbsolute, join, posix, relative, resolve, win32 } from 'node:path'
+import { dirname, join, posix, resolve, sep, win32 } from 'node:path'
 import type { FileSystem, FsInfo, FsTarget, FsVersion } from '@deepseek-ai/dsh-fs'
 import { AGENTS_HOME_DIR_NAME, DSH_HOME_DIR_NAME, agentsHomeDisplay, dshHomeDisplay } from '@deepseek-ai/dsh-home-paths'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
@@ -296,21 +296,22 @@ export async function findProjectRoot(
  * Build the inclusive root-to-cwd directory chain.
  * @param root - root directory expected to contain or equal `cwd`.
  * @param cwd - most-specific directory in the chain.
- * @returns directories ordered from broadest to most specific.
+ * @returns directories ordered from broadest to most specific, or none when the leaf is outside the root.
  */
 export function ancestorChain(root: string, cwd: string): string[] {
-  const chain: string[] = []
-  let current = resolve(cwd)
-  const resolvedRoot = resolve(root)
-  while (current !== resolvedRoot) {
+  const path = displayPathFunctions(root)
+  const resolvedRoot = path.resolve(root)
+  const rel = path.relative(resolvedRoot, cwd)
+  if (rel === '') return [resolvedRoot]
+  const segments = rel.split(path.sep)
+  if (path.isAbsolute(rel) || segments.includes('..')) return []
+  const chain = [resolvedRoot]
+  let current = resolvedRoot
+  for (const segment of segments) {
+    current = path.join(current, segment)
     chain.push(current)
-    const parent = dirname(current)
-    /* v8 ignore next -- discovery always supplies cwd or an ancestor root. */
-    if (parent === current) break
-    current = parent
   }
-  chain.push(resolvedRoot)
-  return chain.reverse()
+  return chain
 }
 
 /**
@@ -320,12 +321,8 @@ export function ancestorChain(root: string, cwd: string): string[] {
  * @returns descendant directories from shallowest through the touched file's parent.
  */
 export function descendantDirsBetween(root: string, touchedPath: string): string[] {
-  const resolvedRoot = resolve(root)
-  const targetPath = isAbsolute(touchedPath) ? resolve(touchedPath) : resolve(resolvedRoot, touchedPath)
-  const targetDir = dirname(targetPath)
-  const rel = relative(resolvedRoot, targetDir)
-  if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) return []
-  return ancestorChain(resolvedRoot, targetDir).slice(1)
+  const path = displayPathFunctions(root)
+  return ancestorChain(root, path.dirname(path.resolve(root, touchedPath))).slice(1)
 }
 
 /**
@@ -335,7 +332,8 @@ export function descendantDirsBetween(root: string, touchedPath: string): string
  * @returns the collision-free root-relative path.
  */
 export function relativeDisplay(root: string, path: string): string {
-  return escapeProjectDisplayPath(relative(root, path))
+  const host = displayPathFunctions(root)
+  return escapeProjectDisplayPath(host.relative(root, path).split(host.sep).join(sep))
 }
 
 async function allExistingInstructionFiles(
@@ -347,7 +345,7 @@ async function allExistingInstructionFiles(
 ): Promise<DiscoveredInstructionFile[]> {
   const found: DiscoveredInstructionFile[] = []
   for (const candidate of instructionFileCandidates) {
-    const path = join(dir, candidate)
+    const path = displayPathFunctions(root).join(dir, candidate)
     const probe = await statFile(path, fileSystem, signal)
     switch (probe.kind) {
       case 'present':
@@ -423,7 +421,7 @@ async function discoverInstructionFiles(
     }
   }
 
-  const cwd = resolve(options.cwd)
+  const cwd = options.projectRoot === undefined ? resolve(options.cwd) : displayPathFunctions(options.projectRoot).resolve(options.cwd)
   const projectRoot = options.projectRoot
     ?? await findProjectRoot(cwd, config.projectRootMarkers, projectFileSystem, options.signal)
   for (const dir of ancestorChain(projectRoot, cwd)) {
@@ -613,8 +611,9 @@ export function scopeInstructionFile(
     return { absolutePath, displayPath: absolutePath }
   }
   const globalRoot = userGlobalRoots(resolved).find(root => root.directory === directory)
-  const dir = globalRoot?.home ?? (directory === '.' ? projectRoot : join(projectRoot, directory))
-  const absolutePath = join(dir, candidateName)
+  const absolutePath = globalRoot === undefined
+    ? displayPathFunctions(projectRoot).join(projectRoot, ...directory.split(sep), candidateName)
+    : join(globalRoot.home, candidateName)
   return {
     absolutePath,
     displayPath: globalRoot === undefined ? relativeDisplay(projectRoot, absolutePath) : `${globalRoot.display}/${candidateName}`,

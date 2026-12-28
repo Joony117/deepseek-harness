@@ -88,7 +88,7 @@ Expected manual failures throw `ManualCompactionError` with a stable `code` from
 <a id="tool-pairing-boundaries"></a>
 ### Tool-pairing boundaries
 
-The Service Definition exports `toolPairingBalancedBefore(session, seq)` and `toolPairingBalancedAfter(session, seq)` for snapping and validating compaction edges. A safe edge has no unanswered assistant tool call crossing it. Each helper validates that the event sequence is in the current surface and answers from balances cached per cut in surface order, so repeated checks read no events; a replace generation rebuilds the cache, and missing seqs or an orphan `tool/result` reject as corrupt surface state.
+The Service Definition exports `toolPairingBalancedBefore(session, seq)` and `toolPairingBalancedAfter(session, seq)` for snapping and validating compaction edges. A safe edge has no unanswered assistant tool call crossing it. Each helper validates that the event sequence is in the current surface and answers from balances cached per cut in surface order, so repeated checks read no events. A replacement rebuilds the cache. Missing events, duplicate pending call IDs and results without a matching open call (including repeated results) signal corrupt surface state. A completed tool group releases its IDs for reuse.
 
 ### The surface contract
 

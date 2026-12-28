@@ -415,6 +415,20 @@ declare module '@deepseek-ai/cordis' {
      */
     'agent/pre-step'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal; modelSelection: Readonly<ModelSelection> }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
     /**
+     * Restore missing context after a surface replacement between attempts of the same step.
+     * Listeners extend the messages from `next()` without claiming or replaying inbox input.
+     * The loop logs each contribution before deriving the retried request.
+     * Agent-scoped listeners receive only their own agent's retries.
+     * @param payload.agent - agent retrying the request.
+     * @param payload.turn - open turn number.
+     * @param payload.step - open step number.
+     * @param payload.signal - current turn's cancellation signal.
+     * @param next - collect contributions from later listeners.
+     * @returns new context messages in admission order.
+     * @mode waterfall
+     */
+    'agent/retry-context'(this: Scoped<Agent>, payload: { agent: Agent; turn: number; step: number; signal: AbortSignal }, next: () => Promise<readonly UserMessage[]>): Promise<readonly UserMessage[]>
+    /**
      * Replace the frozen call configuration. `await next()` yields the config
      * the machine would use (the step's model selection with agent options on
      * the first request, the logged header's controls afterwards); a

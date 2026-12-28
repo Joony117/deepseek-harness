@@ -81,6 +81,11 @@ describe('agent/request-finish', () => {
       if (subject === agent) statuses.push(status)
     })
     const kinds: string[] = []
+    let reconciliations = 0
+    ctx.on('agent/retry-context', (_payload, next) => {
+      reconciliations += 1
+      return next()
+    })
     ctx.on('agent/request-finish', async ({ agent: subject, turn, step, reason, retryPolicy }, next) => {
       expect(subject).toBe(agent)
       kinds.push(reason.kind)
@@ -109,6 +114,7 @@ describe('agent/request-finish', () => {
       },
     ])
     expect(kinds).toEqual(['error', 'error', 'stop'])
+    expect(reconciliations).toBe(0)
     expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/start')).toHaveLength(1)
     expect(seen.map(item => item.retryPolicy)).toEqual([
       expect.objectContaining({ mode: 'normal' }),
@@ -423,7 +429,7 @@ function withReasoning(tail: StreamChunk[] = [
     { type: 'block-start', index: 0, blockType: 'reasoning' },
     { type: 'reasoning-delta', index: 0, text: 'planning' },
     { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'planning' } },
-    ...tail.map(chunk => {
+    ...tail.map((chunk) => {
       if ('index' in chunk) return { ...chunk, index: chunk.index + 1 }
       return chunk
     }),

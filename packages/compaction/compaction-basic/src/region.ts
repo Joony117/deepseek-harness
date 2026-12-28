@@ -388,7 +388,12 @@ function throwManualFailure(failure: TransactionFailure): never {
   )
 }
 
-function assertCompactionInactive(active: string | null, stage: string): void {
+/**
+ * Reject entry while another compaction holds the session lock.
+ * @param active - active compaction ID or null when the session is unlocked.
+ * @param stage - operation label in the busy diagnostic.
+ */
+export function assertCompactionInactive(active: string | null, stage: string): void {
   if (active === null) return
   throw new ManualCompactionError(
     'busy',
@@ -523,8 +528,8 @@ function inputTokens(prepared: Pick<PreparedCompaction, 'fixedTokens' | 'inputSc
  */
 function inputLimit(error: unknown, prepared: PreparedCompaction): number | undefined {
   if (error instanceof SummaryTooLargeError) {
-    // The selected nodes are priced for the session. Reserve the target's extra cost
-    // here, then reprice the actual remaining occurrences on the next attempt.
+    if (error.estimatePrefixTokens !== undefined) return error.inputBudgetTokens
+    // Custom summarizers without a route estimator can report only the original surcharge.
     const extra = (error.inputTokens ?? prepared.input.inputTokens) - prepared.input.inputTokens
     return error.inputBudgetTokens - Math.max(0, extra)
   }
@@ -535,54 +540,51 @@ function inputLimit(error: unknown, prepared: PreparedCompaction): number | unde
 }
 
 /**
- * The oldest selected nodes to leave out so that the newest ones fit
- * `limitTokens`. The kept part starts anywhere that keeps each tool call with
- * its result. A leading checkpoint always stays, since it stands for
- * everything before it; without one, the fit reserves the price of
- * `OMISSION_NOTE`. Undefined when nothing needs to go or no allowed start
- * fits.
- */
-function oldestToOmit(
-  session: Session,
-  prepared: PreparedCompaction,
-  limitTokens: number,
-): SessionSeq[] | undefined {
-  const nodes = prepared.selectedNodes
-  // oxlint-disable-next-line typescript/no-non-null-assertion
-  const first = nodes[0]!
-  const lead = isCheckpoint(session, first.seq) ? 1 : 0
-  let keptTokens = lead === 0 ? OMISSION_NOTE_TOKENS : prepared.nodeTokens[0] as number
-  let keepFrom: number | undefined
-  for (let index = nodes.length - 1; index >= lead; index -= 1) {
-    keptTokens += prepared.nodeTokens[index] as number
-    if (inputTokens(prepared, keptTokens) > limitTokens) break
-    // oxlint-disable-next-line typescript/no-non-null-assertion
-    if (index === lead || toolPairingBalancedAfter(session, nodes[index - 1]!.seq)) keepFrom = index
-  }
-  if (keepFrom === undefined || keepFrom === lead) return undefined
-  return nodes.slice(lead, keepFrom).map(node => node.seq)
-}
-
-function isCheckpoint(session: Session, seq: SessionSeq): boolean {
-  const event = surfaceEvent(session, seq)
-  return event.type === 'user/message' && isCompactCheckpointSource(event.data.source)
-}
-
-/**
- * Prepare the request again without its oldest nodes. Undefined when that
- * drops no more than before.
+ * Keep the longest balanced suffix that fits both the calibrated session estimate
+ * and the destination route. An earlier checkpoint always stays. Without a route
+ * estimator, reserve the omission note up front as for provider overflow.
  */
 function withOldestOmitted(
   dependencies: RegionDependencies,
   session: Session,
   prepared: PreparedCompaction,
   limitTokens: number,
+  estimatePrefixTokens: SummaryTooLargeError['estimatePrefixTokens'],
 ): PreparedCompaction | undefined {
-  const omittedSeqs = oldestToOmit(session, prepared, limitTokens)
-  if (omittedSeqs === undefined || omittedSeqs.length <= prepared.omittedSeqs.length) return undefined
-  return prepareCompaction(
-    dependencies, session, validateSurfaceRegion(session, prepared.start, prepared.end), { ...prepared, omittedSeqs },
-  )
+  const nodes = prepared.selectedNodes
+  // oxlint-disable-next-line typescript/no-non-null-assertion
+  const first = nodes[0]!
+  const lead = isCheckpoint(session, first.seq) ? 1 : 0
+  const note = estimatePrefixTokens === undefined ? OMISSION_NOTE_TOKENS : 0
+  let keptTokens = lead === 0 ? note : prepared.nodeTokens[0] as number
+  let keepFrom: number | undefined
+  const previousCut = lead + prepared.omittedSeqs.length
+  for (let index = nodes.length - 1; index >= previousCut; index -= 1) {
+    keptTokens += prepared.nodeTokens[index] as number
+    if (inputTokens(prepared, keptTokens) > limitTokens) break
+    if (index === previousCut) {
+      if (estimatePrefixTokens === undefined) return undefined
+      break
+    }
+    keepFrom = index
+  }
+  if (keepFrom === undefined) return undefined
+  const selection = validateSurfaceRegion(session, prepared.start, prepared.end)
+  for (let index = keepFrom; index < nodes.length; index += 1) {
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    if (!toolPairingBalancedAfter(session, nodes[index - 1]!.seq)) continue
+    const omittedSeqs = selection.shadowedSeqs.slice(lead, index)
+    const candidate = prepareCompaction(dependencies, session, selection, { ...prepared, omittedSeqs })
+    if (candidate.input.inputTokens > limitTokens) continue
+    if (estimatePrefixTokens !== undefined && estimatePrefixTokens(candidate.input.messages) > limitTokens) continue
+    return candidate
+  }
+  return undefined
+}
+
+function isCheckpoint(session: Session, seq: SessionSeq): boolean {
+  const event = surfaceEvent(session, seq)
+  return event.type === 'user/message' && isCompactCheckpointSource(event.data.source)
 }
 
 /**
@@ -627,7 +629,8 @@ async function summarizeCompaction(
       }
       if (smaller === undefined && omissionsLeft > 0) {
         omissionsLeft -= 1
-        smaller = withOldestOmitted(dependencies, agent.session, prepared, limitTokens)
+        const estimate = error instanceof SummaryTooLargeError ? error.estimatePrefixTokens : undefined
+        smaller = withOldestOmitted(dependencies, agent.session, prepared, limitTokens, estimate)
       }
       if (smaller === undefined) throw error
       prepared = smaller
@@ -638,15 +641,19 @@ async function summarizeCompaction(
     content: frameSummary(summaryResult.summary, recent, options),
     source,
   })
-  const replaced = buildSummarizationInput(agent.session, prepared.shadowedSeqs).messages
-  const quote = (budgetTokens: number): string | undefined => recentMessages(
-    replaced,
-    budgetTokens,
-    message => dependencies.meter.estimateMessage(message),
-    dependencies.fileText,
-    options.toolResultLimits,
-    options.includeFailedToolCalls,
-  )
+  let replaced: readonly Message[] | undefined
+  const quote = (budgetTokens: number): string | undefined => {
+    if (budgetTokens <= 0) return undefined
+    replaced ??= buildSummarizationInput(agent.session, prepared.shadowedSeqs).messages
+    return recentMessages(
+      replaced,
+      budgetTokens,
+      message => dependencies.meter.estimateMessage(message),
+      dependencies.fileText,
+      options.toolResultLimits,
+      options.includeFailedToolCalls,
+    )
+  }
   const recent = quote(options.quoteTokens)
   let checkpointMessage = frame(recent)
   // The checkpoint is text-only, so its fixed-heuristic price IS its route

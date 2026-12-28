@@ -113,24 +113,28 @@ export async function inspectProjectInstructions(
   }
 
   const ancestorDirs = (root: string, leaf: string): string[] => {
-    const dirs: string[] = []
-    for (let dir = leaf; ; dir = P.dirname(dir)) {
+    const rel = P.relative(root, leaf)
+    if (rel === '') return [root]
+    const segments = rel.split(P.sep)
+    if (P.isAbsolute(rel) || segments.includes('..')) return []
+    const dirs = [root]
+    let dir = root
+    for (const segment of segments) {
+      dir = P.join(dir, segment)
       dirs.push(dir)
-      if (dir === root || P.dirname(dir) === dir) break
     }
-    return dirs.reverse()
+    return dirs
   }
 
   const projectRoot = await findRoot()
   const directories = ancestorDirs(projectRoot, resolvedCwd)
-  for (const extra of request.extraDirectories) directories.push(P.join(projectRoot, extra))
+  for (const extra of request.extraDirectories) {
+    if (P.isAbsolute(extra) || P.normalize(extra).split(P.sep).includes('..')) continue
+    directories.push(P.join(projectRoot, extra))
+  }
   for (const touchedPath of request.touchedPaths) {
-    const targetPath = P.isAbsolute(touchedPath) ? P.resolve(touchedPath) : P.resolve(resolvedCwd, touchedPath)
-    const targetDir = P.dirname(targetPath)
-    const rel = P.relative(resolvedCwd, targetDir)
-    if (rel.length > 0 && !rel.startsWith('..') && !P.isAbsolute(rel)) {
-      for (const dir of ancestorDirs(resolvedCwd, targetDir).slice(1)) directories.push(dir)
-    }
+    const targetDir = P.dirname(P.resolve(resolvedCwd, touchedPath))
+    for (const dir of ancestorDirs(resolvedCwd, targetDir).slice(1)) directories.push(dir)
   }
 
   const homeFiles = new Set(request.homeFiles)

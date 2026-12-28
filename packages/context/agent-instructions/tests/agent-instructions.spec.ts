@@ -11,7 +11,7 @@ import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import type { Config as AgentInstructionsConfig } from '@deepseek-ai/dsh-agent-instructions'
 import * as AgentInstructions from '@deepseek-ai/dsh-agent-instructions'
-import LlmRuntime, { createUserMessage, type ToolCallId, type Message, type MessageSource, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage, type ToolCallId, type Message, type MessageSource, type StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import { type SessionId, SessionSeq, type SessionEvent, type SurfaceIntent, type UserMessage } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -52,6 +52,7 @@ import {
   type InstructionVersionCache,
 } from '../src/state.ts'
 import { resolveConfig } from '../src/config.ts'
+import { ancestorChain, descendantDirsBetween } from '../src/files.ts'
 import { inspectProjectInstructions, type ProjectSnapshotRequest } from '../src/snapshot.ts'
 import {
   AGENTS_GLOBAL_DIRECTORY,
@@ -62,7 +63,8 @@ import {
   USER_GLOBAL_FILE,
   type ChangeRenderItem,
 } from '../src/render.ts'
-import { MockAdapter, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { MockAdapter, maxTokensResponse, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
+import { mountRetryCompaction } from '../../../compaction/compaction-basic/tests/retry-compaction.ts'
 import {
   mountAgentLoopTestDependencies,
   mountAgentLoopTestHarness,
@@ -6380,6 +6382,77 @@ describe('workspace context inbox synchronization', () => {
     value: null,
   }
 
+  it.each(['overflow', 'lowered cap'])('restores only the baseline in a same-step %s retry', async (kind) => {
+    const ctx = new Context()
+    const root = resolve('retry-workspace')
+    provideWorkingDirectoryFixture(ctx)
+    try {
+      pinHarnessHome(join(root, '.dsh'))
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      fs.entries.set(join(root, '.git'), { type: 'directory' })
+      fs.entries.set(join(root, 'AGENTS.md'), { type: 'file', content: 'workspace baseline' })
+      fs.entries.set(join(root, 'pkg/AGENTS.md'), { type: 'file', content: 'nested rule' })
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536, nestedOnTouch: 'once' })
+      await mountRetryCompaction(ctx)
+      const adapter = new MockAdapter([
+        textResponse('history complete'),
+        kind === 'overflow'
+          ? [{ type: 'finish', reason: { kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE, message: 'full' } } }]
+          : maxTokensResponse('cut short'),
+        textResponse('checkpoint'),
+        textResponse('finished'),
+      ])
+      vi.spyOn(adapter, 'resolveModel').mockResolvedValue({
+        provider: 'mock', id: 'mock', name: 'mock', context: { contextWindow: 8192 },
+      })
+      ctx.llm.registerAdapter(['mock'], adapter)
+      const loop = await mountAgentLoopTestHarness(ctx)
+      const agent = await loop.create(brandString<SessionId>('instruction-retry'), {
+        provider: 'mock', model: 'mock', maxTokens: 5000,
+      }, { cwd: root })
+      const touch = (id: string): void => {
+        ctx.emit('tools/result', stubToolExecution({
+          signal: testToolSignal, agent, name: 'read', callId: brandString<ToolCallId>(id),
+          arguments: { file_path: join('pkg', 'file.ts') },
+        }), acceptedResult)
+      }
+      touch('first-read')
+      await agentInstructionsOf(agent)
+      const steps: number[] = []
+      ctx.on('agent/pre-step', ({ turn }, next) => {
+        steps.push(turn)
+        return next()
+      })
+      for (const text of ['old history '.repeat(1100), 'continue now']) {
+        agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+        await agent.whenIdle()
+      }
+      expect(steps).toEqual([1, 2])
+      expect(adapter.requests).toHaveLength(4)
+      const [, initial, summary, retry] = adapter.requests
+      expect(summary?.purpose).toBe('compaction')
+      expect(initial?.maxTokens).toBeLessThan(5000)
+      expect(retry?.maxTokens).toBe(5000)
+      expect(JSON.stringify(initial?.messages)).toContain('nested rule')
+      expect(JSON.stringify(retry?.messages)).not.toContain('nested rule')
+      const events = agent.session.snapshotEvents()
+      expect(events.filter(event => event.type === 'user/message' && event.data.source.kind === 'user')).toHaveLength(2)
+      expect(events.filter(event => event.type === 'step/start')).toHaveLength(2)
+      expect(baselineEvents(agent)).toHaveLength(2)
+      expect(retry?.messages.filter(message => message.source?.kind === 'agent-instructions')).toHaveLength(1)
+      expect(JSON.stringify(retry?.messages)).toContain('workspace baseline')
+      expect(events.at(-1)).toMatchObject({ type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      touch('after-retry')
+      await syncAgentInstructions(ctx, agent)
+      expect(agent.inbox.nextStep).toEqual([])
+    } finally {
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('skips descendant discovery in off mode while loading and reconciling the baseline', async () => {
     const ctx = new Context()
     const root = resolve('off-mode-workspace')
@@ -6456,6 +6529,73 @@ describe('workspace context inbox synchronization', () => {
       vi.unstubAllEnvs()
       await ctx.fiber.dispose()
     }
+  })
+
+  it.each([
+    { platform: 'Windows', path: nodePath.win32, cwd: 'C:\\Work\\Repo', other: 'c:\\work\\REPO', distinct: false },
+    { platform: 'POSIX', path: nodePath.posix, cwd: '/Work/Repo', other: '/Work/Repo', distinct: true },
+  ])('applies once using the $platform checkout path rules across compaction', async ({ path, cwd, other, distinct }) => {
+    const ctx = new Context()
+    const host = { id: brandString<ToolHostId>('remote'), cwd }
+    ctx.provide('workingDirectory', { ensure: async () => cwd, host: () => host })
+    try {
+      pinHarnessHome(resolve('case-home'))
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      ctx.provide('execHosts', {
+        handle: (id: string) => id,
+        define: () => (_id: string, request: ProjectSnapshotRequest) => inspectProjectInstructions(request, { files: fs, path }),
+      })
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536, nestedOnTouch: 'once' })
+      const agent = await stubAgent(resolve('controller'))
+      const touch = (root: string, directory: string): void => {
+        fs.entries.set(resolve('/', path.join(cwd, directory, 'AGENTS.md')), { type: 'file', content: directory })
+        ctx.emit('tools/result', stubToolExecution({
+          signal: testToolSignal, agent, host, name: 'read', callId: brandString<ToolCallId>(directory),
+          arguments: { file_path: path.join(root, directory, 'x.ts') },
+        }), acceptedResult)
+      }
+      touch(cwd, 'Src')
+      const seq = (await appendAdditionalContexts(ctx, agent))!
+      expect(blocksText(agent.session.deriveMessages().at(-1)?.content)).toContain('Src')
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'summary' }], source: checkpointSource('case'),
+      }), { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] })
+      touch(other, 'src')
+      await syncAgentInstructions(ctx, agent)
+      expect(agent.inbox.nextStep).toHaveLength(distinct ? 1 : 0)
+      if (distinct) expect(blocksText(agent.inbox.nextStep[0]?.content)).toContain('src')
+    } finally {
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('bounds Windows directory discovery at the canonical checkout and allows ..cache', async () => {
+    const cwd = 'C:\\Work\\Repo'
+    const src = 'C:\\Work\\Repo\\src'
+    const cache = 'C:\\Work\\Repo\\..cache'
+    const touched = ['c:\\work\\REPO\\src\\x.ts', '..cache\\x.ts', '..\\outside\\x.ts', 'D:\\elsewhere\\x.ts']
+    expect(ancestorChain(cwd, 'C:\\Work\\REPO\\src')).toEqual([cwd, src])
+    expect(touched.flatMap(file => descendantDirsBetween(cwd, file))).toEqual([src, cache])
+    const probes: string[] = []
+    await inspectProjectInstructions({
+      cwd, projectRootMarkers: [], instructionFileCandidates: ['AGENTS.md'], localInstructionFileCandidates: [],
+      extraDirectories: ['..\\outside'], touchedPaths: touched, expectedVersions: {}, maxSourceBytes: 1000,
+    }, {
+      path: nodePath.win32,
+      files: {
+        async resolve(path) {
+          probes.push(path)
+          return { displayPath: path, targetKey: brandString<FsTargetKey>(path) }
+        },
+        async stat() { return undefined },
+        async streamText() { throw new Error('unexpected read') },
+      },
+    })
+    expect(probes.sort()).toEqual([cwd, src, cache].map(dir => nodePath.win32.join(dir, 'AGENTS.md')).sort())
+    expect(descendantDirsBetween('/Work/Repo', '/Work/REPO/src/x.ts')).toEqual([])
+    expect(descendantDirsBetween('/Work/Repo', '/Work/Repo/..cache/x.ts')).toEqual(['/Work/Repo/..cache'])
   })
 
   it('isolates once by Session, host and absolute checkout even for identical relative paths', async () => {

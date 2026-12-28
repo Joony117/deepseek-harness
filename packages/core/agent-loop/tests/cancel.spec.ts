@@ -198,6 +198,28 @@ describe('Agent.cancel()', () => {
     expect(adapter.requests).toHaveLength(2)
   })
 
+  it('parks the next queued turn when an observer cancels during turn/end publication', async () => {
+    const adapter = new MockAdapter([textResponse('first reply'), textResponse('second reply')])
+    const ctx = await harness(adapter)
+    const agent = await createTestAgent(ctx, brandString<SessionId>('cancel-at-turn-end'), { provider: 'mock', model: 'mock' })
+    ctx.on('session/event', (session, event) => {
+      if (session === agent.session && event.type === 'turn/end' && event.data.turn === 1) {
+        agent.cancel({ kind: 'user' }, { keepInbox: true })
+      }
+    })
+    send(agent, 'first')
+    send(agent, 'queued')
+    await agent.whenIdle()
+    expect(adapter.requests).toHaveLength(1)
+    expect(agent.inbox.nextTurn).toHaveLength(1)
+    expect(agent.session.snapshotEvents().filter(event => event.type === 'turn/end').map(event => event.data.reason))
+      .toEqual([{ kind: 'completed' }])
+    agent.wake()
+    await agent.whenIdle()
+    expect(userTexts(agent)).toEqual(['first', 'queued'])
+    expect(adapter.requests).toHaveLength(2)
+  })
+
   it('cancel({ keepInbox: true }) parks queued work after an active turn aborts', async () => {
     const adapter = new MockAdapter([
       'hang',

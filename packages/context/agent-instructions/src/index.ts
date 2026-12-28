@@ -27,6 +27,7 @@ import {
   agentInstructionsMessage,
   type InstructionVersionState,
   type InstructionVersionCache,
+  type ReconciledInstructionContext,
   type AgentInstructionSource,
 } from './state.ts'
 import {
@@ -97,6 +98,13 @@ interface BaselinePreparation {
   }
 }
 
+function sameDirectory(left: string | undefined, right: string | undefined): boolean {
+  if (left === right) return true
+  if (left === undefined || right === undefined) return false
+  const path = displayPathFunctions(left)
+  return path === displayPathFunctions(right) && path.relative(left, right) === ''
+}
+
 function expectedRelativeRoot(
   identity: string | undefined,
   preparedIdentity: string | undefined,
@@ -120,10 +128,11 @@ function buildSnapshotRequest(
   versions: ReadonlyMap<string, InstructionVersionState> | undefined,
 ): ProjectSnapshotRequest {
   const effective = visibleInstructionChanges(agent, authorityMessages)
+  const projectPath = displayPathFunctions(cwd)
   const extraDirectories = new Set<string>()
   const addScopeDir = (scope: string): void => {
     const { directory } = decodeScopeKey(scope)
-    if (!inUserGlobalChain(directory)) extraDirectories.add(directory)
+    if (!inUserGlobalChain(directory)) extraDirectories.add(directory.split(nodePath.sep).join(projectPath.sep))
   }
   for (const scope of effective.keys()) addScopeDir(scope)
   for (const message of pending) {
@@ -147,7 +156,10 @@ function buildSnapshotRequest(
       const previous = reusable.get(scope)
       if (previous === undefined || previous.action === 'remove' || previous.digest !== cached.digest) continue
       // A project candidate is keyed by its project-relative path, an execution-host home file by its absolute path.
-      expectedVersions[displayPathFunctions(directory).join(directory, candidateName)] = cached.version
+      const path = inUserGlobalChain(directory)
+        ? displayPathFunctions(directory).join(directory, candidateName)
+        : projectPath.join(...directory.split(nodePath.sep), candidateName)
+      expectedVersions[path] = cached.version
     }
   }
   return {
@@ -223,14 +235,14 @@ export function apply(ctx: Context, config: Config): void {
   const inCheckout = (
     touch: ProjectionTouch,
     host: { readonly id: string; readonly cwd: string } | undefined,
-  ): boolean => touch.host?.id === host?.id && touch.host?.cwd === host?.cwd
+  ): boolean => touch.host?.id === host?.id && sameDirectory(touch.host?.cwd, host?.cwd)
 
   const compose = async (
     agent: Agent,
     signal: AbortSignal,
     claimed: readonly UserMessage[],
     pending: readonly UserMessage[],
-    touches: readonly ProjectionTouch[] = [],
+    { touches = [], baselineOnly = false }: { touches?: readonly ProjectionTouch[]; baselineOnly?: boolean } = {},
   ): Promise<UserMessage | undefined> => {
     signal.throwIfAborted()
     if (resolved.maxBytes <= 0 || !Number.isFinite(resolved.maxBytes)) {
@@ -248,7 +260,7 @@ export function apply(ctx: Context, config: Config): void {
     const cwd = host === undefined ? await ctx.workingDirectory.ensure(agent, signal) : host.cwd
     // The portable baseline identity can match in two different checkouts.
     let prepared = baselinePreparations.get(agent.session)
-    if (prepared !== undefined && (prepared.host !== host?.id || prepared.cwd !== cwd)) {
+    if (prepared !== undefined && (prepared.host !== host?.id || !sameDirectory(prepared.cwd, cwd))) {
       baselinePreparations.delete(agent.session)
       prepared = undefined
     }
@@ -298,7 +310,7 @@ export function apply(ctx: Context, config: Config): void {
       }
     }
     const projectRoot = snapshot.projectRoot
-    if (prepared !== undefined && prepared.projectRoot !== projectRoot) {
+    if (prepared !== undefined && !sameDirectory(prepared.projectRoot, projectRoot)) {
       baselinePreparations.delete(agent.session)
       instructionVersions.delete(agent.session)
       prepared = undefined
@@ -311,9 +323,11 @@ export function apply(ctx: Context, config: Config): void {
     if (resolved.nestedOnTouch === 'once') {
       nested ??= { admitted: new Set(), proposed: new Map() }
       // A cancelled proposal or a replaced inbox entry may never commit.
-      for (const id of nested.proposed.keys()) {
-        if (!claimed.some(message => message.id === id) && !pending.some(message => message.id === id)) {
-          nested.proposed.delete(id)
+      if (!baselineOnly) {
+        for (const id of nested.proposed.keys()) {
+          if (!claimed.some(message => message.id === id) && !pending.some(message => message.id === id)) {
+            nested.proposed.delete(id)
+          }
         }
       }
     }
@@ -397,26 +411,29 @@ export function apply(ctx: Context, config: Config): void {
         desiredBaseline = true
       }
     }
-    const update = await reconcileInstructionContext(
-      agent,
-      resolved,
-      instructionVersions,
-      userGlobalFileSystem,
-      {
-        cwd,
-        projectFileSystem,
-        authorityMessages,
-        scopeMessages: pending,
-        includeBaselineScopes: keepVisibleBaseline,
-        ...keepVisibleBaseline ? { excludedBaselineScopes } : {},
-        ...nested === undefined ? {} : { suppressedNestedScopes: nested.admitted },
-        touchedPaths,
-        projectRoot,
-        hosts,
-        executionHost,
-        signal,
-      },
-    )
+    let update: ReconciledInstructionContext | undefined
+    if (!baselineOnly) {
+      update = await reconcileInstructionContext(
+        agent,
+        resolved,
+        instructionVersions,
+        userGlobalFileSystem,
+        {
+          cwd,
+          projectFileSystem,
+          authorityMessages,
+          scopeMessages: pending,
+          includeBaselineScopes: keepVisibleBaseline,
+          ...keepVisibleBaseline ? { excludedBaselineScopes } : {},
+          ...nested === undefined ? {} : { suppressedNestedScopes: nested.admitted },
+          touchedPaths,
+          projectRoot,
+          hosts,
+          executionHost,
+          signal,
+        },
+      )
+    }
     if (update !== undefined) {
       content.push(...update.context.content)
       /* v8 ignore next -- reconciliation constructs only agent-instructions contexts. */
@@ -477,7 +494,7 @@ export function apply(ctx: Context, config: Config): void {
     touches: readonly ProjectionTouch[] = [],
   ): Promise<void> => {
     const pending = agent.inbox.nextStep.filter(isAgentInstructionsMessage)
-    const desired = await compose(agent, signal, claimed, pending, touches)
+    const desired = await compose(agent, signal, claimed, pending, { touches })
     signal.throwIfAborted()
     syncInbox(agent, claimed, desired)
   }
@@ -534,6 +551,15 @@ export function apply(ctx: Context, config: Config): void {
     if (pending === undefined) return
     stepTouches.delete(session)
     for (const touch of pending) queueProjection(touch)
+  })
+
+  ctx.on('agent/retry-context', async ({ agent, signal }, next) => {
+    const messages = await next()
+    if (visibleBaselineSource(agent, messages) !== undefined) return messages
+    await waitForProjections(agent)
+    const baseline = await compose(agent, signal, messages, [], { baselineOnly: true })
+    signal.throwIfAborted()
+    return baseline === undefined ? messages : [...messages, baseline]
   })
 
   ctx.on('agent/pre-step', async (

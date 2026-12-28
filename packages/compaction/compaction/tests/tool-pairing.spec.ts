@@ -378,6 +378,43 @@ describe('tool-pairing cache refresh', () => {
   })
 })
 
+describe('tool-pairing call identities', () => {
+  function calls(session: Session, ...ids: string[]) {
+    return session.append('assistant/message', {
+      stream: [], turn: 1, step: 1,
+      message: createMessage({
+        role: 'assistant', source: { kind: 'model', provider: 'mock', model: 'mock' },
+        content: ids.map(id => ({ type: 'tool-call' as const, id: brandString<ToolCallId>(id), name: 'read', arguments: '{}' })),
+      }),
+    }, SURFACE).seq
+  }
+
+  function result(session: Session, id: string) {
+    return session.append('tool/result', {
+      turn: 1, step: 1,
+      message: createToolResultMessage({ callId: brandString<ToolCallId>(id), content: [], isError: false }),
+    }, SURFACE).seq
+  }
+
+  it.each(['wrong', 'second'])('rejects result %s while only the first call is pending and keeps the cache intact', async (id) => {
+    const session = await closedToolStep()
+    expect(toolPairingBalancedAfter(session, calls(session, 'first', 'second'))).toBe(false)
+    result(session, 'second')
+    const invalid = result(session, id)
+    expect(() => toolPairingBalancedAfter(session, invalid)).toThrow(/no matching tool-call/)
+    expect(() => toolPairingBalancedAfter(session, invalid)).toThrow(/no matching tool-call/)
+  })
+
+  it('rejects duplicate pending calls and permits reuse after a complete group', async () => {
+    const session = await closedToolStep()
+    expect(toolPairingBalancedAfter(session, calls(session, 'c1', 'c2'))).toBe(false)
+    expect(toolPairingBalancedAfter(session, result(session, 'c2'))).toBe(false)
+    expect(toolPairingBalancedAfter(session, result(session, 'c1'))).toBe(true)
+    const duplicate = calls(session, 'c1', 'c1')
+    expect(() => toolPairingBalancedAfter(session, duplicate)).toThrow(/duplicate tool-call/)
+  })
+})
+
 describe('tool-pairing corrupt surfaces', () => {
   it('throws for an orphan result during a rebuild', async () => {
     const session = await createUnpublishedSession(await memoryContext(), { id: brandString<SessionId>('orphan-rebuild') })
