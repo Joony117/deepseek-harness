@@ -5,7 +5,7 @@ import { SessionSeq, type SessionId, type SessionOrigin } from '@deepseek-ai/dsh
 import { workspaceTitleOf } from '@deepseek-ai/dsh-util-workspace-path'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
-import type { SessionDeleteValue, SessionSearchFrame, SessionSearchStreamRequest } from '../../types.ts'
+import type { SessionDeleteValue, SessionLifecycle, SessionSearchFrame, SessionSearchStreamRequest } from '../../types.ts'
 import type { SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import {
   createSnapshotStore, notifySubscribers, type ObservableSnapshot, type SnapshotStore,
@@ -21,13 +21,15 @@ import { createScope, scopeIdentityOf, scopeOf as scopeTagOf } from '../scope.ts
 import { EMPTY_RETAIN_INFO, heldFacets, shiftRetention } from './facets.ts'
 import { SessionManager } from './manager.ts'
 import type { SessionRemotes } from './remotes.ts'
-import type { SessionListPhase, SessionProjectionSnapshot } from './manager.ts'
+import type { SessionListPhase, SessionListSnapshot, SessionProjectionSnapshot } from './manager.ts'
 import type { Session } from './session.ts'
 import type { SessionListEntry } from './lineage.ts'
 
 /** Session list row projected from the host list RPC plus live stream increments. */
 export interface SessionSummary {
   id: SessionId
+  /** Host-issued confirmation identity. Placeholders have none. */
+  lifecycle?: SessionLifecycle
   /** Latest durable log-backed title, absent until the host projects one. */
   title?: string
   /** Human-facing label: durable title, project basename, then session id. */
@@ -67,6 +69,8 @@ export interface SessionListState {
   byId: Record<SessionId, SessionSummary>
   /** Arrival lifecycle projected 1:1 from the manager snapshot (see SessionListPhase): empty-with-ready means "truly no sessions". */
   phase: SessionListPhase
+  /** Last pull outcome, including failures after an earlier ready baseline. */
+  state: SessionListSnapshot['state']
   /** Shared projection values and explicit-read state, including unopened Sessions. */
   projectionsBySession: Readonly<Record<SessionId, SessionProjectionSnapshot>>
 }
@@ -281,7 +285,7 @@ export class ClientSessions implements ISessions {
   ) {
     this.manager = new SessionManager(remote)
     this.list = createSnapshotStore<SessionListState>({
-      ids: [], byId: {}, phase: 'pending', projectionsBySession: {},
+      ids: [], byId: {}, phase: 'pending', state: 'idle', projectionsBySession: {},
     })
     const disposeManagerProjection = this.manager.subscribe(() => { this.projectList() })
     rootCtx.effect(() => async () => {
@@ -412,7 +416,13 @@ export class ClientSessions implements ISessions {
    * @param args - removed Session identity and optional permanent deletion confirmation.
    */
   handleSessionRemoved(...args: Parameters<SessionManager['handleSessionRemoved']>): void {
+    const [id, reason] = args
+    if (reason === 'deleted') {
+      // Existing references can observe removal until released. A new retain must mint a fresh scope.
+      this.scopes.delete(id)
+    }
     this.manager.handleSessionRemoved(...args)
+    if (reason === 'deleted') this.publishRetention(id)
   }
 
   /**
@@ -517,10 +527,11 @@ export class ClientSessions implements ISessions {
    * Request permanent deletion of one Session. Only a Host event removes its row.
    * @param sessionId - Session selected by the owner.
    * @param signal - optional cancellation before removal begins.
+   * @param expectedLifecycle - identity captured at confirmation, omitted only for id-only callers.
    * @returns confirmation or the Host refusal, without opening the Session.
    */
-  delete(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>> {
-    return this.manager.delete(sessionId, signal)
+  delete(sessionId: SessionId, signal?: AbortSignal, expectedLifecycle?: SessionLifecycle): Promise<RemoteResult<SessionDeleteValue>> {
+    return this.manager.delete(sessionId, signal, expectedLifecycle)
   }
 
   /**
@@ -663,7 +674,7 @@ export class ClientSessions implements ISessions {
   private projectList(): void {
     const previousById = this.list.getSnapshot().byId
     const {
-      items, phase, projectionsBySession,
+      items, phase, state, projectionsBySession,
     } = this.manager.getListSnapshot()
     const ids: SessionId[] = []
     const byId: Record<SessionId, SessionSummary> = {}
@@ -671,6 +682,7 @@ export class ClientSessions implements ISessions {
       ids.push(entry.sessionId)
       byId[entry.sessionId] = {
         id: entry.sessionId,
+        ...(entry.lifecycle === undefined ? {} : { lifecycle: entry.lifecycle }),
         displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
         running: entry.running,
         retainedBy: this.retentionSnapshot(entry.sessionId).retainedBy,
@@ -736,7 +748,7 @@ export class ClientSessions implements ISessions {
         ...(title === undefined ? {} : { title, displayTitle: title }),
       }
     }
-    this.list.set({ ids, byId, phase, projectionsBySession })
+    this.list.set({ ids, byId, phase, state, projectionsBySession })
   }
 
   private startScopeDrop(

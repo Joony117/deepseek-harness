@@ -13,7 +13,7 @@ import { HarnessError } from '@deepseek-ai/dsh-error'
 import z from '@deepseek-ai/schemastery'
 import pLimit, { type LimitFunction } from 'p-limit'
 import type { SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
-import type { SessionDeletionReservation } from '@deepseek-ai/dsh-session-persistence'
+import type { SessionDeletionReservation, SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
 import type { DomainGlobal, KvTable } from '@deepseek-ai/dsh-storage-domain'
 import { collectDeletionSet } from './deletion.ts'
 import { currentWorkspaceRecord, WorkspaceEntity } from './entity.ts'
@@ -750,14 +750,17 @@ export class WorkspaceRegistry extends Service {
     if (activity.length > 0) {
       throw new HarnessError('This Session still has active work.', 'WORKSPACE_SESSION_DELETE_ACTIVE')
     }
-    const stored = await persistence.list({ forDeletion: true, ...(signal === undefined ? {} : { signal }) })
+    const options = signal === undefined ? {} : { signal }
+    const stored = persistence.listDeletionHeaders === undefined
+      ? (await persistence.list({ forDeletion: true, ...options })).map(({ header }) => header)
+      : await persistence.listDeletionHeaders(options)
     signal?.throwIfAborted()
-    if (stored.some(({ header }) => header.id === sessionId && header.origin === 'subagent')) {
+    if (stored.some(header => header.id === sessionId && header.origin === 'subagent')) {
       throw new WorkspaceSessionDeleteOriginError(sessionId)
     }
-    const protectedChild = ({ header }: { header: SessionHeader }): boolean =>
+    const protectedChild = (header: SessionHeader): boolean =>
       header.parentSession === sessionId && (header.origin === 'subagent' || header.origin === 'side')
-    if (stored.some(protectedChild) || this.ctx.get('sessions')?.list().some(protectedChild)) {
+    if (stored.some(protectedChild) || this.ctx.get('sessions')?.list().some(session => protectedChild(session.header))) {
       throw new HarnessError('This Session has a subagent or side conversation.', 'WORKSPACE_SESSION_DELETE_DESCENDANTS')
     }
   }
@@ -788,7 +791,7 @@ export class WorkspaceRegistry extends Service {
    * is not recovered. The deletion dispatches no `workspace/session-archived`
    * and asks no `workspace/session-activity` provider.
    * @param sessionId - The Session to delete.
-   * @param options - Select single-Session verification and optional cancellation before removal.
+   * @param options - Select single-Session verification, optional cancellation and the observed inbox or owner revision.
    * @returns the deleted Session ids, root first.
    * @throws {WorkspaceUnknownSessionError} when the default cascade cannot find the root.
    * @throws {WorkspaceSessionDeleteOriginError} when the requested scope protects the subagent root.
@@ -800,10 +803,14 @@ export class WorkspaceRegistry extends Service {
    */
   deleteSession(
     sessionId: SessionId,
-    options?: { readonly scope: 'single', readonly signal?: AbortSignal },
+    options?: {
+      readonly scope: 'single'
+      readonly signal?: AbortSignal
+      readonly expected?: { readonly revision: SessionPersistenceSnapshot['revision'] | null; readonly cold: boolean }
+    },
   ): Promise<readonly SessionId[]> {
     const result = this.deletionTail.then(() => {
-      if (options?.scope === 'single') return this.deleteSingle(sessionId, options.signal)
+      if (options?.scope === 'single') return this.deleteSingle(sessionId, options)
       return this.deleteSerialized(sessionId)
     })
     this.deletionTail = result.then(() => {}, () => {})
@@ -817,7 +824,9 @@ export class WorkspaceRegistry extends Service {
     throw new HarnessError('This Session still has a live owner.', 'WORKSPACE_SESSION_DELETE_ATTACHED')
   }
 
-  private async deleteSingle(sessionId: SessionId, signal?: AbortSignal): Promise<readonly SessionId[]> {
+  private async deleteSingle(
+    sessionId: SessionId, { signal, expected }: NonNullable<Parameters<WorkspaceRegistry['deleteSession']>[1]>,
+  ): Promise<readonly SessionId[]> {
     signal?.throwIfAborted()
     this.requireDetached(sessionId)
     const persistence = this.ctx.sessionPersistence
@@ -828,12 +837,30 @@ export class WorkspaceRegistry extends Service {
     try {
       signal?.throwIfAborted()
       if (reservation.hasSubagentOrigin) throw new WorkspaceSessionDeleteOriginError(sessionId)
-      const stored = await persistence.stat(sessionId, options)
+      let stored: SessionPersistenceSnapshot | undefined
+      try {
+        stored = await persistence.stat(sessionId, options)
+      } catch (cause) {
+        signal?.throwIfAborted()
+        if (!expected?.cold) throw cause
+        throw new HarnessError('The reserved inbox could not be verified.', 'WORKSPACE_SESSION_DELETE_INBOX', { cause })
+      }
       if (stored?.header.origin === 'subagent') throw new WorkspaceSessionDeleteOriginError(sessionId)
+      if (expected && ((stored?.revision ?? null) !== expected.revision || (stored === undefined && reservation.hasStoredHistory))) {
+        const code = expected.cold ? 'WORKSPACE_SESSION_DELETE_INBOX' : 'WORKSPACE_SESSION_DELETE_STALE'
+        throw new HarnessError('The reserved Session differs from the checked history.', code)
+      }
       await this.checkSingleSessionDeletion(sessionId, signal)
       this.requireDetached(sessionId)
       signal?.throwIfAborted()
-      await reservation.delete()
+      try {
+        await reservation.delete()
+      } catch (cause) {
+        if (expected?.cold && cause instanceof HarnessError && cause.code === 'SESSION_DELETE_CHANGED') {
+          throw new HarnessError('The reserved inbox changed before removal.', 'WORKSPACE_SESSION_DELETE_INBOX', { cause })
+        }
+        throw cause
+      }
       // After removal, even a disconnected caller needs registry reconciliation.
       try {
         const { gone, remaining } = await this.enqueueOperation(() => this.forgetDeletedSessions([sessionId]))

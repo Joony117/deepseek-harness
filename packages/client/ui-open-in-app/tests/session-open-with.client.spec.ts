@@ -24,7 +24,7 @@ function bench(apps: readonly string[] | null = ['finder', 'cursor'], cwd: strin
   const row = { id: sessionId, ...(cwd === undefined ? {} : { cwd }), displayTitle: 'Captured', running: false, blank: false, updatedAt: 1, retainedBy: {} }
   const list = createSnapshotStore<SessionListState>({ ids: [sessionId, mainId], byId: {
     [sessionId]: row, [mainId]: { ...row, id: mainId, cwd: '/main', retainedBy: { mainView: 1 } },
-  }, phase: 'ready', projectionsBySession: {} })
+  }, phase: 'ready', state: 'idle', projectionsBySession: {} })
   ctx.provide('sessions', { list } as never)
   const gate = Promise.withResolvers<Response>()
   const fetcher = vi.fn(() => gate.promise)

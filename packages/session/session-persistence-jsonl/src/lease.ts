@@ -46,16 +46,13 @@ export class SessionWriteLease {
 
   /**
    * Acquire the session directory's kernel write lock.
-   * @param dir - the session's artifact directory (created if absent).
+   * @param dir - the session's artifact directory (created for POSIX lock files).
    * @param id - the session the lock guards, for error identities.
    * @returns the held lock.
    * @throws {SessionAlreadyOwnedError} while another holder keeps the lock.
    */
   static async acquire(dir: string, id: SessionId): Promise<SessionWriteLease> {
     const path = join(dir, LEASE_FILENAME)
-    // Owner-only like materializePosix's directories: the lock may create the
-    // session directory first, and both creators must agree on the mode.
-    await mkdir(dir, { recursive: true, mode: 0o700 })
     /* v8 ignore start -- native Windows coverage exercises this platform branch; Linux covers the POSIX peer */
     if (process.platform === 'win32') {
       let handle: number
@@ -69,6 +66,8 @@ export class SessionWriteLease {
       return new SessionWriteLease({ kind: 'win32', handle })
     }
     /* v8 ignore stop */
+    // Windows leaves directory creation to the write-through publication path.
+    await mkdir(dir, { recursive: true, mode: 0o700 })
     // The browser worker accepts string flags only and has no O_NOFOLLOW.
     const flags = Object.hasOwn(constants, 'O_NOFOLLOW')
       ? constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK

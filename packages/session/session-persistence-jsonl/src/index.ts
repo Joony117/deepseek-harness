@@ -14,7 +14,7 @@ import {
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
 import { readdirSync, type Dirent } from 'node:fs'
-import { open, mkdir, readdir, realpath, link, lstat, rm, stat, truncate } from 'node:fs/promises'
+import { open, mkdir, readdir, realpath, link, lstat, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
@@ -24,7 +24,7 @@ import pLimit, { type LimitFunction } from 'p-limit'
 import {
   SessionPersistence, SessionFormatUnsupportedError,
   SessionPersistenceCorruptionError,
-  SessionAlreadyExistsError, SessionPersistenceNotFoundError,
+  SessionAlreadyExistsError, SessionOwnershipLostError, SessionPersistenceNotFoundError,
   SESSION_FORK_INHERITED_COUNT_MISMATCH, assertStoredId, checkForkSource, materializeCreateHeader, sessionFormatVersionRefusal,
   validateStoredEvents,
   type SessionAccess, type SessionHandle,
@@ -54,7 +54,7 @@ import {
 import {
   compressZstdFrame, createZstdFrameDecoder, decompressZstdPrefix, scanZstdFrames,
 } from './zstd.ts'
-import { DURABLE_MKDIR_STAGING_PREFIX, ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
+import { DURABLE_MKDIR_STAGING_PREFIX, ensureDurableDirectoryWin32, publishNewFileWin32, replaceTornFileWin32 } from './win32.ts'
 import { verifyCurrentGenerationInWorker } from './migration-verifier.ts'
 import { prepareCatalogFacts } from './catalog-migration.ts'
 import {
@@ -386,6 +386,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * arbitrary byte changes.
    */
   private listedHeaders = new Map<string, ListedHeader>()
+  private readonly trackedLists = new WeakMap<AbortSignal, Map<SessionId, PersistenceRevision>>()
   /** One joinable decode/migration operation per selected historical Session file revision. */
   private readonly migrationPreparations = new Map<SessionId, MigrationPreparation>()
   /** Bookkeeping that deletion reservations update when they end. */
@@ -616,8 +617,25 @@ export class JsonlSessionPersistence extends SessionPersistence {
     try {
       const resolved = await this.findLog(id, options?.signal)
       if (resolved === undefined) throw new SessionPersistenceNotFoundError(id)
-      lease = await this.acquireLease(id, undefined, dirname(resolved.currentPath))
-      const prepared = await this.requireStoredLog(id, options?.signal)
+      const dir = dirname(resolved.currentPath)
+      const directory = await lstat(dir, { bigint: true })
+      const source = await lstat(resolved.sourcePath, { bigint: true })
+      if (!directory.isDirectory() || !source.isFile()) throw new SessionOwnershipLostError(id)
+      const revision = fileRevision(source)
+      lease = await this.acquireLease(id, undefined, dir)
+      const verifyLease = async (): Promise<void> => {
+        const selected = await this.findLog(id, options?.signal)
+        if (selected?.sourcePath !== resolved.sourcePath) throw new SessionOwnershipLostError(id)
+        const current = await lstat(dir, { bigint: true })
+        if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino
+          || fileRevision(await lstat(resolved.sourcePath, { bigint: true })) !== revision) {
+          throw new SessionOwnershipLostError(id)
+        }
+      }
+      await verifyLease()
+      const prepared = await this.requireStoredLog(id, options?.signal, resolved)
+      if (prepared.revision !== revision) throw new SessionOwnershipLostError(id)
+      await verifyLease()
       options?.signal?.throwIfAborted()
       let stored: CurrentStoredLog
       if (prepared.status === 'prepared') {
@@ -757,7 +775,57 @@ export class JsonlSessionPersistence extends SessionPersistence {
       if (!listed.has(id)) snapshots.push({ header: entry.header, revision: entry.revision })
     }
     signal?.throwIfAborted()
+    const tracked = signal && this.trackedLists.get(signal)
+    if (tracked) {
+      this.trackedLists.delete(signal)
+      for (const snapshot of snapshots) tracked.set(snapshot.header.id, snapshot.revision)
+    }
     return snapshots
+  }
+
+  override trackListRevisions(signal: AbortSignal): ReadonlyMap<SessionId, PersistenceRevision> {
+    const tracked = new Map<SessionId, PersistenceRevision>()
+    this.trackedLists.set(signal, tracked)
+    return tracked
+  }
+
+  /**
+   * Inspect every canonical generation without promoting predecessors to ordinary list rows.
+   * @param options - optional cancellation while inspecting lineage.
+   * @returns detached headers for deletion preflight, including unmaterialized Sessions.
+   */
+  override async listDeletionHeaders(options?: SessionPersistenceStatOptions): Promise<readonly SessionHeader[]> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
+    const pending = [...this.tracker.pendingEntries()].map(([, entry]) => entry.header)
+    const groups = await this.mapSessionDirectories(async (dir) => {
+      const entries = await readdir(dir, { withFileTypes: true })
+      const incompatible = latestGeneration(dir, entries, this.oppositeCompression())
+      if (incompatible !== undefined) throw this.encodingMismatch(incompatible.path)
+      const headers: SessionHeader[] = []
+      for (const entry of entries) {
+        signal?.throwIfAborted()
+        const sourceVersion = parseGenerationLogFilename(entry.name, this.compression)
+        if (sourceVersion === undefined) continue
+        const sourcePath = join(dir, entry.name)
+        const identity = await this.deletionFileIdentity(sourcePath)
+        if (identity.size === 0n) continue
+        const metadata = await this.readGenerationHeader({ sourceVersion, sourcePath, currentPath: sourcePath }, undefined, signal)
+        if (metadata === undefined) {
+          throw new HarnessError(`Session generation header "${sourcePath}" cannot be parsed`, 'SESSION_DELETE_UNIDENTIFIED')
+        }
+        headers.push(metadata.header)
+      }
+      return headers
+    }, signal)
+    signal?.throwIfAborted()
+    const ids = new Set<SessionId>()
+    for (const [first] of groups) {
+      if (first === undefined) continue
+      if (ids.has(first.id)) throw new HarnessError(`Duplicate JSONL session id "${first.id}"`, 'SESSION_DELETE_UNSAFE')
+      ids.add(first.id)
+    }
+    return pending.concat(groups.flat())
   }
 
   /**
@@ -972,10 +1040,10 @@ export class JsonlSessionPersistence extends SessionPersistence {
   }
 
   /** Resolve and read one stored log, refusing loudly when the artifact is absent. */
-  private async requireStoredLog(id: SessionId, signal?: AbortSignal): Promise<StoredLog> {
+  private async requireStoredLog(id: SessionId, signal?: AbortSignal, pinned?: ResolvedJsonlGeneration): Promise<StoredLog> {
     await this.tracker.closeCompletion(id)
     signal?.throwIfAborted()
-    const selected = await this.findLog(id, signal)
+    const selected = pinned ?? await this.findLog(id, signal)
     if (selected === undefined) throw new SessionPersistenceNotFoundError(id)
     if (selected.sourceVersion < SESSION_FORMAT_VERSION) {
       const sourceRevision = fileRevision(await stat(selected.sourcePath, { bigint: true }))
@@ -1355,13 +1423,16 @@ export class JsonlSessionPersistence extends SessionPersistence {
   }
 
   /**
-   * Truncate a torn physical tail durably before this session's first new append.
+   * Repair the physical tail under the write lease before the first new append.
    * @param header - the session's stored header.
-   * @param truncateTo - the byte offset the artifact is truncated to.
+   * @param truncateTo - byte length of the intact prefix.
+   * @param recovered - complete records decoded from the torn frame.
    */
-  async truncateTornTail(header: SessionHeader, truncateTo: number): Promise<void> {
+  async repairTornTail(header: SessionHeader, truncateTo: number, recovered: readonly SessionEvent[]): Promise<void> {
     this.coldLogMemo.delete(header.id)
-    await this.repair(header, truncateTo)
+    const path = logPath(this.root, header.cwd, header.id, this.compression)
+    if (recovered.length === 0) await this.rollbackAppend(path, truncateTo)
+    else await this.replaceTornFrame(path, truncateTo, recovered)
     this.ctx.logger.warn(`${name}: session "${header.id}" recovered from a torn tail; incomplete tail bytes were discarded`)
   }
 
@@ -1746,13 +1817,13 @@ export class JsonlSessionPersistence extends SessionPersistence {
     await this.syncDirPosix(this.root)
     await mkdir(dir, { recursive: true, mode: 0o700 })
     await this.syncDirPosix(project)
-    await this.rejectExistingLog(finalPath, id)
     const tmp = await this.writeSyncedTempFile(finalPath, content)
     // Publish via link()+unlink(), NOT rename(): link fails with EEXIST if the
     // final path already exists, so two processes materializing the same id
     // concurrently cannot clobber each other. rename() would silently overwrite.
     let linked = false
     try {
+      await this.rejectExistingLog(id)
       await link(tmp, finalPath)
       linked = true
     } finally {
@@ -1787,9 +1858,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
     await ensureDurableDirectoryWin32(this.root)
     await ensureDurableDirectoryWin32(project)
     await ensureDurableDirectoryWin32(dir)
-    await this.rejectExistingLog(finalPath, id)
     const tmp = await this.writeSyncedTempFile(finalPath, content)
     try {
+      await this.rejectExistingLog(id)
       await publishNewFileWin32(tmp, finalPath)
     } catch (error) {
       await rm(tmp, { force: true })
@@ -1798,16 +1869,9 @@ export class JsonlSessionPersistence extends SessionPersistence {
   }
   /* v8 ignore stop */
 
-  private async rejectExistingLog(finalPath: string, id: SessionId): Promise<void> {
-    // Never publish over an existing committed log: materialize is the first
-    // write of a session the backend believes is new. A file here means a
-    // different session shares this id on disk — reject loudly. (create already
-    // guards the create path, so this is unreachable-in-practice TOCTOU
-    // defense.)
-    /* v8 ignore next 3 -- create guards collisions before materialize; this is a TOCTOU backstop */
-    if (await this.resolveGenerationInDirectory(dirname(finalPath)) !== undefined) {
-      throw new Error(`refusing to materialize "${id}": a log already exists on disk (open it instead)`)
-    }
+  private async rejectExistingLog(id: SessionId): Promise<void> {
+    // A second project can publish this id while a lazy creator holds only a local claim.
+    if (await this.findLog(id) !== undefined) throw new SessionAlreadyExistsError(id)
   }
 
   private async writeSyncedTempFile(finalPath: string, content: Buffer | string): Promise<string> {
@@ -1902,15 +1966,34 @@ export class JsonlSessionPersistence extends SessionPersistence {
     }
   }
 
-  /** Truncate the log file to `offset` bytes and fsync (discard the crash tail). */
-  private async repair(meta: SessionHeader, offset: number): Promise<void> {
-    const path = logPath(this.root, meta.cwd, meta.id, this.compression)
-    await truncate(path, offset)
-    const handle = await open(path, 'r+')
+  /** Both sides of publication reopen at the same logical cursor, even after a failed sync. */
+  private async replaceTornFrame(path: string, offset: number, recovered: readonly SessionEvent[]): Promise<void> {
+    const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`
+    const sibling = await open(tmp, 'wx', 0o600)
     try {
-      await handle.sync()
-    } finally {
-      await handle.close()
+      try {
+        await using source = await open(path, 'r')
+        const buffer = Buffer.allocUnsafe(Math.min(offset, 64 * 1024))
+        let copied = 0
+        while (copied < offset) {
+          const { bytesRead } = await source.read(buffer, 0, Math.min(buffer.length, offset - copied), copied)
+          if (bytesRead === 0) throw new SessionPersistenceCorruptionError(`Session log truncated during repair: "${path}"`, {})
+          await sibling.writeFile(buffer.subarray(0, bytesRead))
+          copied += bytesRead
+        }
+        await sibling.writeFile(await this.encodeEventBatch(recovered))
+        await sibling.sync()
+      } finally {
+        await sibling.close()
+      }
+      if (process.platform === 'win32') await replaceTornFileWin32(tmp, path)
+      else {
+        await rename(tmp, path)
+        await this.syncDirPosix(dirname(path))
+      }
+    } catch (error) {
+      await rm(tmp, { force: true })
+      throw error
     }
   }
 
@@ -2165,8 +2248,12 @@ export class JsonlSessionPersistence extends SessionPersistence {
     readonly generations: Promise<ResolvedJsonlGeneration[]>
   } {
     const generations = this.listGenerations()
-    this.rootEncodingCheck = generations.then(() => {})
-    return { checked: this.rootEncodingCheck, generations }
+    const checked = generations.then(() => {}, (error: unknown) => {
+      if (this.rootEncodingCheck === checked) this.rootEncodingCheck = undefined
+      throw error
+    })
+    this.rootEncodingCheck = checked
+    return { checked, generations }
   }
 
   /**

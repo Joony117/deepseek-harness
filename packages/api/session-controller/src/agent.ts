@@ -9,11 +9,14 @@ import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
+import { z } from 'zod'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
-import type { SessionDeleteRefusal, SessionSummary } from './types.ts'
+import type { SessionDeleteRefusal, SessionLifecycle, SessionSummary } from './types.ts'
+import { coldLifecycle } from './list.ts'
 
 /** LIFO disposal scope tracking publication guards without requiring global `DisposableStack`. */
 export class PublicationScope implements Disposable {
@@ -173,6 +176,22 @@ export function deleteUnavailable(sessionId: SessionId, reason: SessionDeleteRef
   return new RemoteError('session/delete-unavailable', refusalMessages[reason], { sessionId, reason })
 }
 
+/**
+ * Refuse deletion when an inbox cannot be confirmed empty.
+ * @returns the same pending-input diagnostic for live and detached Sessions.
+ */
+export function pendingInput(): RemoteError<'session/agent-busy'> {
+  return new RemoteError('session/agent-busy', 'Send or clear pending input before deleting this Session.', {
+    reason: 'pending-input',
+  })
+}
+
+// The public wire view omits claims that can return to the inbox on resume.
+const emptyInbox = z.strictObject({
+  queues: z.strictObject({ 'next-turn': z.tuple([]), 'next-step': z.tuple([]) }),
+  claim: z.strictObject({ pending: z.tuple([]), interrupted: z.tuple([]) }),
+})
+
 function deletionBusy(): ApiSessionAgentError {
   return new RemoteError('session/agent-busy', 'This Session is being deleted.', { reason: 'deleting' })
 }
@@ -294,7 +313,7 @@ export class ApiSessionAgentController {
     return deletion?.retiring === session ? deletion : undefined
   }
 
-  private deletionTarget(sessionId: SessionId): { live: Agent | undefined, attached: Session | undefined } {
+  private deletionTarget(sessionId: SessionId): { live: Agent | undefined; attached: Session | undefined } {
     const live = this.ctx.agents.get(sessionId)
     const attached = this.ctx.sessions.get(sessionId)
     if (live?.session.header.origin === 'subagent' || attached?.header.origin === 'subagent') {
@@ -315,12 +334,39 @@ export class ApiSessionAgentController {
     if (live === undefined && attached === undefined && handle === undefined) return undefined
     if (handle === undefined) throw deleteUnavailable(sessionId, 'foreign-agent')
     if (handle.agent !== live || attached !== live.session) throw deleteUnavailable(sessionId, 'stale-handle')
-    if (live.inbox.nextTurn.length > 0 || live.inbox.nextStep.length > 0) {
-      throw new RemoteError('session/agent-busy', 'Send or clear pending input before deleting this Session.', {
-        reason: 'pending-input',
-      })
-    }
+    if (live.inbox.nextTurn.length > 0 || live.inbox.nextStep.length > 0) throw pendingInput()
     return handle
+  }
+
+  /**
+   * Observe the durable inbox without activating an Agent, before verified deletion excludes readers.
+   * @param sessionId - detached Session under the admission fence.
+   * @param expected - identity supplied by confirmation, when present.
+   * @param signal - cancellation before reservation.
+   * @returns the exact revision to verify under the reservation, or null for absence.
+   */
+  async checkColdInbox(
+    sessionId: SessionId, expected: SessionLifecycle | undefined, signal: AbortSignal,
+  ): Promise<SessionPersistenceRevision | null> {
+    try {
+      using observation = await this.ctx.sessionQuery.observeSession(sessionId, { projectionMode: 'none', signal })
+      const { source, revision, header, cursor } = observation
+      if (source !== 'prepared' || revision === undefined) throw pendingInput()
+      if (expected !== undefined && expected !== coldLifecycle(header, revision)) throw deleteUnavailable(sessionId, 'stale-handle')
+      if (header.origin === 'subagent') throw deleteUnavailable(sessionId, 'subagent-owned')
+      // An empty log cannot have accepted a message, even on a Host without an inbox provider.
+      if (cursor !== -1) {
+        const inbox = observation.data.getState('inbox')
+        if (!inbox?.meta.registered || inbox.meta.error || inbox.meta.seq !== cursor
+          || !emptyInbox.safeParse(inbox.value).success) throw pendingInput()
+      }
+      return revision
+    } catch (error) {
+      signal.throwIfAborted()
+      if (error instanceof SessionQueryError && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND') return null
+      if (error instanceof RemoteError) throw error
+      throw pendingInput()
+    }
   }
 
   /**
@@ -328,27 +374,33 @@ export class ApiSessionAgentController {
    * @param handle - controller-owned Agent selected for retirement.
    * @param deletion - admission fence for this lifecycle.
    * @param signal - cancellation before retirement.
-   * @returns settlement after the maintenance claim and disposal have both finished.
+   * @returns the final flushed revision under the idle owner's lease, or null for absence.
    */
-  async retireIdle(handle: AgentHandle, deletion: Deletion, signal: AbortSignal): Promise<void> {
+  async retireIdle(handle: AgentHandle, deletion: Deletion, signal: AbortSignal): Promise<SessionPersistenceRevision | null> {
     const sessionId = handle.agent.id
-    let admission: Promise<{ disposal: Promise<void> }>
+    let admission: Promise<{ disposal: Promise<void>; revision: SessionPersistenceRevision | null }>
     try {
       admission = handle.agent.runMaintenance(async (activity) => {
         await this.ctx.workspaceRegistry.checkSingleSessionDeletion(sessionId, signal)
+        await this.ctx.sessions.flush(handle.agent.session)
+        const stored = await this.ctx.get('sessionPersistence')?.stat(sessionId, { signal })
         signal.throwIfAborted()
         if (activity.aborted) throw deleteUnavailable(sessionId, 'running')
         if (this.idleOwner(sessionId) !== handle) throw deleteUnavailable(sessionId, 'stale-handle')
         deletion.retiring = handle.agent.session
         // Start teardown before yielding the phase. Disposal waits for this task to finish.
-        return { disposal: handle.dispose() }
+        return { disposal: handle.dispose(), revision: stored?.revision ?? null }
       })
     } catch {
       // Only failure to claim the idle phase throws synchronously.
       throw deleteUnavailable(sessionId, 'running')
     }
-    const { disposal } = await admission
+    const { disposal, revision } = await admission
     await disposal
+    if (deletion.cold !== undefined && revision !== null) {
+      deletion.cold = { ...deletion.cold, lifecycle: coldLifecycle(handle.agent.session.header, revision) }
+    }
+    return revision
   }
 
   /**

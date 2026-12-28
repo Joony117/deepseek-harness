@@ -652,7 +652,7 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
       .toEqual([...oneTurnLog(), openTurn[0]!, openTurn[1]!, ...closers])
   })
 
-  it('retries the torn-tail rewrite when its first durable write fails', async () => {
+  it.each(['sibling sync', 'new append'])('recovers all complete records after restart on failed %s', async (stage) => {
     const root = await freshRoot()
     const ctx = await mount(root)
     const header = meta('retry-torn-rewrite', '/proj')
@@ -678,22 +678,30 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
       return newlines >= 2 && !decoded.endsWith('\n')
     }))
 
+    const closers: SessionEvent[] = [
+      { type: 'step/end', seq: SessionSeq(8), time: 10, data: { turn: 2, step: 1 } },
+      { type: 'turn/end', seq: SessionSeq(9), time: 11, data: { turn: 2, reason: { kind: 'interrupted' } } },
+    ]
     const handle = await ctx.sessionPersistence.open(header.id, 'write')
     try {
-      const failure = new Error('rewrite refused')
-      const service = ctx.sessionPersistence as unknown as { persistBatch: () => Promise<void> }
-      vi.spyOn(service, 'persistBatch').mockRejectedValueOnce(failure)
-      const closers: SessionEvent[] = [
-        { type: 'step/end', seq: SessionSeq(8), time: 10, data: { turn: 2, step: 1 } },
-        { type: 'turn/end', seq: SessionSeq(9), time: 11, data: { turn: 2, reason: { kind: 'interrupted' } } },
-      ]
-      // The rewrite of the recovered records fails first; the retained repair
-      // state makes the retried append rewrite them exactly once.
+      const failure = new Error('write refused')
+      if (stage === 'sibling sync') {
+        await using probe = await open(path, 'r')
+        const prototype = Object.getPrototypeOf(probe) as FileHandle
+        vi.spyOn(prototype, 'sync').mockRejectedValueOnce(failure)
+      } else {
+        vi.spyOn(JsonlSessionPersistence.JsonlSessionPersistence.prototype, 'persistBatch').mockRejectedValueOnce(failure)
+      }
       await expect(handle.append(closers)).rejects.toBe(failure)
-      await handle.append(closers)
     } finally {
       await handle.close()
     }
+    await ctx.fiber.dispose()
+    const restarted = await mount(root)
+    const before = await readAll(restarted.sessionPersistence, header.id)
+    expect(before.events).toEqual([...oneTurnLog(), ...recovered.slice(0, 2)])
+    await using retry = await restarted.sessionPersistence.open(header.id, 'write')
+    await retry.append(closers)
 
     const repaired = await readFile(path)
     expect(scanZstdFrames(repaired).tornStart).toBeUndefined()

@@ -1,6 +1,6 @@
 /** Owner-only Session deletion through Typert, the live registries and disposable JSONL stores. */
 
-import { readFile, realpath, rename, symlink } from 'node:fs/promises'
+import { appendFile, readFile, realpath, rename, symlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { type Agent, type AgentHandle, type AgentStartRequest } from '@deepseek-ai/dsh-agent'
@@ -24,7 +24,7 @@ import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import type { PeerId, PeerScope, Principal } from '@deepseek-ai/dsh-typert-protocol'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { describe, expect, it, type Mock, onTestFinished, vi } from 'vitest'
 import { ApiSessionAgentController } from '../src/agent.ts'
 import type { SessionSummary } from '../src/types.ts'
 import { createSessionTestController, createSessionTestRemote, mountTestPersistence, storeSession } from './test-remote.ts'
@@ -62,10 +62,14 @@ async function loopBench() {
   await mountAgentLoopTestDependencies(ctx)
   const cwd = await mountWorkspace(ctx)
   await ctx.plugin(AgentLoop, {})
+  const create = vi.spyOn(ctx.agents, 'create')
   const remote = await createSessionTestRemote(ctx, { cwd, defaultModelSelection: () => ({ provider: 'fixture', model: 'fixture' }) })
   await expect(remote.create(request)).resolves.toMatchObject({ ok: true, value: request })
   const agent = ctx.agents.get(sessionId)!
-  return { ctx, agent, remote }
+  const handle = create.mock.settledResults[0]
+  if (handle?.type !== 'fulfilled') throw new Error('Expected a live Agent')
+  create.mockRestore()
+  return { ctx, agent, remote, handle: handle.value }
 }
 
 function invokeDelete(ctx: Context, principal: Principal, signal = new AbortController().signal): Promise<unknown> {
@@ -87,7 +91,7 @@ async function bench() {
   const cwd = await mountWorkspace(ctx)
 
   const running = new Set<SessionId>()
-  const handles = new Map<SessionId, AgentHandle>()
+  const handles = new Map<SessionId, { agent: Agent; dispose: Mock<AgentHandle['dispose']> }>()
   const cancel = vi.fn()
   ctx.agents.setFactory({
     async start(ownerCtx, start) {
@@ -123,8 +127,8 @@ async function bench() {
   const added: SessionSummary[] = []
   const errors: string[] = []
   const stop = vi.fn()
-  ctx.on('api-session/removed', target => { removed.push(target) })
-  ctx.on('api-session/added', summary => { added.push(summary) })
+  ctx.on('api-session/removed', (target) => { removed.push(target) })
+  ctx.on('api-session/added', (summary) => { added.push(summary) })
   ctx.on('api-session/error', (_target, message) => { errors.push(message) })
   ctx.on('workspace/session-stop', stop)
   const stored = (target = sessionId) => storeSession(ctx, buildSessionHeader(target, { cwd }))
@@ -136,6 +140,63 @@ async function bench() {
 }
 
 describe('confirmed Session removal', () => {
+  it.each(['live', 'cold'])('rejects a delayed second confirmation against a same-id %s replacement', async (kind) => {
+    const b = await bench()
+    const header = await b.stored()
+    if (kind === 'live') await b.created()
+    const summary = (await b.controller.list({}, new AbortController().signal)).items[0]!
+    expect(summary.lifecycle).toBeTruthy()
+    const confirmed = { sessionId, expectedLifecycle: summary.lifecycle! }
+    await expect(b.remote.delete(confirmed)).resolves.toEqual(success)
+    await expect(b.remote.delete(confirmed)).resolves.toEqual(success)
+    // Preserve the entire header, including createdAt, to exclude timestamp-only checks.
+    await storeSession(b.ctx, header)
+    const replacement = kind === 'live' ? await b.created() : undefined
+    await expect(b.remote.delete(confirmed)).resolves.toMatchObject({
+      ok: false, error: { code: 'session/delete-unavailable', details: { reason: 'stale-handle' } },
+    })
+    if (replacement) expect(replacement.dispose).not.toHaveBeenCalled()
+    expect((await b.ctx.sessionPersistence.stat(sessionId))?.header).toMatchObject(header)
+  })
+
+  it('keeps a delayed list bound to its own cold revision across a concurrent listing', async () => {
+    const b = await bench()
+    const header = await b.stored()
+    const signal = new AbortController().signal
+    const query = b.ctx.sessionQuery.listSessions.bind(b.ctx.sessionQuery)
+    const original = await b.controller.list({}, signal)
+    vi.spyOn(b.ctx.sessionQuery, 'listSessions').mockImplementationOnce(async (listing) => {
+      const rows = await query(listing)
+      await using removal = await b.ctx.sessionPersistence.reserveDeletion(sessionId)
+      await removal.delete()
+      await storeSession(b.ctx, header)
+      const newer = await b.controller.list({}, signal)
+      expect(newer.items[0]?.lifecycle).not.toBe(original.items[0]?.lifecycle)
+      return rows
+    })
+    const delayed = await b.controller.list({}, signal)
+    expect(delayed.items[0]?.lifecycle).toBe(original.items[0]?.lifecycle)
+  })
+
+  it('rechecks the retired owner revision under reservation before deleting a replacement', async () => {
+    const b = await bench()
+    const handle = await b.created()
+    const expectedLifecycle = b.added.at(-1)!.lifecycle!
+    const reserve = b.ctx.sessionPersistence.reserveDeletion.bind(b.ctx.sessionPersistence)
+    vi.spyOn(b.ctx.sessionPersistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => {
+      await using old = await reserve(target)
+      await old.delete()
+      await storeSession(b.ctx, handle.agent.session.header)
+      return await reserve(target, options)
+    })
+    await expect(b.remote.delete({ sessionId, expectedLifecycle })).resolves.toMatchObject({
+      ok: false, error: { code: 'session/delete-unavailable', details: { reason: 'stale-handle' } },
+    })
+    expect(handle.dispose).toHaveBeenCalledOnce()
+    expect(await b.ctx.sessionPersistence.stat(sessionId)).toBeDefined()
+    expect(b.removed).toEqual([])
+  })
+
   it('reconciles a cold Session before one removal and leaves an immediate replacement live', async () => {
     const b = await bench()
     await b.stored()
@@ -199,10 +260,9 @@ describe('confirmed Session removal', () => {
   })
 
   it('restores cold availability on storage refusal and removes the row only on a successful retry', async () => {
-    const b = await bench()
-    await b.stored()
-    await b.created()
-    b.added.length = 0
+    const b = { ...await loopBench(), added: [] as SessionSummary[], removed: [] as SessionId[] }
+    b.ctx.on('api-session/added', (summary) => { b.added.push(summary) })
+    b.ctx.on('api-session/removed', (target) => { b.removed.push(target) })
     vi.spyOn(b.ctx.sessionPersistence, 'reserveDeletion').mockRejectedValueOnce(new SessionAlreadyOwnedError(sessionId))
     await expect(b.remote.delete(request)).resolves.toMatchObject({
       ok: false, error: { code: 'session/delete-unavailable', details: { sessionId, reason: 'persistence-conflict' } },
@@ -210,7 +270,7 @@ describe('confirmed Session removal', () => {
     expect(b.removed).toEqual([])
     expect(b.added).toMatchObject([{ sessionId, agentAvailable: false, running: false }])
     expect(await b.ctx.sessionPersistence.stat(sessionId)).toBeDefined()
-    await expect(b.remote.delete(request)).resolves.toEqual(success)
+    await expect(b.remote.delete({ sessionId, expectedLifecycle: b.added[0]!.lifecycle! })).resolves.toEqual(success)
     expect(b.removed).toEqual([sessionId])
   })
 
@@ -233,6 +293,80 @@ describe('confirmed Session removal', () => {
 })
 
 describe('Session deletion refusals', () => {
+  it.each(['next-turn', 'next-step'] as const)('protects durable %s input after cancel and cold restart without waking the Agent', async (target) => {
+    const { ctx, agent, remote, handle } = await loopBench()
+    const message = createUserMessage({ content: [{ type: 'text', text: 'unsent' }], source: { kind: 'user' } })
+    agent.inbox.append(target, message)
+    await expect(remote.cancel(request)).resolves.toMatchObject({ ok: true, value: { accepted: true } })
+    await ctx.sessions.flush(agent.session)
+    const location = (await ctx.sessionPersistence.stat(sessionId))?.location
+    if (location?.kind !== 'jsonl') throw new Error('Expected a JSONL fixture')
+    const preserved = await readFile(location.path)
+    await handle.dispose()
+    // Normal teardown clears a ready loop's queue. Restore the bytes a process exit after cancel would leave.
+    await writeFile(location.path, preserved)
+    const wake = vi.spyOn(ctx.agents, 'resume')
+    await expect(remote.delete(request)).resolves.toMatchObject({
+      ok: false, error: { code: 'session/agent-busy', details: { reason: 'pending-input' } },
+    })
+    expect(wake).not.toHaveBeenCalled()
+    expect(ctx.agents.get(sessionId)).toBeUndefined()
+    expect(await readFile(location.path)).toEqual(preserved)
+  })
+
+  it('refuses a changed cold revision between projection and reservation', async () => {
+    const b = await bench()
+    await b.stored()
+    const reserve = b.ctx.sessionPersistence.reserveDeletion.bind(b.ctx.sessionPersistence)
+    vi.spyOn(b.ctx.sessionPersistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => {
+      await using old = await reserve(target)
+      await old.delete()
+      await b.stored()
+      return await reserve(target, options)
+    })
+    await expect(b.remote.delete(request)).resolves.toMatchObject({
+      ok: false, error: { code: 'session/agent-busy', details: { reason: 'pending-input' } },
+    })
+    expect(await b.ctx.sessionPersistence.stat(sessionId)).toBeDefined()
+  })
+
+  it('fails closed on nonempty history without a registered inbox projection', async () => {
+    const b = await bench()
+    const handle = await b.created()
+    handle.agent.session.append('turn/start', { turn: 1 })
+    await handle.dispose()
+    await expect(b.remote.delete(request)).resolves.toMatchObject({
+      ok: false, error: { code: 'session/agent-busy', details: { reason: 'pending-input' } },
+    })
+    expect(await b.ctx.sessionPersistence.stat(sessionId)).toBeDefined()
+  })
+
+  it.each(['stat', 'commit'])('protects a cold inbox when reservation verification fails at %s', async (stage) => {
+    const b = await bench()
+    await b.stored()
+    const persistence = b.ctx.sessionPersistence
+    const location = (await persistence.stat(sessionId))?.location
+    if (location?.kind !== 'jsonl') throw new Error('Expected a JSONL fixture')
+    if (stage === 'stat') {
+      const reserve = persistence.reserveDeletion.bind(persistence)
+      vi.spyOn(persistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => {
+        const held = await reserve(target, options)
+        vi.spyOn(persistence, 'stat').mockRejectedValueOnce(new Error('read failed'))
+        return held
+      })
+    } else {
+      b.ctx.on('workspace/session-activity', async (_request, next) => {
+        await appendFile(location.path, '\n')
+        return next()
+      })
+    }
+    await expect(b.remote.delete(request)).resolves.toMatchObject({
+      ok: false, error: { code: 'session/agent-busy', details: { reason: 'pending-input' } },
+    })
+    expect(await persistence.stat(sessionId)).toBeDefined()
+    expect(b.removed).toEqual([])
+  })
+
   it.each(['next-turn', 'next-step'] as const)('keeps accepted %s input live and durable on refusal', async (target) => {
     const { ctx, agent, remote } = await loopBench()
     const message = createUserMessage({ content: [{ type: 'text', text: 'pending' }], source: { kind: 'user' } })
@@ -279,8 +413,8 @@ describe('Session deletion refusals', () => {
     const { ctx, agent, remote } = await loopBench()
     const list = vi.spyOn(ctx.sessionPersistence, 'list')
     const reserve = vi.spyOn(ctx.sessionPersistence, 'reserveDeletion')
-    const release = Promise.withResolvers<void>()
-    const maintenance = agent.runMaintenance(async signal => {
+    const release = Promise.withResolvers<undefined>()
+    const maintenance = agent.runMaintenance(async (signal) => {
       await release.promise
       signal.throwIfAborted()
     })
@@ -293,7 +427,7 @@ describe('Session deletion refusals', () => {
       expect(list).not.toHaveBeenCalled()
       expect(reserve).not.toHaveBeenCalled()
     } finally {
-      release.resolve()
+      release.resolve(undefined)
       await maintenance
     }
     await expect(remote.delete(request)).resolves.toEqual(success)
@@ -341,8 +475,8 @@ describe('Session deletion refusals', () => {
   it('refuses work already running or started during preflight without cancellation', async () => {
     const b = await bench()
     const handle = await b.created()
-    const list = b.ctx.sessionPersistence.list.bind(b.ctx.sessionPersistence)
-    const check = vi.spyOn(b.ctx.sessionPersistence, 'list').mockImplementationOnce(async options => {
+    const list = b.ctx.sessionPersistence.listDeletionHeaders!.bind(b.ctx.sessionPersistence)
+    const check = vi.spyOn(b.ctx.sessionPersistence, 'listDeletionHeaders').mockImplementationOnce(async (options) => {
       const headers = await list(options)
       b.running.add(sessionId)
       return headers
@@ -364,7 +498,7 @@ describe('Session deletion refusals', () => {
     await expect(b.remote.delete(request)).resolves.toMatchObject({
       ok: false, error: { code: 'session/delete-unavailable', details: { reason: 'foreign-agent' } },
     })
-    expect(foreign.dispose).not.toHaveBeenCalled()
+    expect(b.handles.get(foreign.agent.id)?.dispose).not.toHaveBeenCalled()
     await foreign.dispose()
     const handle = await b.created()
     const replacement: Partial<Agent> = { id: sessionId, session: handle.agent.session, ctx: b.ctx, status: 'idle' }
@@ -388,7 +522,7 @@ describe('Session deletion refusals', () => {
     await expect(b.remote.delete(request)).resolves.toMatchObject(refusal)
     b.running.add(sessionId)
     await expect(b.remote.delete(request)).resolves.toMatchObject(refusal)
-    expect(live.dispose).not.toHaveBeenCalled()
+    expect(b.handles.get(live.agent.id)?.dispose).not.toHaveBeenCalled()
     expect(b.removed).toEqual([])
     expect(b.stop).not.toHaveBeenCalled()
   })
@@ -479,7 +613,7 @@ describe('Session deletion refusals', () => {
       expect(reply).toEqual({ deleted: true })
       expect(b.removed).toEqual([sessionId])
     } else {
-      expect(reply).toMatchObject({ deleted: false, code: 'gateway/internal', message: expect.stringContaining('incomplete') })
+      expect(reply).toMatchObject({ deleted: false, code: 'gateway/internal', message: expect.stringContaining('incomplete') as unknown })
       expect(JSON.stringify(reply)).not.toContain('private/path')
       expect(b.errors).toEqual([expect.stringContaining('incomplete')])
       expect(b.removed).toEqual([])
@@ -493,12 +627,12 @@ describe('Session deletion admission', () => {
   it('rejects another delete, create, fork and resume until the first reservation settles', async () => {
     const b = await bench()
     await b.stored()
-    const entered = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
     const reserve = b.ctx.sessionPersistence.reserveDeletion.bind(b.ctx.sessionPersistence)
     vi.spyOn(b.ctx.sessionPersistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => {
       const held = await reserve(target, options)
-      entered.resolve()
+      entered.resolve(undefined)
       await release.promise
       return held
     })
@@ -514,7 +648,7 @@ describe('Session deletion admission', () => {
       await expect(b.controller.resolveAgent(sessionId)).resolves.toMatchObject(busy)
       expect(b.removed).toEqual([])
     } finally {
-      release.resolve()
+      release.resolve(undefined)
     }
     await expect(winner).resolves.toEqual(success)
     expect(b.removed).toEqual([sessionId])
@@ -543,12 +677,12 @@ describe('Session deletion admission', () => {
 
   it.each(['resume', 'create'])('waits for both activation paths when %s rejects first', async (first) => {
     const b = await bench()
-    const entered = Promise.withResolvers<void>()
-    const rejectFirst = Promise.withResolvers<void>()
-    const releaseLast = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<undefined>()
+    const rejectFirst = Promise.withResolvers<undefined>()
+    const releaseLast = Promise.withResolvers<undefined>()
     const observe = b.ctx.sessionQuery.observeSession.bind(b.ctx.sessionQuery)
     const gate = async (path: string) => {
-      if (path === 'create') entered.resolve()
+      if (path === 'create') entered.resolve(undefined)
       if (path === first) {
         await rejectFirst.promise
         throw new Error('activation failed')
@@ -565,13 +699,13 @@ describe('Session deletion admission', () => {
     await entered.promise
     const deleting = b.controller.delete(request, new AbortController().signal)
     try {
-      rejectFirst.resolve()
+      rejectFirst.resolve(undefined)
       if (first === 'resume') await resume
       else await create
       await expect(b.remote.delete(request)).resolves.toMatchObject({ error: { details: { reason: 'deleting' } } })
       expect(reserve).not.toHaveBeenCalled()
     } finally {
-      releaseLast.resolve()
+      releaseLast.resolve(undefined)
     }
     await Promise.all([resume, create])
     await expect(deleting).resolves.toEqual({ deleted: true })
@@ -583,9 +717,9 @@ describe('Session deletion admission', () => {
     const b = await bench()
     const workspace = await b.ctx.workspaceRegistry.create(b.cwd)
     const attached = Promise.withResolvers<SessionId>()
-    const release = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<undefined>()
     const attach = workspace.attachSession.bind(workspace)
-    vi.spyOn(workspace, 'attachSession').mockImplementationOnce(async target => {
+    vi.spyOn(workspace, 'attachSession').mockImplementationOnce(async (target) => {
       attached.resolve(target)
       await release.promise
       await attach(target)
@@ -602,7 +736,7 @@ describe('Session deletion admission', () => {
       await expect(b.controller.resolveAgent(target)).resolves.toMatchObject({ error: { code: 'session/agent-busy' } })
       expect(b.handles.get(target)?.dispose).not.toHaveBeenCalled()
     } finally {
-      release.resolve()
+      release.resolve(undefined)
     }
     await expect(create).resolves.toMatchObject({ ok: true, value: { sessionId: target } })
     await expect(deleting).resolves.toEqual({ deleted: true })
@@ -615,10 +749,10 @@ describe('Session deletion admission', () => {
     const parent = await b.created()
     parent.agent.session.append('turn/start', { turn: 1 })
     parent.agent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
-    const planning = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
+    const planning = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
     const fork = b.controller.forkSession(sessionId, async () => {
-      planning.resolve()
+      planning.resolve(undefined)
       await release.promise
       return { cut: { kind: 'latest-completed-turn' }, meta: { origin: 'side', parentSession: sessionId } }
     })
@@ -628,7 +762,7 @@ describe('Session deletion admission', () => {
       await expect(b.remote.fork(request)).resolves.toMatchObject({ error: { code: 'session/agent-busy' } })
       expect(parent.dispose).not.toHaveBeenCalled()
     } finally {
-      release.resolve()
+      release.resolve(undefined)
     }
     const child = await fork
     await expect(deleting).resolves.toMatchObject({ ok: false, error: { code: 'gateway/bad-request' } })

@@ -38,10 +38,12 @@ import {
   PublicationScope,
   apiSessionSubagentOwnershipError,
   deleteUnavailable,
+  pendingInput,
   hasApiSessionSubagentOwner,
   type ApiSessionCreated,
 } from './agent.ts'
 import { forkUnavailableMessage, resolveForkBoundary, type ForkCut } from './fork-cut.ts'
+import type { ApiSessionList } from './list.ts'
 import type {
   SessionAttachmentRequest,
   SessionAttachmentValue,
@@ -108,7 +110,7 @@ function deletionFailures(error: unknown): Error[] {
     if (!(cause instanceof Error) || failures.has(cause)) continue
     failures.add(cause)
     pending.push(cause.cause)
-    if (cause instanceof AggregateError) pending.push(...cause.errors)
+    if (cause instanceof AggregateError) pending.push(...cause.errors as unknown[])
   }
   return [...failures]
 }
@@ -203,10 +205,11 @@ export class SessionCommandController {
    * publishes removal for both attached and cold Sessions.
    * @param request - owner-selected Session identity.
    * @param signal - cancellation until storage starts removal.
+   * @param list - issuer of attached Session identities.
    * @returns confirmed absence or the diagnostic for an incomplete removal.
    */
-  async delete(request: SessionDeleteRequest, signal: AbortSignal): Promise<SessionDeleteValue> {
-    const { sessionId } = request
+  async delete(request: SessionDeleteRequest, signal: AbortSignal, list: ApiSessionList): Promise<SessionDeleteValue> {
+    const { sessionId, expectedLifecycle } = request
     try {
       signal.throwIfAborted()
       using deletion = this.agents.beginDeletion(sessionId)
@@ -214,9 +217,16 @@ export class SessionCommandController {
       signal.throwIfAborted()
       const handle = this.agents.idleOwner(sessionId)
       try {
-        if (handle !== undefined) await this.agents.retireIdle(handle, deletion, signal)
+        if (handle !== undefined && expectedLifecycle !== undefined && list.lifecycleFor(handle.agent.session) !== expectedLifecycle) {
+          throw deleteUnavailable(sessionId, 'stale-handle')
+        }
+        const revision = handle === undefined
+          ? await this.agents.checkColdInbox(sessionId, expectedLifecycle, signal)
+          : await this.agents.retireIdle(handle, deletion, signal)
         signal.throwIfAborted()
-        await this.ctx.workspaceRegistry.deleteSession(sessionId, { scope: 'single', signal })
+        await this.ctx.workspaceRegistry.deleteSession(sessionId, {
+          scope: 'single', signal, expected: { revision, cold: handle === undefined },
+        })
       } catch (error) {
         if (deletion.cold !== undefined && !deletionIncomplete(error) && this.ctx.agents.get(sessionId) === undefined
           && this.ctx.sessions.get(sessionId) === undefined) {
@@ -691,6 +701,10 @@ export class SessionCommandController {
       if (failure.name === 'SessionAlreadyOwnedError') return deleteUnavailable(sessionId, 'persistence-conflict')
       if (!('code' in failure)) continue
       switch (failure.code) {
+        case 'WORKSPACE_SESSION_DELETE_INBOX':
+          return pendingInput()
+        case 'WORKSPACE_SESSION_DELETE_STALE':
+          return deleteUnavailable(sessionId, 'stale-handle')
         case 'WORKSPACE_SESSION_DELETE_ACTIVE':
           return deleteUnavailable(sessionId, 'running')
         case 'WORKSPACE_SESSION_DELETE_ATTACHED':

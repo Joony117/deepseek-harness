@@ -282,7 +282,7 @@ export class SessionController extends TypertRemoteService {
         action: 'session/delete', reason: 'owner-only',
       })
     }
-    return this.commands.delete(request, signal)
+    return this.commands.delete(request, signal, this.listState)
   }
 
   /**

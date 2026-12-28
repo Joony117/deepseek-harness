@@ -43,7 +43,7 @@ function createSessionsBench(ctx: Context): SessionsBench {
   const list = createSnapshotStore<SessionListState>({
     ids: [],
     byId: {},
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession: {},
   })
   const bindings = new Map<SessionId, SessionBinding>()

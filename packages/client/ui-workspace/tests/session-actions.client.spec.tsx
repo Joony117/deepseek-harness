@@ -11,6 +11,7 @@ import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-c
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionLifecycle } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { EnvironmentId, WorkspaceId, WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -56,10 +57,11 @@ const idSet = (...ids: string[]): ReadonlySet<SessionId> => new Set(ids.map(sid)
 /** The row every action is rendered for: its owner share as the browser passes it. */
 const ROW = { sessionId: sid('one'), displayTitle: 'Session title' }
 const one: SessionSummary = {
+  lifecycle: 'host-one' as SessionLifecycle,
   id: ROW.sessionId, displayTitle: ROW.displayTitle, running: false, blank: false, updatedAt: 1, retainedBy: {},
 }
 const sessions: SessionListState = {
-  ids: [one.id], byId: { [one.id]: one }, phase: 'ready', projectionsBySession: {},
+  ids: [one.id], byId: { [one.id]: one }, phase: 'ready', state: 'idle', projectionsBySession: {},
 }
 // The Workspace snapshot lists no pins or archives: an action's membership
 // arrives through its injected Set hooks, never through this seat.
@@ -442,7 +444,7 @@ describe('delete action', () => {
       />,
     )
     expect(screen.queryByRole('dialog')).toBeNull()
-    act(() => { request.set({ sessionId: sid('one'), displayTitle, version: 1 }) })
+    act(() => { request.set({ sessionId: sid('one'), displayTitle, version: 1, expectedLifecycle: one.lifecycle! }) })
     return { settleSessionDelete }
   }
 
@@ -451,7 +453,7 @@ describe('delete action', () => {
     const { settleSessionDelete } = deleteDialog(deleteSession)
     expect(screen.getByRole('dialog').textContent).toContain('将永久删除“Old session”的会话记录')
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
-    expect(deleteSession).toHaveBeenCalledWith({ sessionId: sid('one'), displayTitle: 'Old session', version: 1 })
+    expect(deleteSession).toHaveBeenCalledWith({ sessionId: sid('one'), displayTitle: 'Old session', version: 1, expectedLifecycle: one.lifecycle })
     await waitFor(() => { expect(settleSessionDelete).toHaveBeenCalledOnce() })
     expect(screen.queryByRole('dialog')).toBeNull()
   })
@@ -487,7 +489,7 @@ describe('delete action', () => {
       expect(remove).not.toHaveBeenCalled()
       fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
       await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
-      expect(remove).toHaveBeenCalledExactlyOnceWith(one.id)
+      expect(remove).toHaveBeenCalledExactlyOnceWith(one.id, one.lifecycle)
     },
   )
 

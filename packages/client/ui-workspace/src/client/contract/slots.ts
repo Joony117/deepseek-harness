@@ -15,7 +15,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
 import type { EmptyWorkspaceOwnerProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SessionSearchFrame, SessionSearchStreamRequest } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SessionDeleteRefusal } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { SessionDeleteRefusal, SessionLifecycle } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-remotes/client'
 import type {
   EnvironmentResource, EnvironmentView, SessionActivity, WorkspaceId, WorkspaceView,
@@ -394,9 +394,9 @@ export type WorkspaceBrowserInjected = {
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
   createWorkspace: (input: { path: string }) => Promise<WorkspaceView>
   /** Archive in order, reporting running Sessions separately from other failures. */
-  archiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
+  archiveSessions: (targets: readonly SessionBatchTarget[]) => Promise<void>
   /** Restore in order and report failures together. */
-  unarchiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
+  unarchiveSessions: (targets: readonly SessionBatchTarget[]) => Promise<void>
   /** Whether the connected Session service implements deletion. */
   canDelete: boolean
   /** Submit a confirmed selection or retry the visible failures of this exact pass. */
@@ -540,12 +540,18 @@ export interface DeleteSessionInjected {
 /** Client-local revisions of the currently listed Session IDs. */
 export type SessionVersions = ReadonlyMap<SessionId, number>
 
-/** One pending request, independent of changes to the main Session. */
-export interface SessionDeleteConfirmRequest {
+/** A batch acts only on the catalog revision selected before the first dispatch. */
+export interface SessionBatchTarget {
   /** Captured before confirmation. Removal or a new connection invalidates it. */
   readonly version: number
-  /** Session to delete. */
+  /** Session selected for the batch. */
   readonly sessionId: SessionId
+}
+
+/** One pending request, independent of changes to the main Session. */
+export interface SessionDeleteConfirmRequest extends SessionBatchTarget {
+  /** Host identity captured when the confirmation opened. */
+  readonly expectedLifecycle: SessionLifecycle
   /** The row's display title, named in the dialog. */
   readonly displayTitle: string
 }

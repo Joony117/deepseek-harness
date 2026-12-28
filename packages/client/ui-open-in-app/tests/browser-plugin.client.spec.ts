@@ -76,7 +76,7 @@ async function bench() {
       'contextMenu.icon': { kind: 'keyed', scope: 'root', inline: true },
     },
   } as never, () => null)
-  const list = createSnapshotStore<SessionListState>({ ids: [], byId: {}, phase: 'ready', projectionsBySession: {} })
+  const list = createSnapshotStore<SessionListState>({ ids: [], byId: {}, phase: 'ready', state: 'idle', projectionsBySession: {} })
   const commands = new Map<string, ShortcutCommand>()
   const layoutStore = createLayoutStore().create()
   const layout = new LayoutController(layoutStore.actions, id => id === 'plugins', {

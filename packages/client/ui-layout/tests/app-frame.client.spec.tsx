@@ -80,7 +80,7 @@ function mountFrame(windowWidth = frameWidth, content?: AppFrameProps['renderSlo
         ...(selectedSessionTitle === undefined ? {} : { title: selectedSessionTitle }),
       },
     },
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession: {},
   })
   const workspaceState: WorkspaceSnapshot = {

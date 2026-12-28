@@ -19,6 +19,7 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, waitFor, within } from '@testing-library/react'
 import type { ISession } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionLifecycle } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
@@ -90,9 +91,10 @@ describe('session rename through the assembled browser', () => {
   it('renders independently registered Session actions in declared order', async () => {
     const runtime = await createRuntime()
     const selected = vi.fn()
+    runtime.sessions.list.set({ ...runtime.sessions.list.getSnapshot(), state: 'idle' })
     await runtime.sessions.add({
       id: SID,
-      summary: { title: 'Persisted title', displayTitle: 'Session title', cwd: '/w/alpha' },
+      summary: { title: 'Persisted title', displayTitle: 'Session title', cwd: '/w/alpha', lifecycle: 'fixture' as SessionLifecycle },
       session: { rename: vi.fn() },
     })
     await runtime.sessions.retainFor(runtime.ctx, SID, { source: 'mainView', facets: { conversation: true } }).ready

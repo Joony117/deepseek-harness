@@ -22,6 +22,7 @@ import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import {
   SessionAlreadyExistsError,
   SessionAlreadyOwnedError,
+  SessionOwnershipLostError,
   SessionPersistenceNotFoundError,
 } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
@@ -157,6 +158,42 @@ const EVENTS = [
 ] as const
 
 describe('cross-process write lock', () => {
+  it.each(['/a', '/b'])('refuses a generation recreated in %s between discovery and acquisition', async (cwd) => {
+    const root = await freshRoot()
+    const first = await mount(root)
+    const second = await mount(root)
+    const header = meta('recreated', '/a')
+    const initial = await first.create(header)
+    await initial.append([...EVENTS])
+    await initial.close()
+    const acquire = vi.spyOn(SessionWriteLease, 'acquire')
+    acquire.mockImplementationOnce(async (dir, id) => {
+      acquire.mockRestore()
+      await using removal = await second.reserveDeletion(id, { verified: true })
+      await removal.delete()
+      const replacement = await second.create(meta(id, cwd))
+      await replacement.flush()
+      await replacement.close()
+      return await SessionWriteLease.acquire(dir, id)
+    })
+    await expect(first.open(header.id, 'write')).rejects.toBeInstanceOf(SessionOwnershipLostError)
+    await using writer = await first.open(header.id, 'write')
+    expect(writer.header.cwd).toBe(cwd)
+    expect((await writer.read()).events).toEqual([])
+  })
+
+  it('rechecks other projects when a lazy creator first publishes', async () => {
+    const root = await freshRoot()
+    const first = await mount(root)
+    const second = await mount(root)
+    await using delayed = await first.create(meta('collision', '/a'))
+    const winner = await second.create(meta('collision', '/b'))
+    await winner.append([...EVENTS])
+    await winner.close()
+    await expect(delayed.flush()).rejects.toBeInstanceOf(SessionAlreadyExistsError)
+    expect((await second.list()).map(entry => entry.header.cwd)).toEqual(['/b'])
+  })
+
   it.skipIf(process.platform === 'win32')('preserves existing lock bytes on acquisition and contention', async () => {
     const root = await freshRoot()
     const path = join(root, LOCK)
@@ -181,12 +218,12 @@ describe('cross-process write lock', () => {
   })
 
   it.skipIf(process.platform !== 'win32')('holds the Windows semaphore without creating a lock file', async () => {
-    const root = await freshRoot()
+    const root = join(await freshRoot(), 'project', 'session')
     const id = meta('semaphore').id
     const lease = await SessionWriteLease.acquire(root, id)
     try {
       await expect(SessionWriteLease.acquire(root, id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
-      expect(existsSync(join(root, LOCK))).toBe(false)
+      expect(existsSync(root)).toBe(false)
     } finally {
       await lease.release()
     }

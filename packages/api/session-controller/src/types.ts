@@ -96,8 +96,13 @@ export type QueueAction =
   | { readonly kind: 'remove' }
   | { readonly kind: 'steer' }
 
+/** Opaque Host identity of an attached Session or a cold storage observation. */
+export type SessionLifecycle = Branded<'SessionLifecycle'>
+
 /** One Session list entry. */
 export interface SessionSummary {
+  /** Required for confirmation. Local placeholders and older Hosts can omit it. */
+  readonly lifecycle?: SessionLifecycle
   /** Whether this Session currently owns a live Agent. */
   readonly agentAvailable: boolean
   /** Current for attached Sessions; otherwise the persistence format status when reported. */
@@ -319,6 +324,8 @@ export type SessionDeleteRefusal =
 export interface SessionDeleteRequest {
   /** Identity the owner confirmed for deletion. */
   readonly sessionId: SessionId
+  /** Host identity captured before confirmation. Omission selects by id for legacy callers. */
+  readonly expectedLifecycle?: SessionLifecycle
 }
 
 /** The Host reports incomplete removal in the reply even when cancellation raced cleanup. */

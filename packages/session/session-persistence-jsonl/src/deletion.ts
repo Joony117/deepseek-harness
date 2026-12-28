@@ -86,6 +86,11 @@ export interface JsonlDeletionOwner {
 
 /** {@link SessionDeletionReservation} over one JSONL session directory. */
 export class JsonlSessionDeletionReservation implements SessionDeletionReservation {
+  /** Whether the reservation found a directory with stored generations. */
+  get hasStoredHistory(): boolean {
+    return this.dir !== undefined
+  }
+
   /** Includes superseded generations that ordinary metadata reads omit. */
   get hasSubagentOrigin(): boolean {
     return this.verification?.hasSubagentOrigin === true

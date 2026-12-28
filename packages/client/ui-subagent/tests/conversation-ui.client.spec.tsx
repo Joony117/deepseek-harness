@@ -87,7 +87,7 @@ function props(
         updatedAt: Date.now(),
       },
     },
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession: Object.fromEntries(Object.entries(catalogs).map(([id, catalog]) => [id, {
       state: catalog.state, error: catalog.error,
       values: {

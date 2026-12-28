@@ -626,7 +626,7 @@ describe('BashRow terminal card', () => {
   const list = () => createSnapshotStore<SessionListState>({
     ids: [SID],
     byId: { [SID]: { id: SID, displayTitle: 'r', running: false, retainedBy: {}, blank: false, updatedAt: 0 } },
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession: {},
   })
 

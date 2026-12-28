@@ -27,7 +27,7 @@ function listed(worktree?: SessionWorktree | null): SessionListState {
       [S1]: { ...row, id: S1, ...(worktree === undefined ? {} : { projectionValues: { sessionWorktree: worktree } }) },
       [S2]: { ...row, id: S2 },
     },
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession: {},
   }
 }

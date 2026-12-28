@@ -19,7 +19,7 @@ function titleSources() {
   const sessions = createSnapshotStore<SessionListState>({
     ids: [sessionId],
     byId: { [sessionId]: { id: sessionId, displayTitle: 'Test', running: false, retainedBy: { mainView: 1 }, blank: false, updatedAt: 1 } },
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession: {},
   })
   const panelInfo = createSnapshotStore<PanelInfo>({ activePanelId: null })

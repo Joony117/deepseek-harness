@@ -60,7 +60,7 @@ await ctx.sessionPersistence.flush()                           // backend-wide d
 
 调用 `reserveDeletion(id)` 前，先检查 `capabilities().delete`。不支持删除的后端会返回 `SESSION_DELETE_UNSUPPORTED`。预留会立即认领写入权，遇到争用时抛出 `SessionAlreadyOwnedError`。对于已存储的会话，预留还会获取跨进程锁。对于不存在的 id，只有持有预留的后端会排除其他写入者。普通预留允许读取。两种模式都允许 `stat` 和 `list`。
 
-如需验证后再删除，先确认 `delete` 和 `verifiedDelete` 均为 true，再调用 `reserveDeletion(id, { verified: true })`。任一标记缺失或为 false 时，必须拒绝操作。释放在线所有者前，使用 `list({ forDeletion: true })` 安全检查选中的 header。带验证的预留会核对每个已存储代际的身份，并在持有预留的后端中排除冲突的读取和迁移。支持多代历史的后端只要发现任一代 header 标明子代理来源，就会设置 `reservation.hasSubagentOrigin`。开始移除前的最后一次检查仍接受取消请求。
+如需验证后再删除，先确认 `delete` 和 `verifiedDelete` 均为 true，再调用 `reserveDeletion(id, { verified: true })`。任一标记缺失或为 false 时，必须拒绝操作。释放在线所有者前，使用 `listDeletionHeaders()` 检查所有保留的代际。单代际后端可以使用 `list({ forDeletion: true })`。带验证的预留可通过 `hasStoredHistory` 区分隐藏的代际和已彻底移除的会话。若查询转发该次列表请求独有的 signal 并返回独立的 header，可选用 `trackListRevisions(signal)` 捕获此次查询的确切版本。带验证的预留会核对每个已存储代际的身份，并在持有预留的后端中排除冲突的读取和迁移。支持多代历史的后端只要发现任一代 header 标明子代理来源，就会设置 `reservation.hasSubagentOrigin`。开始移除前的最后一次检查仍接受取消请求。
 
 调用 `reservation.delete()` 删除历史。成功后，`stat` 返回 `undefined`，`list` 不再包含该会话，`open` 抛出 `SessionPersistenceNotFoundError`。复制了 `parentSource` 的 fork 保留其历史。历史消失后，清理仍可能失败。重试前请查阅[后端恢复说明](../session-persistence-jsonl/README.zh.md#deleting-a-session)。请始终使用 `await using` 或在 `finally` 块中调用 `release()` 释放预留。只释放预留而不执行删除会保留历史。
 
@@ -95,7 +95,7 @@ await ctx.sessionPersistence.flush()                           // backend-wide d
 ### 每个后端必须遵守的不变量
 
 - **仅追加，连续 `seq`。** 已提交事件绝不重写；`append` 的第一个 `seq` 必须等于已存储 next-seq，缺口会被拒绝。
-- **撕裂的物理尾部绝不到达读取方。** 它属于一次从未完成的 append；写路径在第一次新 append 之前将其持久截断。
+- **撕裂的物理尾部绝不到达读取方。** 写入方会丢弃不完整的字节，即使在首次新 append 之前重启，也会保留已恢复的完整记录。
 - **无损 JSON 数据。** 批次与 header 经过共享的单遍校验并快照边界（`materializeAppendBatch`/`materializeCreateHeader`）；无法序列化的载荷在调用处被拒绝。
 - **持久性。** `append` 尽力而为地持久化；`flush`——逐句柄或服务级——是承诺存储并同时把空会话实体化的屏障。
 - **遇到未知或无效格式时拒绝读取。** `validateStoredEvents` 拒绝未知事件词汇与已废弃的预发布形态；`assertVersion` 拒绝外来格式版本。

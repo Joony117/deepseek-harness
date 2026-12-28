@@ -1,10 +1,13 @@
 /** Cold-safe Session list and search projection. */
 
+import { createHash, randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { ImageAttachmentLimits } from '@deepseek-ai/dsh-attachment'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persistence'
 import type { Session, SessionHeader, SessionId, SessionOrigin } from '@deepseek-ai/dsh-session'
 import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import type { SessionRecord } from '@deepseek-ai/dsh-session-query'
@@ -13,7 +16,7 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { z } from 'zod'
 import { SESSION_SEARCH_RESULT_LIMIT } from './types.ts'
 import type {
-  SessionListMetadata, SessionProjectionHints, SessionSearchArchived, SessionSearchFrame,
+  SessionLifecycle, SessionListMetadata, SessionProjectionHints, SessionSearchArchived, SessionSearchFrame,
   SessionSearchStreamRequest, SessionSummary,
 } from './types.ts'
 
@@ -29,8 +32,35 @@ const imageLimitsSchema = z.object({
   mediaTypes: z.array(z.string()),
 }) as unknown as z.ZodType<ImageAttachmentLimits>
 
+/**
+ * Bind a detached confirmation to one durable observation without disclosing storage metadata.
+ * @param header - immutable identity of the observed Session.
+ * @param revision - the observed durable revision.
+ * @returns an opaque identity distinct from activity timestamps and attached owners.
+ */
+export function coldLifecycle(header: SessionHeader, revision: SessionPersistenceRevision): SessionLifecycle {
+  const identity = JSON.stringify([header.id, header.createdAt, header.cwd, revision])
+  return brandString<SessionLifecycle>(createHash('sha256').update(identity).digest('hex'))
+}
+
 /** Owns list projection registration, bounded cold summaries, and authorized search. */
 export class ApiSessionList {
+  private readonly lifecycles = new WeakMap<Session, SessionLifecycle>()
+
+  /**
+   * Identify the exact attached owner across list refreshes and activity changes.
+   * @param session - live Session selected by the Host.
+   * @returns a stable token scoped to this attachment.
+   */
+  lifecycleFor(session: Session): SessionLifecycle {
+    let token = this.lifecycles.get(session)
+    if (token === undefined) {
+      token = brandString<SessionLifecycle>(randomUUID())
+      this.lifecycles.set(session, token)
+    }
+    return token
+  }
+
   /**
    * @param ctx - Host context carrying Session, query, persistence, and projection services.
    * @param workSliceMs - Resolved positive integral list-work budget in milliseconds.
@@ -77,6 +107,7 @@ export class ApiSessionList {
     const projections = this.projectionsFor(session.header, session)
     return {
       sessionId: session.id,
+      lifecycle: this.lifecycleFor(session),
       updatedAt: updatedAt(session.header, metadata),
       agentAvailable: this.ctx.agents.get(session.id)?.session === session,
       formatStatus: 'current',
@@ -94,7 +125,16 @@ export class ApiSessionList {
    */
   async list(signal?: AbortSignal): Promise<SessionSummary[]> {
     signal?.throwIfAborted()
-    const records = await this.ctx.sessionQuery.listSessions(signal)
+    // A query clones headers and omits revisions. Give each pull a distinct signal so a
+    // concurrent listing cannot lend a same-id replacement's revision to an older row.
+    let listing = signal
+    let revisions: ReadonlyMap<SessionId, SessionPersistenceRevision> | undefined
+    const persistence = this.ctx.get('sessionPersistence')
+    if (persistence?.trackListRevisions) {
+      listing = AbortSignal.any(signal === undefined ? [] : [signal])
+      revisions = persistence.trackListRevisions(listing)
+    }
+    const records = await this.ctx.sessionQuery.listSessions(listing)
     signal?.throwIfAborted()
     const items: SessionSummary[] = []
     const cold: SessionRecord[] = []
@@ -115,7 +155,7 @@ export class ApiSessionList {
     }
     for (const record of cold) {
       signal?.throwIfAborted()
-      items.push(this.summarizeCold(record))
+      items.push(this.summarizeCold(record, revisions?.get(record.header.id)))
       if (performance.now() >= yieldDeadline) {
         await scheduler.yield()
         signal?.throwIfAborted()
@@ -127,11 +167,12 @@ export class ApiSessionList {
     return items
   }
 
-  private summarizeCold({ header, formatStatus }: SessionRecord): SessionSummary {
+  private summarizeCold({ header, formatStatus }: SessionRecord, revision?: SessionPersistenceRevision): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
     return {
       sessionId: header.id,
+      ...(revision === undefined ? {} : { lifecycle: coldLifecycle(header, revision) }),
       updatedAt: updatedAt(header, metadata),
       agentAvailable: false,
       ...(formatStatus === undefined ? {} : { formatStatus }),

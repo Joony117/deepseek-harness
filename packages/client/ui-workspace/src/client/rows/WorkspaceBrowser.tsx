@@ -25,7 +25,7 @@ import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-s
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {
-  DirectoryFlowOwnerProps, SessionDeleteConfirmRequest, SessionVersions, WorkspaceBrowserProps,
+  DirectoryFlowOwnerProps, SessionBatchTarget, SessionDeleteConfirmRequest, SessionVersions, WorkspaceBrowserProps,
 } from '../contract/slots.ts'
 import type { ArchivedFilter, GroupNode, SessionNode, SessionOrderBy, SessionRowState } from '../tree.ts'
 import {
@@ -347,11 +347,11 @@ function useGroupedRows({
   nestWorkspaces, groupExpansion, setGroupExpanded, statuses,
 }: Pick<SessionTreeProps, 'list' | 'workspaces' | 'ungroupedSessionIds' | 'rowState' | 'workspaceReady'
   | 'current' | 'revealSessionId' | 'setGroupExpanded'> & {
-  active: boolean
-  nestWorkspaces: boolean
-  groupExpansion: Readonly<Record<string, boolean>>
-  statuses: SessionStatusSnapshot
-}) {
+    active: boolean
+    nestWorkspaces: boolean
+    groupExpansion: Readonly<Record<string, boolean>>
+    statuses: SessionStatusSnapshot
+  }) {
   const revealGroup = !active || revealSessionId === undefined || !workspaceReady
     ? undefined
     : owningGroupKey(workspaces, revealSessionId)
@@ -531,7 +531,7 @@ function SessionTree({
     const compatibleDrag = workspaceDrag !== null && parents.get(workspaceDrag.workspaceId) === parents.get(group.key)
     const watermark = sessionWatermarks[group.key] ?? SESSION_WATERMARK_BASE
     const collapsed = watermarkRows(group.sessions, baselines.get(group.key) ?? SESSION_WATERMARK_BASE)
-    const visible = visibleRows.get(group.key)!
+    const visible = visibleRows.get(group.key) ?? watermarkRows(group.sessions, watermark)
     const sessionsExpanded = visible.hiddenCount === 0
     rowKeys.push(`workspace:${group.key}`)
     const childRows = group.expanded ? children.map(child => renderGroup(child, depth + 1)) : []
@@ -1257,7 +1257,7 @@ export function WorkspaceBrowser({
   const operation = useSessionBatch(value => value)
   const archiving = operation?.kind === 'archive'
   const batch = operation?.kind === 'delete' ? operation : null
-  const ready = versions !== null && list.phase === 'ready' && workspaceReady && workspaceStreamState === 'idle'
+  const ready = versions !== null && list.phase === 'ready' && list.state === 'idle' && workspaceReady && workspaceStreamState === 'idle'
   const selectable = browsing && !collapsed && !searchExpanded && !wsPickerOpen && !shortcutState.directoryBusy
   const visible = useMemo(() => {
     const listed = new Set(list.ids)
@@ -1321,21 +1321,24 @@ export function WorkspaceBrowser({
   }, [archiving, confirming, selection])
   const archived = useMemo(() => new Set(archivedSessionIds), [archivedSessionIds])
   const restore = archivedFilter === 'only' || (ids.length > 0 && ids.every(id => archived.has(id)))
-  const toggleArchive = useCallback(async (): Promise<void> => {
+  const toggleArchive = useCallback((): void => {
     if (!ready || archiving || confirming || ids.length === 0) return
-    try {
-      await (restore ? unarchiveSessions : archiveSessions)(ids)
-    } finally {
-      clearSelection()
+    const captured: SessionBatchTarget[] = []
+    for (const sessionId of ids) {
+      const version = versions.get(sessionId)
+      if (version === undefined) return
+      captured.push({ sessionId, version })
     }
-  }, [archiveSessions, archiving, clearSelection, confirming, ids, ready, restore, unarchiveSessions])
+    void (restore ? unarchiveSessions : archiveSessions)(captured).finally(clearSelection)
+  }, [archiveSessions, archiving, clearSelection, confirming, ids, ready, restore, unarchiveSessions, versions])
   const requestDelete = useCallback((): void => {
     if (!ready || !canDelete || archiving || confirming || ids.length === 0) return
     const captured: SessionDeleteConfirmRequest[] = []
     for (const sessionId of ids) {
       const version = versions.get(sessionId)
-      if (version === undefined) return
-      captured.push({ sessionId, version, displayTitle: list.byId[sessionId]?.title?.trim() ?? '' })
+      const expectedLifecycle = list.byId[sessionId]?.lifecycle
+      if (version === undefined || expectedLifecycle === undefined) return
+      captured.push({ sessionId, version, expectedLifecycle, displayTitle: list.byId[sessionId]?.title?.trim() ?? '' })
     }
     setSelection({ ids, anchor: undefined, request: captured })
   }, [archiving, canDelete, confirming, ids, list.byId, ready, versions])
@@ -1538,7 +1541,7 @@ export function WorkspaceBrowser({
               label={t(restore ? 'actions.unarchive' : 'actions.archive')}
               disabled={!ready || archiving || confirming} onClick={toggleArchive}
             />
-            {canDelete && (
+            {canDelete && (!ready || ids.every(id => list.byId[id]?.lifecycle !== undefined)) && (
               <BulkButton
                 ids={ids} buttonRef={deleteButton} useBulkAccess={useBulkAccess} action="session/delete"
                 label={t('selection.delete')} disabled={!ready || archiving || confirming} onClick={requestDelete}

@@ -5,8 +5,8 @@
  * fsyncing the parent directory. Windows does not expose that parent-directory
  * fsync contract through Node, so the Windows path uses the native durable
  * namespace primitive instead: create a staging object in the target directory
- * and publish it with `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` without
- * replacement or cross-volume copy fallback.
+ * and publish it with `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)`. Only
+ * leased tail repair permits replacement. Moves stay on one volume.
  *
  * @module dsh-session-persistence-jsonl/win32
  */
@@ -40,6 +40,7 @@ interface Win32ErrnoException extends NodeJS.ErrnoException {
 export const DURABLE_MKDIR_STAGING_PREFIX = '.dsh-mkdir-'
 
 const MOVEFILE_WRITE_THROUGH = 0x00000008
+const MOVEFILE_REPLACE_EXISTING = 0x00000001
 const WAIT_OBJECT_0 = 0
 const WAIT_TIMEOUT = 0x00000102
 const ERROR_FILE_NOT_FOUND = 2
@@ -135,8 +136,21 @@ async function assertDirectory(path: string): Promise<boolean> {
  * @param replacement - the final path, which must not already exist.
  */
 export async function publishNewFileWin32(existing: string, replacement: string): Promise<void> {
+  await moveThrough(existing, replacement, MOVEFILE_WRITE_THROUGH)
+}
+
+/**
+ * Atomically replace a leased torn log with its synced, repaired sibling.
+ * @param sibling - fully written repair file.
+ * @param path - torn generation under the writer's lease.
+ */
+export async function replaceTornFileWin32(sibling: string, path: string): Promise<void> {
+  await moveThrough(sibling, path, MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING)
+}
+
+async function moveThrough(existing: string, replacement: string, flags: number): Promise<void> {
   const api = await win32()
-  const ok = api.moveFileExW(toNamespacedPath(existing), toNamespacedPath(replacement), MOVEFILE_WRITE_THROUGH)
+  const ok = api.moveFileExW(toNamespacedPath(existing), toNamespacedPath(replacement), flags)
   if (ok === 0) throw win32Error('MoveFileExW', api.getLastError(), existing, replacement)
 }
 

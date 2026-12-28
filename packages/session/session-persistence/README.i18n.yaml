@@ -27,8 +27,8 @@
   en: 16d4abbb05a67360
   zh: fc91863169570795
 /deepseek-ai-dsh-session-persistence/use-this-package/deleting-a-session:
-  en: 1a2ffe41b45f56cf
-  zh: 5ca8a628c69fa34c
+  en: 6824e2c6a69ec347
+  zh: b23a46115e4313af
 /deepseek-ai-dsh-session-persistence/use-this-package/the-live-write-path-and-shutdown-drain:
   en: cd0d42cfbe2155a7
   zh: 7c51406b71360be5
@@ -45,8 +45,8 @@
   en: 3d21cded1f7e74ff
   zh: 5f624aefebb1f63d
 /deepseek-ai-dsh-session-persistence/understand-the-implementation/the-invariants-every-backend-honors:
-  en: a3b5e0e6747f5ab4
-  zh: fcbcc16c04e15edb
+  en: 41e8e9c6f7560457
+  zh: a3dd0407b1818960
 /deepseek-ai-dsh-session-persistence/understand-the-implementation/source-map:
   en: 206eaa18456c97ff
   zh: 40afc55b378ec11b

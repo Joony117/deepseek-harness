@@ -28,13 +28,13 @@ import { LEASE_FILENAME, SessionWriteLease } from '../src/lease.ts'
 import { compressZstdFrame } from '../src/zstd.ts'
 
 function barrier() {
-  const entered = Promise.withResolvers<void>()
-  const resume = Promise.withResolvers<void>()
+  const entered = Promise.withResolvers<undefined>()
+  const resume = Promise.withResolvers<undefined>()
   return {
     entered: entered.promise,
-    resume: resume.resolve,
+    resume: () => { resume.resolve(undefined) },
     wait() {
-      entered.resolve()
+      entered.resolve(undefined)
       return resume.promise
     },
   }
@@ -712,6 +712,23 @@ describe.each(['none', 'zstd'] as const)('verified generation checks (%s)', (com
     }
     expect(await readFile(prior)).toEqual(before)
     expect(await readFile(latest)).toEqual(after)
+    expect(migrations.prepared).toBe(0)
+  })
+
+  it.each(['ordinary', 'empty'])('finds a protected parent link below an %s successor only during deletion', async (kind) => {
+    const root = await freshRoot()
+    const { persistence } = await mount(root, compression)
+    const raw = 'historical-child'
+    await stored(persistence, raw)
+    const child = { type: 'session', ...meta(raw), version: 3, origin: 'subagent', parentSession: 'parent', delegationDepth: 1 }
+    const path = generationLogPath(root, '/work', id(raw), 3, compression)
+    await writeFile(path, await physicalLine(JSON.stringify(child) + '\n', compression))
+    if (kind === 'empty') await writeFile(logPath(root, '/work', id(raw), compression), '')
+    const ordinary = await persistence.list()
+    expect(ordinary).toHaveLength(kind === 'empty' ? 0 : 1)
+    expect(ordinary.some(row => row.header.parentSession === 'parent')).toBe(false)
+    const headers = await persistence.listDeletionHeaders!()
+    expect(headers).toContainEqual(expect.objectContaining({ id: raw, parentSession: 'parent', origin: 'subagent' }))
     expect(migrations.prepared).toBe(0)
   })
 

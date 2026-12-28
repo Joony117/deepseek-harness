@@ -1346,6 +1346,18 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     })
   })
 
+  it.each(['EPERM', 'EBUSY'])('retries the shared initial encoding walk after %s', async (code) => {
+    readdirFailure.path = root
+    readdirFailure.error = Object.assign(new Error('temporary listing failure'), { code })
+    const reads = [ctx.sessionPersistence.list(), ctx.sessionPersistence.stat(meta('missing').id)]
+    for (const result of await Promise.allSettled(reads)) {
+      expect(result).toMatchObject({ status: 'rejected', reason: { code } })
+    }
+    readdirFailure.error = undefined
+    await expect(ctx.sessionPersistence.list()).resolves.toEqual([])
+    await expect(ctx.sessionPersistence.stat(meta('missing').id)).resolves.toBeUndefined()
+  })
+
   it('selects the highest opposite-encoding generation for its refusal', async () => {
     const header = meta('opposite-generations', '/work')
     const dir = sessionDir(root, header.cwd, header.id)
@@ -1491,6 +1503,17 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     const read = await reader.read()
     expect(read).toEqual({ eventState: 'shared-frozen', events: [] })
     await reader.close()
+  })
+
+  it('validates live input at enqueue and persists its original value after producer mutation', async () => {
+    const header = meta('live-copy', '/work')
+    const handle = await ctx.sessionPersistence.create(header) as JsonlSessionHandle
+    const event = { type: 'turn/start', seq: SessionSeq(0), time: 1, data: { turn: 1 } } as const
+    expect(() => { handle.enqueueLive({ ...event, time: Infinity }, () => {}) }).toThrow(/JSON-serializable/)
+    handle.enqueueLive(event, () => {})
+    Object.assign(event.data, { turn: 2 })
+    await handle.close()
+    expect((await readAll(ctx.sessionPersistence, header.id)).events).toMatchObject([{ data: { turn: 1 } }])
   })
 
   it('close drains a routed event that arrives while it waits for an in-flight append', async () => {

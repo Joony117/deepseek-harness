@@ -52,12 +52,14 @@ beforeEach(() => {
 const t: WorkspaceBrowserProps['t'] = makeTranslate(zh, commonZh)
 
 const sid = (id: string) => id as SessionId
+const lifecycle = (id: string) => `host-${id}` as NonNullable<SessionSummary['lifecycle']>
 const wid = (id: string) => id as WorkspaceId
 /** Text matcher for a label whose matched words a search row marks in their own elements. */
 const shown = (text: string) => (_content: string, element: Element | null): boolean =>
   element !== null && element.textContent === text && ![...element.children].some(child => child.textContent === text)
 const summary = (id: string, updatedAt: number, overrides: Partial<SessionSummary> = {}): SessionSummary => ({
-  id: sid(id), title: overrides.displayTitle ?? id, displayTitle: id, running: false, blank: false, updatedAt, ...overrides,
+  id: sid(id), lifecycle: lifecycle(id), title: overrides.displayTitle ?? id, displayTitle: id,
+  running: false, blank: false, updatedAt, ...overrides,
   retainedBy: overrides.retainedBy ?? {},
 })
 const sessionState = (
@@ -69,6 +71,7 @@ const sessionState = (
     ids: items.map(item => item.id),
     byId: Object.fromEntries(items.map(item => [item.id, item])),
     phase: 'ready',
+    state: 'idle',
     projectionsBySession: {},
     ...stateOverrides,
   }
@@ -3590,13 +3593,13 @@ describe('multiselect bulk actions', () => {
     })
     expect(screen.getByRole('dialog').textContent).toContain('a、b、c')
     await act(async () => { first.resolve(undefined); await first.promise })
-    expect(remove.mock.calls).toEqual([['a'], ['c']])
+    expect(remove.mock.calls).toEqual([['a', lifecycle('a')], ['c', lifecycle('c')]])
     expect(screen.getByRole('alert').textContent).toContain(t('delete.reason.stale-handle'))
     expect(screen.getByRole('alert').textContent).toContain('Inspect storage first.')
     expect(row('b').getAttribute('aria-selected')).toBe('false')
     confirmDeletion()
     await waitFor(() => { expect(screen.queryByRole('status')).toBeNull() })
-    expect(remove.mock.calls).toEqual([['a'], ['c'], ['c']])
+    expect(remove.mock.calls).toEqual(['a', 'c', 'c'].map(id => [id, lifecycle(id)]))
     expect(screen.getByRole('alert').textContent).toContain('"b"')
     expect(screen.queryByRole('button', { name: '删除会话' })).toBeNull()
   })
@@ -3628,14 +3631,14 @@ describe('multiselect bulk actions', () => {
         expect(screen.getByRole<HTMLButtonElement>('button', { name: '删除会话' }).disabled).toBe(true)
       }
       await b.props.deleteSessions(pass.targets, null)
-      await b.props.archiveSessions([sid('b')])
-      await b.props.unarchiveSessions([sid('b')])
+      await b.props.archiveSessions([{ sessionId: sid('b'), version: 2 }])
+      await b.props.unarchiveSessions([{ sessionId: sid('b'), version: 2 }])
       expect(archive).not.toHaveBeenCalled()
-      expect(remove.mock.calls).toEqual([['a']])
+      expect(remove.mock.calls).toEqual([['a', lifecycle('a')]])
       await act(async () => { first.resolve(undefined); await first.promise })
       if (change === 'unmount') render(<WorkspaceBrowser {...b.props} />)
       expect(screen.getByRole('alert').textContent).toContain('"b"：Inspect storage first.')
-      expect(remove.mock.calls).toEqual([['a'], ['b']])
+      expect(remove.mock.calls).toEqual([['a', lifecycle('a')], ['b', lifecycle('b')]])
       if (change === 'filter' || change === 'search') {
         expect(screen.queryByRole('button', { name: '删除会话' })).toBeNull()
         expect(screen.queryByRole('toolbar')).toBeNull()
@@ -3643,7 +3646,7 @@ describe('multiselect bulk actions', () => {
         expect(bar().textContent).toContain('已选 1 个')
         confirmDeletion()
         await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
-        expect(remove.mock.calls).toEqual([['a'], ['b'], ['b']])
+        expect(remove.mock.calls).toEqual(['a', 'b', 'b'].map(id => [id, lifecycle(id)]))
       }
     },
   )
@@ -3827,7 +3830,7 @@ describe('multiselect bulk actions', () => {
     fireEvent.click(row('s1'), { ctrlKey: true })
     fireEvent.click(row('s2'), { ctrlKey: true })
     fireEvent.click(screen.getByRole('button', { name: '归档会话' }))
-    expect(archiveSessions).toHaveBeenCalledWith([sid('s1'), sid('s2')])
+    expect(archiveSessions).toHaveBeenCalledWith([{ sessionId: sid('s1'), version: 1 }, { sessionId: sid('s2'), version: 2 }])
     await waitFor(() => { expect(screen.queryByRole('toolbar')).toBeNull() })
   })
 
@@ -3951,7 +3954,7 @@ describe('multiselect bulk actions', () => {
     expect(dialog.textContent).toContain('s1、s2、s3 以及另外 1 个')
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     await waitFor(() => {
-      expect(deleteSession.mock.calls).toEqual([[sid('s1')], [sid('s2')], [sid('s3')], [sid('s4')]])
+      expect(deleteSession.mock.calls).toEqual(['s1', 's2', 's3', 's4'].map(id => [sid(id), lifecycle(id)]))
     })
     await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
     // Delete invariant: only the Host's removal takes rows down, not the local pass.
@@ -3966,7 +3969,7 @@ describe('multiselect bulk actions', () => {
     expect(screen.getByRole('dialog').textContent).toContain('删除 1 个会话？')
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
-    expect(deleteSession).toHaveBeenCalledExactlyOnceWith(sid('solo'))
+    expect(deleteSession).toHaveBeenCalledExactlyOnceWith(sid('solo'), lifecycle('solo'))
   })
 
   it('previews each row title from the summary, not a host fallback', () => {
@@ -4043,7 +4046,7 @@ describe('multiselect bulk actions', () => {
     fireEvent.click(row('g1'), { ctrlKey: true })
     fireEvent.click(row('g2'), { ctrlKey: true })
     fireEvent.click(screen.getByRole('button', { name: '取消归档' }))
-    expect(unarchiveSessions).toHaveBeenCalledWith([sid('g1'), sid('g2')])
+    expect(unarchiveSessions).toHaveBeenCalledWith([{ sessionId: sid('g1'), version: 1 }, { sessionId: sid('g2'), version: 2 }])
     expect(archiveSessions).not.toHaveBeenCalled()
     await waitFor(() => { expect(screen.queryByRole('toolbar')).toBeNull() })
   })
@@ -4074,7 +4077,7 @@ describe('multiselect bulk actions', () => {
     expect(row('a').getAttribute('aria-selected')).toBe('false')
     fireEvent.click(screen.getByRole('button', { name: '删除会话' }))
     await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
-    expect(remove.mock.calls).toEqual([['a'], ['b'], ['b']])
+    expect(remove.mock.calls).toEqual(['a', 'b', 'b'].map(id => [id, lifecycle(id)]))
     expect(screen.queryByRole('toolbar')).toBeNull()
   })
 
@@ -4099,7 +4102,7 @@ describe('multiselect bulk actions', () => {
     fireEvent.click(submit())
     expect((await screen.findByRole('alert')).textContent).toContain('"Same (b)"：Inspect storage')
     expect(screen.getByRole('dialog').textContent).not.toContain('Same (a)')
-    expect(remove.mock.calls).toEqual([['a'], ['b']])
+    expect(remove.mock.calls).toEqual([['a', lifecycle('a')], ['b', lifecycle('b')]])
   })
 
   it('holds the last removed target until its reply and then permits a new confirmation', async () => {
@@ -4119,7 +4122,7 @@ describe('multiselect bulk actions', () => {
     fireEvent.click(row('next'), { ctrlKey: true })
     fireEvent.click(within(bar()).getByRole('button', { name: '删除' }))
     expect(screen.getByRole('dialog').textContent).toContain('next')
-    expect(remove).toHaveBeenCalledExactlyOnceWith(sid('first'))
+    expect(remove).toHaveBeenCalledExactlyOnceWith(sid('first'), lifecycle('first'))
   })
 
   it('keeps only surviving failed targets when cancelling after a partial pass', async () => {

@@ -33,7 +33,7 @@ function listOf(
   return {
     ids: summaries.map(row => row.id),
     byId: Object.fromEntries(summaries.map(row => [row.id, row])),
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession,
   }
 }

@@ -1057,6 +1057,25 @@ describe('create', () => {
 })
 
 describe('delete', () => {
+  it('detaches the deleted scope before the same ID is retained again', async ({ bench }) => {
+    const b = bench()
+    const id = sid('replaced')
+    await feedList(b, [{ id, running: true }])
+    const options = { source: 'controllerOperation', connection: false } as const
+    using old = b.svc.retain(id, options)
+    await old.ready
+    b.svc.handleSessionRemoved(id, 'deleted')
+    expect(b.svc.binding(id)).toBeUndefined()
+    b.svc.handleSessionAdded({ sessionId: id, agentAvailable: true, updatedAt: 1, running: false, blank: true })
+    using fresh = b.svc.retain(id, options)
+    await fresh.ready
+    expect(old.binding.session.getSnapshot().removed).toBe(true)
+    expect(fresh.binding.session).not.toBe(old.binding.session)
+    expect(fresh.binding.session.getSnapshot().blank).toBe(true)
+    old.release()
+    expect(b.svc.binding(id)).toBe(fresh.binding)
+  })
+
   it('forwards the signal without opening a Session and waits for removal on each Client', async ({ bench }) => {
     const first = bench()
     const second = bench()
@@ -1096,7 +1115,7 @@ describe('delete', () => {
       return err(cancelled)
     }).mockResolvedValueOnce(err(cancelled))
     await expect(b.svc.delete(id, controller.signal)).resolves.toMatchObject({
-      ok: false, error: { code: 'gateway/cancelled', message: expect.stringContaining('History may already be gone') },
+      ok: false, error: { code: 'gateway/cancelled', message: expect.stringContaining('History may already be gone') as unknown },
     })
     const second = await b.svc.delete(id, controller.signal)
     expect(second).toMatchObject({ ok: false, error: { code: 'gateway/cancelled' } })
@@ -1111,7 +1130,7 @@ describe('delete', () => {
     b.mock.remote.session.delete.mockResolvedValueOnce(err(error)).mockRejectedValueOnce(new Error('disconnected'))
     await expect(b.svc.delete(sessionId)).resolves.toEqual({ ok: false, error })
     await expect(b.svc.delete(sessionId)).resolves.toMatchObject({
-      ok: false, error: { code: 'gateway/internal', message: expect.stringContaining('disconnected') },
+      ok: false, error: { code: 'gateway/internal', message: expect.stringContaining('disconnected') as unknown },
     })
     expect(b.mock.remote.session.list).toHaveBeenCalledOnce()
     expect(b.svc.list.getSnapshot().ids).toEqual([sessionId])
@@ -1121,8 +1140,8 @@ describe('delete', () => {
     const b = bench()
     const id = sid('stale')
     await feedList(b, [{ id }])
-    const gate = Promise.withResolvers<void>()
-    b.unblock.push(gate.resolve)
+    const gate = Promise.withResolvers<undefined>()
+    b.unblock.push(() => { gate.resolve(undefined) })
     b.mock.remote.session.list.mockImplementationOnce(async () => {
       await gate.promise
       return ok({ items: [{
@@ -1141,7 +1160,7 @@ describe('delete', () => {
       sessionId: id, updatedAt: 2, agentAvailable: true, running: false, blank: false,
       projections: { kind: 'sequenced', asOfSeq: 0, values: { title: 'Fresh' } },
     })
-    gate.resolve()
+    gate.resolve(undefined)
     await Promise.all([refresh, deleting])
     if (!reuse) {
       expect(b.svc.list.getSnapshot().ids).toEqual([])
@@ -1159,8 +1178,8 @@ describe('delete', () => {
       it(`ignores a delayed ${method} reply after removal (attached ${String(attached)})`, async ({ bench }) => {
         const b = bench()
         const id = sid('new-child')
-        const gate = Promise.withResolvers<void>()
-        b.unblock.push(gate.resolve)
+        const gate = Promise.withResolvers<undefined>()
+        b.unblock.push(() => { gate.resolve(undefined) })
         const reply = async () => {
           await gate.promise
           return attached ? ok({ sessionId: id }) : err<{ sessionId: SessionId }>(new RemoteError('session/workspace-attach-failed', 'detached', {
@@ -1171,7 +1190,7 @@ describe('delete', () => {
         b.mock.remote.session[method].mockImplementationOnce(reply)
         const operation = method === 'create' ? b.svc.create() : b.svc.fork({ sessionId: sid('source'), onCreated })
         b.svc.handleSessionRemoved(id, 'deleted')
-        gate.resolve()
+        gate.resolve(undefined)
         await expect(operation).rejects.toMatchObject({ rpcError: { code: 'session/not-found' } })
         expect(onCreated).not.toHaveBeenCalled()
         expect(b.svc.list.getSnapshot().byId[id]).toBeUndefined()
@@ -1201,7 +1220,7 @@ describe('delete', () => {
   })
 
   it('records the target and signal in the shared runtime without changing its list', async ({ bench }) => {
-    const sessions = new TestSessions(async run => { await run() }, bench().ctx)
+    const sessions = new TestSessions(async (run) => { await run() }, bench().ctx)
     const id = await sessions.add({ id: 'fixture' })
     const { signal } = new AbortController()
     await expect(sessions.delete(id, signal)).resolves.toEqual({ ok: true, value: { deleted: true } })

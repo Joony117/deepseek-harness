@@ -29,7 +29,7 @@ function listStore() {
     byId: {
       [SID]: { id: SID, title: 'r', displayTitle: 'r', running: false, retainedBy: {}, blank: false, updatedAt: 0 },
     },
-    phase: 'ready',
+    phase: 'ready', state: 'idle',
     projectionsBySession: {},
   })
 }

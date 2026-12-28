@@ -8,6 +8,7 @@ import type {
   SessionControlBaseline,
   SessionControlFrame,
   SessionDeleteValue,
+  SessionLifecycle,
   SessionProjectionHints,
   SessionRenameValue,
   SessionSearchFrame,
@@ -95,6 +96,8 @@ export class SessionManager {
    * holder, because it can arrive from a replaced or already-dropped Session.
    */
   private readonly engagedSessions = new Set<SessionId>()
+  /** A prompt receipt can outlive a local scope, but never permanent deletion. */
+  private readonly engagementGenerations = new Map<SessionId, symbol>()
   private disposed = false
   /** Per-session projection value stores, retained independently of instance arrival (the
    *  title-snapshot precedent, generalized): push frames land here whether or not the Session
@@ -206,6 +209,7 @@ export class SessionManager {
     this.listMutations = null
     this.listInflight = null
     this.engagedSessions.clear()
+    this.engagementGenerations.clear()
     const reads = [...this.projectionInflight.values()]
     for (const { controller } of reads) controller.abort()
     this.projectionInflight.clear()
@@ -271,12 +275,15 @@ export class SessionManager {
 
   private createSession(sessionId: SessionId): Session {
     const address = this.addresses.get(sessionId)
+    const generation = this.engagementGenerations.get(sessionId) ?? Symbol()
+    this.engagementGenerations.set(sessionId, generation)
     return new Session(sessionId, this.remote, {
       ...(address === undefined ? {} : { address }),
       // The sender's local first-send flip mirrors into the list row so the
       // session surfaces (lists filter on blank) before any host frame lands.
       onEngaged: (engaged) => {
-        if (this.disposed || !this.retainedIds(this.summaries).has(engaged.sessionId)) return
+        if (this.disposed || this.engagementGenerations.get(sessionId) !== generation
+          || !this.retainedIds(this.summaries).has(engaged.sessionId)) return
         // An identity already on the ledger needs no second row mutation.
         if (!this.engagedSessions.has(engaged.sessionId)) {
           this.engagedSessions.add(engaged.sessionId)
@@ -321,6 +328,7 @@ export class SessionManager {
       store = new ProjectionValueStore()
       const projections = store
       store.subscribeAny(() => {
+        if (this.projectionStores.get(sessionId) !== projections) return
         // Newer history or control metadata corrects a resident Session's stale list hint.
         if (projections.values().sessionListMetadata?.blank === false) {
           this.sessions.get(sessionId)?.handleBlank(false)
@@ -544,14 +552,19 @@ export class SessionManager {
    * Request permanent deletion of one Session. Only a Host event removes its row.
    * @param sessionId - Session selected by the owner.
    * @param signal - optional cancellation before removal begins.
+   * @param expectedLifecycle - identity captured at confirmation, omitted only for id-only callers.
    * @returns confirmation or the Host refusal, without opening the Session.
    */
-  async delete(sessionId: SessionId, signal?: AbortSignal): Promise<RemoteResult<SessionDeleteValue>> {
+  async delete(
+    sessionId: SessionId, signal?: AbortSignal, expectedLifecycle?: SessionLifecycle,
+  ): Promise<RemoteResult<SessionDeleteValue>> {
     const alreadyCancelled = signal?.aborted
-    const result = await this.remote.session.delete({ sessionId }, signal)
+    const request = expectedLifecycle === undefined ? { sessionId } : { sessionId, expectedLifecycle }
+    const result = await this.remote.session.delete(request, signal)
     // A cancelled carrier can discard even a committed Host reply.
     if (!result.ok && result.error.code === 'gateway/cancelled' && signal?.aborted && !alreadyCancelled) {
-      const message = 'Deletion request cancelled. History may already be gone. Refresh and check the Host log for incomplete cleanup before retrying.'
+      const message = 'Deletion request cancelled. History may already be gone. '
+        + 'Refresh and check the Host log for incomplete cleanup before retrying.'
       return { ok: false, error: new RemoteError(result.error.code, message, {}, { cause: result.error }) }
     }
     if (!result.ok || result.value.deleted) return result
@@ -691,6 +704,9 @@ export class SessionManager {
     const durableSubagent = reason !== 'deleted' && (this.subagentAddress(sessionId) !== undefined
       || this.summaries.some(summary => summary.sessionId === sessionId && summary.origin === 'subagent'))
     if (reason === 'deleted') {
+      this.engagedSessions.delete(sessionId)
+      this.engagementGenerations.delete(sessionId)
+      this.entryCache.delete(sessionId)
       this.addresses.delete(sessionId)
       for (const store of this.projectionStores.values()) store.removeSubagent(sessionId)
     }
@@ -703,6 +719,14 @@ export class SessionManager {
     if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false)
     else this.sessions.get(sessionId)?.handleRemoved(true)
     if (!durableSubagent) this.discardRemovedProjections(sessionId, reason)
+    if (reason === 'deleted') {
+      this.projectionStores.delete(sessionId)
+      const retired = this.sessions.get(sessionId)
+      if (retired !== undefined) {
+        this.sessions.delete(sessionId)
+        void this.startSessionDisposal(retired)
+      }
+    }
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries))
     this.projectionInflight.get(sessionId)?.controller.abort()
     this.projectionInflight.delete(sessionId)
@@ -796,6 +820,7 @@ export class SessionManager {
       const prev = this.entryCache.get(entry.sessionId)
       if (
         prev !== undefined && prev.updatedAt === entry.updatedAt && prev.running === entry.running
+        && prev.lifecycle === entry.lifecycle
         && prev.blank === entry.blank
         && prev.parentSessionId === entry.parentSessionId && prev.cwd === entry.cwd
         && prev.origin === entry.origin && prev.title === entry.title && prev.depth === entry.depth
@@ -839,8 +864,9 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
         ...(mutation.kind === 'upsert' ? {
           agentAvailable: mutation.summary.agentAvailable,
           running: mutation.summary.running,
-          ...(mutation.summary.formatStatus === undefined ? {} : { formatStatus: mutation.summary.formatStatus }),
         } : {}),
+        ...(mutation.kind === 'upsert' && mutation.summary.lifecycle !== undefined ? { lifecycle: mutation.summary.lifecycle } : {}),
+        ...(mutation.kind === 'upsert' && mutation.summary.formatStatus !== undefined ? { formatStatus: mutation.summary.formatStatus } : {}),
         ...(existing.cwd === undefined && mutation.summary.cwd !== undefined ? { cwd: mutation.summary.cwd } : {}),
         ...(existing.parentSessionId === undefined && mutation.summary.parentSessionId !== undefined
           ? { parentSessionId: mutation.summary.parentSessionId } : {}),
@@ -850,7 +876,7 @@ function applyMutation(summaries: readonly SessionSummary[], mutation: SessionLi
       if (filled.cwd === existing.cwd && filled.parentSessionId === existing.parentSessionId
         && filled.origin === existing.origin && filled.blank === existing.blank
         && filled.agentAvailable === existing.agentAvailable && filled.running === existing.running
-        && filled.formatStatus === existing.formatStatus
+        && filled.formatStatus === existing.formatStatus && filled.lifecycle === existing.lifecycle
       ) return [...summaries]
       return summaries.map(summary => summary.sessionId === mutation.summary.sessionId ? filled : summary)
     }

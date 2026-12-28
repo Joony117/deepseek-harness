@@ -36,7 +36,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import {
   type ArchiveSessionInjected, type DirectoryFlowSlotName, type EditProjectDialogInjected, type ForkSessionInjected,
   menuOpenStateFactory, type PinSessionInjected, type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
-  type SessionDeleteConfirmInjected,
+  type SessionBatchTarget, type SessionDeleteConfirmInjected,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
   type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
 } from './contract/slots.ts'
@@ -315,22 +315,25 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   })
   const renameInjected = (): RenameSessionInjected => ({ requestSessionRename })
   const listedSession = (sessionId: SessionId) => {
-    const summary = sessions.list.getSnapshot().byId[sessionId]
+    const catalog = sessions.list.getSnapshot()
+    if (catalog.phase !== 'ready' || catalog.state !== 'idle') return
+    const summary = catalog.byId[sessionId]
     if (!sessionActions.sessionVersions.getSnapshot()?.has(sessionId) || summary === undefined
       || summary.origin === 'subagent' || summary.origin === 'side' || sessions.subagentAddress(sessionId) !== undefined) return
     return summary
   }
   const canDeleteSession = (id: SessionId): boolean => {
     const workspace = workspaces.list.getSnapshot()
+    const row = listedSession(id)
     return workspace.phase === 'ready' && workspace.state === 'idle' && sessions.delete !== undefined
-      && listedSession(id)?.blank === false && ctx.remoteAccess.source('session', id, 'session/delete').getSnapshot()
+      && row?.blank === false && row.lifecycle !== undefined && ctx.remoteAccess.source('session', id, 'session/delete').getSnapshot()
   }
   // Success does not change the list. api-session/removed may arrive before or after this reply.
-  const sessionActions = createSessionActions(async (sessionId) => {
+  const sessionActions = createSessionActions(async (sessionId, expectedLifecycle) => {
     if (sessions.delete === undefined || !canDeleteSession(sessionId)) {
       return { message: ctx.locale.bind(NS)('delete.reason.stale-handle') }
     }
-    const result = await sessions.delete(sessionId)
+    const result = await sessions.delete(sessionId, undefined, expectedLifecycle)
     if (result.ok) return undefined
     const { error } = result
     if (error.code === 'session/delete-unavailable' && error.details.storageCode === undefined) {
@@ -526,12 +529,19 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     })
   })
 
-  const setSessionsArchived = async (sessionIds: readonly SessionId[], archive: boolean): Promise<void> => {
+  const setSessionsArchived = async (targets: readonly SessionBatchTarget[], archive: boolean): Promise<void> => {
     const action = archive ? 'workspace/archiveSession' : 'workspace/unarchiveSession'
     let skipped = 0
     let failed = 0
-    for (const id of new Set(sessionIds)) {
+    const seen = new Set<SessionId>()
+    for (const { sessionId: id, version } of targets) {
+      if (seen.has(id)) continue
+      seen.add(id)
       const snapshot = workspaces.list.getSnapshot()
+      if (sessionVersions.getSnapshot()?.get(id) !== version) {
+        skipped += 1
+        continue
+      }
       if (snapshot.phase !== 'ready' || snapshot.state !== 'idle' || listedSession(id)?.blank !== false
         || !ctx.remoteAccess.source('session', id, action).getSnapshot()) {
         failed += 1
@@ -567,8 +577,8 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
     },
     unarchiveSession: async (sessionId) => { if (!deletingBatch()) await uiWorkspace.unarchiveSession(sessionId) },
-    archiveSessions: ids => sessionActions.runArchive(() => setSessionsArchived(ids, true)),
-    unarchiveSessions: ids => sessionActions.runArchive(() => setSessionsArchived(ids, false)),
+    archiveSessions: targets => sessionActions.runArchive(() => setSessionsArchived(targets, true)),
+    unarchiveSessions: targets => sessionActions.runArchive(() => setSessionsArchived(targets, false)),
     canDelete: sessions.delete !== undefined,
     deleteSessions: sessionActions.deleteSessions,
     dismissDeleteBatch: sessionActions.dismissDeleteBatch,

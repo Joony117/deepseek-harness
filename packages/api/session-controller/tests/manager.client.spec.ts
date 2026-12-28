@@ -252,6 +252,26 @@ describe('SessionManager instances', () => {
     expect(getSession).not.toHaveBeenCalled()
   })
 
+  it('isolates a permanently removed sender and its late acceptance from a blank same-ID replacement', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.handleSessionAdded(summary(S1, { running: true }))
+    const sender = manager.get(S1)
+    const acceptance = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.prompt>>>()
+    remote.session.prompt.mockReturnValueOnce(acceptance.promise)
+    const sending = sender.prompt([{ type: 'text', text: 'late' }], 'queue')
+    manager.handleSessionRemoved(S1, 'deleted')
+    manager.handleSessionAdded(summary(S1, { blank: true }))
+    const replacement = manager.get(S1)
+    expect(replacement).not.toBe(sender)
+    expect(sender.getSnapshot().removed).toBe(true)
+    expect(replacement.getSnapshot().blank).toBe(true)
+    acceptance.resolve(ok({ accepted: true }))
+    await sending
+    expect(manager.getListSnapshot().items[0]?.blank).toBe(true)
+    expect(replacement.getSnapshot().blank).toBe(true)
+  })
+
   it('publishes a late acceptance to the replacement Session with the same id', async ({ mock, remote }) => {
     const manager = makeManager(mock, remote)
     onTestFinished(() => manager.dispose())
@@ -897,7 +917,7 @@ describe('subagent catalogs', () => {
       },
     ])
     expect(mock.log.requests('session/events')).toEqual([])
-    expect(remote.subagents.prompt.mock.calls.map(([request]) => request)).toEqual([
+    expect(mock.log.requests('subagents/prompt')).toEqual([
       {
         requestId: expect.any(String) as unknown as string,
         childSessionId: S2,

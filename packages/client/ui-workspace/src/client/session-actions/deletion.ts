@@ -1,5 +1,6 @@
 /** Workspace-owned confirmation identities and the single in-flight Session batch. */
-import type { SessionListSnapshot, SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionLifecycle } from '@deepseek-ai/dsh-api-session-controller/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
@@ -8,8 +9,6 @@ import type {
   SessionDeleteFailure, SessionVersions, WorkspaceBrowserInjected,
 } from '../contract/slots.ts'
 
-type Catalog = SessionListState & Partial<Pick<SessionListSnapshot, 'state'>>
-
 type SessionActions = Pick<DeleteSessionInjected, 'requestSessionDelete'>
   & Omit<SessionDeleteConfirmInjected, 'hooks'>
   & SessionDeleteConfirmInjected['hooks']
@@ -17,7 +16,7 @@ type SessionActions = Pick<DeleteSessionInjected, 'requestSessionDelete'>
   & {
     sessionVersions: HostObservable<SessionVersions | null>
     sessionBatch: HostObservable<SessionBatch | null>
-    reconcile: (list: Catalog) => void
+    reconcile: (list: SessionListState) => void
     removed: (id: SessionId) => void
     reset: (available: boolean) => void
     dispose: () => void
@@ -29,30 +28,32 @@ type SessionActions = Pick<DeleteSessionInjected, 'requestSessionDelete'>
  * @param remove - Recheck live permissions and dispatch one eligible Session to the Host.
  * @returns Sources and actions for one Workspace plugin lifetime.
  */
-export function createSessionActions(remove: (id: SessionId) => Promise<SessionDeleteFailure | undefined>): SessionActions {
+export function createSessionActions(
+  remove: (id: SessionId, expectedLifecycle: SessionLifecycle) => Promise<SessionDeleteFailure | undefined>,
+): SessionActions {
   const sessionVersions = createSnapshotStore<SessionVersions | null>(null)
   const deleteRequest = createSnapshotStore<SessionDeleteConfirmRequest | null>(null)
   const sessionBatch = createSnapshotStore<SessionBatch | null>(null)
   let serial = 0
-  let previous: Catalog | undefined
+  let previous: SessionListState | undefined
   let versions: SessionVersions = new Map()
   let connected = true
   let disposed = false
   let singlePending = false
 
   const publish = (): void => {
-    const current = !disposed && connected && previous?.phase === 'ready'
-      && (previous.state === undefined || previous.state === 'idle')
+    const current = !disposed && connected && previous?.phase === 'ready' && previous.state === 'idle'
     sessionVersions.set(current ? versions : null)
     const request = deleteRequest.getSnapshot()
     if (request && (!current || versions.get(request.sessionId) !== request.version)) deleteRequest.set(null)
   }
-  const reconcile = (list: Catalog): void => {
+  const reconcile = (list: SessionListState): void => {
     if (list === previous) return
     const next = new Map<SessionId, number>()
     let changed = list.ids.length !== versions.size
     for (const id of list.ids) {
       const sameRevision = previous?.byId[id]?.updatedAt === list.byId[id]?.updatedAt
+        && previous?.byId[id]?.lifecycle === list.byId[id]?.lifecycle
       const version = sameRevision ? versions.get(id) : undefined
       if (version === undefined) changed = true
       next.set(id, version ?? ++serial)
@@ -77,16 +78,19 @@ export function createSessionActions(remove: (id: SessionId) => Promise<SessionD
   }
   const requestSessionDelete = (sessionId: SessionId, displayTitle: string): void => {
     const version = sessionVersions.getSnapshot()?.get(sessionId)
-    if (version === undefined || deleteRequest.getSnapshot() || sessionBatch.getSnapshot() || singlePending) return
-    deleteRequest.set({ sessionId, displayTitle, version })
+    const expectedLifecycle = previous?.byId[sessionId]?.lifecycle
+    if (version === undefined || expectedLifecycle === undefined
+      || deleteRequest.getSnapshot() || sessionBatch.getSnapshot() || singlePending) return
+    deleteRequest.set({ sessionId, displayTitle, version, expectedLifecycle })
   }
   const settleSessionDelete = (request: SessionDeleteConfirmRequest): void => {
     if (deleteRequest.getSnapshot() === request) deleteRequest.set(null)
   }
   const stale: SessionDeleteFailure = { reason: 'stale-handle', message: '' }
   const dispatch = (target: SessionDeleteConfirmRequest) => {
-    if (sessionVersions.getSnapshot()?.get(target.sessionId) !== target.version) return stale
-    return remove(target.sessionId)
+    if (sessionVersions.getSnapshot()?.get(target.sessionId) !== target.version
+      || previous?.byId[target.sessionId]?.lifecycle !== target.expectedLifecycle) return stale
+    return remove(target.sessionId, target.expectedLifecycle)
   }
   const deleteSession = async (request: SessionDeleteConfirmRequest): Promise<SessionDeleteFailure | undefined> => {
     if (singlePending || sessionBatch.getSnapshot() || deleteRequest.getSnapshot() !== request) return stale
@@ -105,7 +109,7 @@ export function createSessionActions(remove: (id: SessionId) => Promise<SessionD
     // A retry can only narrow the outstanding failures. Never dispatch a successful ID twice.
     const outstanding = retry && new Set(retry.targets)
     const seen = new Set<SessionId>()
-    const targets = requested.filter(target => {
+    const targets = requested.filter((target) => {
       if (seen.has(target.sessionId) || (outstanding && !outstanding.has(target))) return false
       seen.add(target.sessionId)
       return true
@@ -116,7 +120,7 @@ export function createSessionActions(remove: (id: SessionId) => Promise<SessionD
     sessionBatch.set(batch)
     const failures = new Map(retry?.failures)
     for (const target of targets) {
-      if (disposed) return
+      if (sessionBatch.getSnapshot() !== batch) return
       try {
         const failure = await dispatch(target)
         if (failure === undefined) failures.delete(target.sessionId)

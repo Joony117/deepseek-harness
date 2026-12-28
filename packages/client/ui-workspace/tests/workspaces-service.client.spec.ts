@@ -98,6 +98,7 @@ function sessionState(
     ids: summaries.map(item => item.id),
     byId: Object.fromEntries(summaries.map(item => [item.id, item])),
     phase,
+    state: 'idle',
     projectionsBySession: {},
   }
 }

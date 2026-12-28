@@ -21,6 +21,8 @@ export interface TitledSessionSummary extends SessionSummary {
 /** One flattened session-list row with lineage depth. */
 export interface SessionListEntry {
   sessionId: SessionId
+  /** Host identity for destructive actions, absent for local placeholders. */
+  lifecycle?: SessionSummary['lifecycle']
   title?: string
   updatedAt: number
   running: boolean

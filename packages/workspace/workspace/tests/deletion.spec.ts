@@ -73,7 +73,7 @@ class FakePersistence {
     return Promise.resolve(entry === undefined ? undefined : this.snapshot(entry))
   }
 
-  capabilities(): { readonly delete: boolean, readonly verifiedDelete: boolean } {
+  capabilities(): { readonly delete: boolean; readonly verifiedDelete: boolean } {
     return { delete: this.deleteSupported, verifiedDelete: this.verifiedDelete }
   }
 
@@ -232,6 +232,16 @@ declare module '@deepseek-ai/dsh-workspace/types' {
 describe('verified single-Session deletion', () => {
   const single = { scope: 'single' } as const
   const root = id('root')
+
+  it.each(['side', 'subagent'] as const)('protects a historical %s child hidden by its ordinary successor', async (origin) => {
+    const persistence = Object.assign(new FakePersistence([header('root', undefined), header('child', undefined)]), {
+      listDeletionHeaders: async () => [header('child', undefined, { parent: 'root', origin })],
+    })
+    const { registry } = await harness({ persistence })
+    await expect(registry.deleteSession(root, single)).rejects.toMatchObject({ code: 'WORKSPACE_SESSION_DELETE_DESCENDANTS' })
+    expect(persistence.stored.has(root)).toBe(true)
+    expect(persistence.reserved.size).toBe(0)
+  })
 
   it('offers the non-following preflight through the registry and repeats it under reservation', async () => {
     const persistence = new FakePersistence([header('root', undefined)])
