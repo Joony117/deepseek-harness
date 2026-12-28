@@ -8,7 +8,7 @@ import { SESSION_SEARCH_RESULT_LIMIT } from '../../types.ts'
 import type { SessionDeleteValue, SessionLifecycle, SessionSearchFrame, SessionSearchStreamRequest } from '../../types.ts'
 import type { SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import {
-  createSnapshotStore, notifySubscribers, type ObservableSnapshot, type SnapshotStore,
+  createSnapshotStore, notifySubscribers, shallowEqual, type ObservableSnapshot, type SnapshotStore,
 } from '@deepseek-ai/dsh-client-store'
 import type { RemoteFailure, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { SessionEventSource } from '../contract/events.ts'
@@ -269,6 +269,8 @@ export class ClientSessions implements ISessions {
   readonly list: SnapshotStore<SessionListState>
   /** The object-layer instance cluster and frame dispatch entry. */
   private readonly manager: SessionManager
+  /** Base rows exclude parent catalog labels, which can change independently of a child entry. */
+  private readonly projectedRows = new WeakMap<SessionListEntry, SessionSummary>()
   private readonly scopes = new Map<SessionId, ScopeRecord>()
   /** Stable per-id sources retained for the Client root lifetime, including across generation replacement. */
   private readonly retainObservers = new Map<SessionId, RetentionObserver>()
@@ -672,20 +674,33 @@ export class ClientSessions implements ISessions {
 
   /** Project the manager's list snapshot into the store (title derivation is display-only). */
   private projectList(): void {
-    const previousById = this.list.getSnapshot().byId
+    const previous = this.list.getSnapshot()
+    const previousById = previous.byId
     const {
       items, phase, state, projectionsBySession,
     } = this.manager.getListSnapshot()
-    const ids: SessionId[] = []
+    const sameOrder = previous.ids.length === items.length && items.every((entry, i) => previous.ids[i] === entry.sessionId)
+    const ids = sameOrder ? previous.ids : items.map(entry => entry.sessionId)
     const byId: Record<SessionId, SessionSummary> = {}
+    const publishRow = (row: SessionSummary): SessionSummary => {
+      const prior = previousById[row.id]
+      const shared = prior !== undefined && shallowEqual(prior, row) ? prior : row
+      byId[row.id] = shared
+      return shared
+    }
     for (const entry of items) {
-      ids.push(entry.sessionId)
-      byId[entry.sessionId] = {
+      const retainedBy = this.retentionSnapshot(entry.sessionId).retainedBy
+      const cached = this.projectedRows.get(entry)
+      if (cached !== undefined && cached.retainedBy === retainedBy) {
+        byId[entry.sessionId] = cached
+        continue
+      }
+      const row = publishRow({
         id: entry.sessionId,
         ...(entry.lifecycle === undefined ? {} : { lifecycle: entry.lifecycle }),
         displayTitle: displayTitleOf(entry.title, entry.cwd, entry.sessionId),
         running: entry.running,
-        retainedBy: this.retentionSnapshot(entry.sessionId).retainedBy,
+        retainedBy,
         blank: entry.blank,
         updatedAt: entry.updatedAt,
         formatStatus: entry.formatStatus,
@@ -696,7 +711,8 @@ export class ClientSessions implements ISessions {
         ...(entry.cwd !== undefined ? { cwd: entry.cwd } : {}),
         ...(entry.parentSessionId !== undefined ? { parentId: entry.parentSessionId } : {}),
         ...(entry.origin !== undefined ? { origin: entry.origin } : {}),
-      }
+      })
+      this.projectedRows.set(entry, row)
     }
     for (const [parentId, projection] of Object.entries(projectionsBySession)) {
       for (const child of projection.values.subagentCatalog ?? []) {
@@ -708,19 +724,19 @@ export class ClientSessions implements ISessions {
         const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : undefined
         const displayTitle = title ?? child.label ?? childId
         if (summary === undefined) {
-          byId[childId] = {
+          publishRow({
             id: childId, displayTitle, parentId: parentId as SessionId,
             origin: 'subagent', running: this.scopes.get(childId)?.session.getSnapshot().running ?? false, blank: false, updatedAt: 0,
             retainedBy: this.retentionSnapshot(childId).retainedBy,
             ...(projectionValues === undefined ? {} : { projectionValues }),
             ...(title === undefined ? {} : { title }),
-          }
+          })
         } else if (summary.displayTitle !== displayTitle || summary.projectionValues !== projectionValues) {
-          byId[childId] = {
+          publishRow({
             ...summary,
             displayTitle,
             ...(projectionValues === undefined ? {} : { projectionValues }),
-          }
+          })
         }
       }
     }
@@ -732,13 +748,13 @@ export class ClientSessions implements ISessions {
       }
       const address = this.manager.subagentAddress(id)
       if (address === undefined) continue
-      const previous = previousById[id]
+      const prior = previousById[id]
       const snapshot = record.session.getSnapshot()
       const projectionValues = this.manager.projectionValues(id)
       const projectedTitle = projectionValues?.title
-      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : previous?.title
-      byId[id] = {
-        ...(previous ?? { id, displayTitle: id, updatedAt: 0 }),
+      const title = typeof projectedTitle === 'string' && projectedTitle !== '' ? projectedTitle : prior?.title
+      publishRow({
+        ...(prior ?? { id, displayTitle: id, updatedAt: 0 }),
         running: snapshot.running,
         retainedBy: record.retention.retainedBy,
         blank: snapshot.blank,
@@ -746,9 +762,9 @@ export class ClientSessions implements ISessions {
         origin: 'subagent',
         ...(projectionValues === undefined ? {} : { projectionValues }),
         ...(title === undefined ? {} : { title, displayTitle: title }),
-      }
+      })
     }
-    this.list.set({ ids, byId, phase, state, projectionsBySession })
+    this.list.set({ ids, byId: shallowEqual(previousById, byId) ? previousById : byId, phase, state, projectionsBySession })
   }
 
   private startScopeDrop(

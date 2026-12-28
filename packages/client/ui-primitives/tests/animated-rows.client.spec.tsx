@@ -46,7 +46,10 @@ afterEach(() => {
   else Object.defineProperty(HTMLElement.prototype, 'animate', originalAnimate)
 })
 
-function rows(keys: readonly string[], options: { ariaMultiselectable?: boolean; ready?: boolean; resetKey?: string; suffix?: string } = {}) {
+function rows(
+  keys: readonly string[],
+  options: { ariaMultiselectable?: boolean; ready?: boolean; resetKey?: string; suffix?: string } = {},
+) {
   return <div style={{ position: 'relative' }}>
     <AnimatedRows
       className="rows"
@@ -189,9 +192,31 @@ describe('AnimatedRows', () => {
     for (const call of animations) expect(call.cancel).toHaveBeenCalled()
   })
 
-  it('animates only rows inside the window when 300 natural-height rows reorder', () => {
-    vi.stubGlobal('innerHeight', 324)
+  it('settles bulk insertions, reorders and removals without measuring and resumes small glides', () => {
+    const view = render(rows(['a', 'b']))
+    const tree = arm()
+    view.rerender(rows(['b']))
+    const leaving = animations.find(call => call.element.textContent === 'a')!
+    expect(leaving.element.isConnected).toBe(true)
+    measure.mockClear()
     const keys = Array.from({ length: 300 }, (_, index) => String(index))
+    view.rerender(rows(keys))
+    expect(leaving.element.isConnected).toBe(false)
+    for (const call of animations) expect(call.cancel).toHaveBeenCalledOnce()
+    animations = []
+    view.rerender(rows([...keys].reverse()))
+    expect(tree.firstElementChild?.textContent).toBe('299')
+    expect(tree.childElementCount).toBe(300)
+    view.rerender(rows(['a', 'b']))
+    expect(measure).not.toHaveBeenCalled()
+    expect(animations).toEqual([])
+    view.rerender(rows(['b', 'a']))
+    expect(animations.map(call => call.options.duration)).toEqual([200, 200])
+  })
+
+  it('animates only rows inside the window when 128 natural-height rows reorder', () => {
+    vi.stubGlobal('innerHeight', 324)
+    const keys = Array.from({ length: 128 }, (_, index) => String(index))
     const view = render(rows(keys))
     const tree = arm()
     naturalHeightRows(tree, 50 - 100 * 34)
@@ -200,7 +225,7 @@ describe('AnimatedRows', () => {
     expect(animations.map(call => call.element.dataset.rowKey))
       .toEqual(['99', '98', '101', '100', '103', '102', '105', '104', '107', '106', '109', '108'])
     expect(animations.every(call => call.options.duration === 200)).toBe(true)
-    expect(tree.querySelectorAll('[data-row-key]')).toHaveLength(300)
+    expect(tree.querySelectorAll('[data-row-key]')).toHaveLength(128)
   })
 
   it('fades entries and exits only inside the window', () => {

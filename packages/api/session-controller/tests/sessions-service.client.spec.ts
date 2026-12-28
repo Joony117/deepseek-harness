@@ -84,6 +84,79 @@ async function feedList(b: Bench, rows: FeedRow[]): Promise<void> {
 }
 
 describe('list store projection', () => {
+  it('shares unchanged catalog rows, retention and ordered ids across manager publications', async ({ bench }) => {
+    const b = bench()
+    const first = sid('first')
+    const second = sid('second')
+    await feedList(b, [{ id: first }, { id: second, projections: {} }])
+    const before = b.svc.list.getSnapshot()
+    const reference = b.svc.retain(second, { source: 'controllerOperation', connection: false })
+    const retained = b.svc.list.getSnapshot()
+    expect(retained.byId[second]).not.toBe(before.byId[second])
+    b.svc.handleControlFrame({
+      type: 'projection', sessionId: first, changes: [{ key: 'title', val: 'Renamed' }], seq: 2,
+    })
+    await Promise.resolve()
+    const renamed = b.svc.list.getSnapshot()
+    expect(renamed.ids).toBe(before.ids)
+    expect(renamed.byId[first]?.displayTitle).toBe('Renamed')
+    expect(before.byId[first]?.displayTitle).toBe(first)
+    expect(renamed.byId[second]).toBe(retained.byId[second])
+    expect(renamed.byId[second]?.retainedBy.controllerOperation).toBe(1)
+    b.svc.handleSessionActivity(first, 10)
+    await Promise.resolve()
+    const active = b.svc.list.getSnapshot()
+    expect(active.ids).toBe(renamed.ids)
+    expect(active.byId[first]?.updatedAt).toBe(10)
+    expect(active.byId[second]).toBe(renamed.byId[second])
+    b.svc.handleControlFrame({
+      type: 'projection', sessionId: sid('unlisted'), changes: [{ key: 'title', val: 'Outside' }], seq: 1,
+    })
+    await Promise.resolve()
+    const projected = b.svc.list.getSnapshot()
+    expect(projected.projectionsBySession[sid('unlisted')]?.values.title).toBe('Outside')
+    expect(projected.byId).toBe(active.byId)
+    expect(projected.ids).toBe(active.ids)
+    reference.release()
+    expect(b.svc.list.getSnapshot().byId[second]?.retainedBy).toEqual({})
+    b.svc.handleSessionRemoved(first, 'deleted')
+    await Promise.resolve()
+    const reduced = b.svc.list.getSnapshot()
+    expect(reduced.ids).toEqual([second])
+    expect(reduced.byId[first]).toBeUndefined()
+    expect(renamed.ids).toEqual([first, second])
+  }, COLD_BOOT_TIMEOUT_MS)
+
+  it('shares child rows without retaining a withdrawn catalog label on a listed child', async ({ bench }) => {
+    const b = bench()
+    const parent = sid('parent')
+    const child = sid('child')
+    const fallback = sid('fallback')
+    await feedList(b, [
+      { id: parent, projections: { subagentCatalog: [
+        { id: child, createdAt: 1, mode: 'one-shot', label: 'Child label' },
+        { id: fallback, createdAt: 2, mode: 'one-shot', label: 'Fallback label' },
+      ] } },
+      { id: child, parentId: parent, origin: 'subagent' },
+    ])
+    const before = b.svc.list.getSnapshot()
+    expect(before.byId[child]?.displayTitle).toBe('Child label')
+    expect(before.byId[fallback]?.displayTitle).toBe('Fallback label')
+    b.svc.handleSessionActivity(parent, 20)
+    await Promise.resolve()
+    const active = b.svc.list.getSnapshot()
+    expect(active.byId[child]).toBe(before.byId[child])
+    expect(active.byId[fallback]).toBe(before.byId[fallback])
+    b.svc.handleControlFrame({
+      type: 'projection', sessionId: parent, changes: [{ key: 'subagentCatalog', val: [] }], seq: 3,
+    })
+    await Promise.resolve()
+    const after = b.svc.list.getSnapshot()
+    expect(after.ids).toBe(before.ids)
+    expect(after.byId[child]?.displayTitle).toBe(child)
+    expect(after.byId[fallback]).toBeUndefined()
+  })
+
   it('reads a live directory before list publication and falls back to the original project on reset', async ({ bench }) => {
     const b = bench()
     const id = sid('s1')

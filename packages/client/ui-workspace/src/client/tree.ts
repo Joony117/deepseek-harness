@@ -546,6 +546,7 @@ interface SidebarIndex {
   readonly list: SessionListState
   readonly text: TextSearchIndex<SessionSummary>
   readonly labelOf: (summary: SessionSummary) => string
+  /** Iteration order is the recency tie-break for equally ranked matches. */
   readonly visible: ReadonlySet<SessionId>
   readonly archived: ReadonlySet<SessionId>
 }
@@ -569,16 +570,19 @@ export function sessionSearchIndex(
   previous?: SidebarIndex,
 ): SidebarIndex {
   const archived = new Set(archivedSessionIds)
-  const current = currentRowSessionId(list)
   const labelOf = workspaceLabels(workspaces)
-  const visible = list.ids.filter((id) => {
+  // Search never includes blank placeholders, even the current one.
+  const members = list.ids.filter((id) => {
     const summary = list.byId[id]
-    return summary !== undefined && !summary.blank && sessionVisible(summary, current, archived, archivedFilter)
+    return summary !== undefined && sessionVisible(summary, undefined, archived, archivedFilter)
   })
-  const sessions = orderByRecency(visible, list.byId).map(id => list.byId[id] as SessionSummary)
+  const sameOrder = previous !== undefined && previous.visible.size === members.length && members.every(id =>
+    previous.visible.has(id) && previous.list.byId[id]?.updatedAt === list.byId[id]?.updatedAt)
+  const visible = sameOrder ? previous.visible : new Set(orderByRecency(members, list.byId))
+  const sessions = Array.from(visible, id => list.byId[id] as SessionSummary)
   const keys = (summary: SessionSummary): SearchKeys => ({ fuzzy: [sessionTitle(summary), labelOf(summary)], substring: [summary.id] })
   const text = previous === undefined ? new TextSearchIndex(sessions, keys) : previous.text.update(sessions, keys)
-  return { list, text, labelOf, visible: new Set(visible), archived }
+  return { list, text, labelOf, visible, archived }
 }
 
 interface MetadataMatches {

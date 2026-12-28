@@ -341,6 +341,21 @@ Omit<ComponentProps<typeof ProjectRowItem>, 'group' | 'onToggle' | 'onCreate'> &
   return <ProjectRowItem {...rest} group={group} onToggle={toggle} onCreate={create} />
 }
 
+function orderSummariesOf(list: SessionListState): SessionListState['byId'] {
+  return list.byId
+}
+
+/** Both recency sorting and manual reconciliation read only presence and update time. */
+function sameRecency(previous: SessionListState['byId'], next: SessionListState['byId']): boolean {
+  if (previous === next) return true
+  const ids = Object.keys(previous) as SessionId[]
+  return ids.length === Object.keys(next).length && ids.every(id => previous[id]?.updatedAt === next[id]?.updatedAt)
+}
+
+function sameMembers(previous: readonly SessionId[], next: readonly SessionId[]): boolean {
+  return previous.length === next.length && previous.every((id, index) => id === next[index])
+}
+
 /** Derive both range order and rendered groups from the same expansion and watermark state. */
 function useGroupedRows({
   active, list, workspaces, ungroupedSessionIds, rowState, workspaceReady, current, revealSessionId,
@@ -1050,6 +1065,8 @@ export function WorkspaceBrowser({
   const shortcutState = useWorkspaceShortcuts(state => state)
   // Ordering remains live while the rail or search replaces the list body.
   const list = useSessions(state => state)
+  const orderSummaries = useSessions(orderSummariesOf, sameRecency)
+  const flatMemberIds = useSessions(sessionMemberIds, sameMembers)
   const storedWorkspaces = useWorkspaces(state => state.items)
   // The resolved name, not `t`, is the memo dependency: the bound seat keeps
   // its identity across a language switch.
@@ -1093,8 +1110,8 @@ export function WorkspaceBrowser({
   const currentBlank = currentRowId !== undefined && list.byId[currentRowId]?.blank === true ? currentRowId : undefined
   const ungroupedMemberIds = useMemo(() => {
     const accounted = new Set(workspaces.flatMap(workspace => workspace.sessionIds))
-    return list.ids.filter(id => list.byId[id] !== undefined && !accounted.has(id))
-  }, [list, workspaces])
+    return list.ids.filter(id => !accounted.has(id))
+  }, [list.ids, workspaces])
   const orderState = useMemo(
     () => ({ pinnedSessionIds, archivedSessionIds }),
     [archivedSessionIds, pinnedSessionIds],
@@ -1103,12 +1120,11 @@ export function WorkspaceBrowser({
     () => ({ ...orderState, archivedFilter }),
     [orderState, archivedFilter],
   )
-  const flatMemberIds = useMemo(() => sessionMemberIds(list), [list])
   const orderedWorkspaces = useMemo(() => workspaces.map((workspace) => {
     const memberIds = workspace.sessionIds
     const baseOrder = orderBy === 'updated'
-      ? orderByRecency(memberIds, list.byId)
-      : reconcileManualOrder(memberIds, sessionOrderByAccount[workspace.workspaceId], list.byId, orderState)
+      ? orderByRecency(memberIds, orderSummaries)
+      : reconcileManualOrder(memberIds, sessionOrderByAccount[workspace.workspaceId], orderSummaries, orderState)
     return {
       ...workspace,
       sessionIds: pinCurrentBlank(
@@ -1116,25 +1132,25 @@ export function WorkspaceBrowser({
         currentBlank !== undefined && memberIds.includes(currentBlank) ? currentBlank : undefined,
       ),
     }
-  }), [currentBlank, list.byId, orderBy, orderState, sessionOrderByAccount, workspaces])
+  }), [currentBlank, orderSummaries, orderBy, orderState, sessionOrderByAccount, workspaces])
   const orderedUngroupedSessionIds = useMemo(() => {
     const baseOrder = orderBy === 'updated'
-      ? orderByRecency(ungroupedMemberIds, list.byId)
-      : reconcileManualOrder(ungroupedMemberIds, sessionOrderByAccount[UNGROUPED_KEY], list.byId, orderState)
+      ? orderByRecency(ungroupedMemberIds, orderSummaries)
+      : reconcileManualOrder(ungroupedMemberIds, sessionOrderByAccount[UNGROUPED_KEY], orderSummaries, orderState)
     return pinCurrentBlank(
       baseOrder,
       currentBlank !== undefined && ungroupedMemberIds.includes(currentBlank) ? currentBlank : undefined,
     )
-  }, [currentBlank, list.byId, orderBy, orderState, sessionOrderByAccount, ungroupedMemberIds])
+  }, [currentBlank, orderSummaries, orderBy, orderState, sessionOrderByAccount, ungroupedMemberIds])
   const orderedFlatSessionIds = useMemo(() => {
     const baseOrder = orderBy === 'updated'
-      ? orderByRecency(flatMemberIds, list.byId)
-      : reconcileManualOrder(flatMemberIds, sessionOrderByAccount[FLAT_SESSION_ORDER_KEY], list.byId, orderState)
+      ? orderByRecency(flatMemberIds, orderSummaries)
+      : reconcileManualOrder(flatMemberIds, sessionOrderByAccount[FLAT_SESSION_ORDER_KEY], orderSummaries, orderState)
     return pinCurrentBlank(
       baseOrder,
       currentBlank !== undefined && flatMemberIds.includes(currentBlank) ? currentBlank : undefined,
     )
-  }, [currentBlank, flatMemberIds, list.byId, orderBy, orderState, sessionOrderByAccount])
+  }, [currentBlank, flatMemberIds, orderSummaries, orderBy, orderState, sessionOrderByAccount])
   const activeSessionOrders = useMemo<Readonly<Record<string, readonly SessionId[]>>>(() => Object.fromEntries([
     ...orderedWorkspaces.map(workspace => [workspace.workspaceId, workspace.sessionIds] as const),
     [UNGROUPED_KEY, orderedUngroupedSessionIds] as const,

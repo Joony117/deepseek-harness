@@ -4,6 +4,8 @@ import css from './AnimatedRows.module.css'
 
 const ROW_FADE_MS = 100
 const ROW_GLIDE_MS = 200
+// Each animated commit reads every row on both sides of the DOM update.
+const MAX_ANIMATED_ROWS = 128
 
 /** Keyed row content, list semantics, and animation readiness. */
 export interface AnimatedRowsProps {
@@ -54,6 +56,7 @@ function intersects(row: DOMRect, viewport: Viewport): boolean {
 
 /**
  * Animates keyed rows only when their rendered membership or order changes.
+ * Lists above 128 rows on either side of a commit settle without measuring.
  * Rows must intersect both the list and the browser window before or after the commit.
  * Motion starts after the first pointer or keyboard input inside the mounted list.
  * The parent supplies a positioned container for the inert exit overlay.
@@ -67,7 +70,8 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
 
   override getSnapshotBeforeUpdate(previous: AnimatedRowsProps): RowSnapshot | null {
     const list = this.list.current
-    if (!this.armed || sameRows(previous, this.props) || previous.resetKey !== this.props.resetKey
+    if (!this.armed || previous.rowKeys.length > MAX_ANIMATED_ROWS || this.props.rowKeys.length > MAX_ANIMATED_ROWS
+      || sameRows(previous, this.props) || previous.resetKey !== this.props.resetKey
       || !previous.ready || !this.props.ready || list === null
       || typeof list.animate !== 'function'
       || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return null

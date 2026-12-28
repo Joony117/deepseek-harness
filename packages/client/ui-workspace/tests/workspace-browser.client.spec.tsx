@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { GlobalStandardProps } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/client/document-portal.tsx'
 import { keyedObservableHook } from '@deepseek-ai/dsh-client-ui-renderer/src/client/bindings.tsx'
@@ -149,9 +149,9 @@ const renderDirectoryFlowOnly: WorkspaceBrowserProps['renderSlot'] = (name: stri
 const SECTION_SCROLLER = { bindScrollerRef: () => {} }
 
 type RemoveSession = Parameters<typeof createSessionActions>[0]
-type BrowserOverrides = Partial<WorkspaceBrowserProps> & { deleteSession?: RemoveSession }
+type BrowserOverrides = Partial<WorkspaceBrowserProps> & { deleteSession?: RemoveSession; catalog?: SnapshotStore<SessionListState> }
 
-function mount({ deleteSession = vi.fn(async () => undefined), ...overrides }: BrowserOverrides = {}) {
+function mount({ deleteSession = vi.fn(async () => undefined), catalog, ...overrides }: BrowserOverrides = {}) {
   const controls = createWorkspaceShortcutControls()
   const request = createSnapshotStore<WorkspaceActionRequest | null>(null)
   const store = createWorkspaceViewStore().create()
@@ -175,7 +175,7 @@ function mount({ deleteSession = vi.fn(async () => undefined), ...overrides }: B
     wide: true,
     collapsed: false,
     expandSidebar: vi.fn(),
-    useSessions: hook(sessionState([])),
+    useSessions: catalog ? bindSnapshotSelector(catalog) : hook(sessionState([])),
     useSessionStatus: hook(noPendingInteraction),
     useSessionRetainInfo: () => undefined,
     usePanelInfo,
@@ -214,7 +214,7 @@ function mount({ deleteSession = vi.fn(async () => undefined), ...overrides }: B
     t,
     ...rest,
   }
-  actions.reconcile(props.useSessions(list => list))
+  actions.reconcile(catalog?.getSnapshot() ?? props.useSessions(list => list))
   const view = render(<WorkspaceBrowser {...props} />)
   return { view, props, actions, store, controls, openDeleteDialog: (workspaceId: WorkspaceId, displayTitle: string) => {
     act(() => { request.set({ action: 'delete', workspaceId, displayTitle }) })
@@ -231,6 +231,36 @@ function rerender(b: ReturnType<typeof mount>, overrides: Partial<WorkspaceBrows
 }
 
 describe('WorkspaceBrowser', () => {
+  it('shares all account orders across projection and title changes while displaying current rows', () => {
+    localStorage.clear()
+    const preferences = createWorkspaceViewStore().create()
+    preferences.actions.setGroupBy('flat')
+    const a = summary('a', 20)
+    const b = summary('b', 10)
+    const list = sessionState([a, b])
+    const catalog = createSnapshotStore(list)
+    const browser = mount({ catalog, useWorkspaces: hook(workspaceState([workspace('alpha', ['a'])])) })
+    const setOrderBy = vi.fn<WorkspaceBrowserProps['actions']['setOrderBy']>()
+    rerender(browser, { actions: { ...browser.props.actions, setOrderBy } })
+    const orders = () => {
+      fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: '手动排序' }))
+      return setOrderBy.mock.lastCall![1]
+    }
+    const initial = orders()
+    expect(initial[FLAT_SESSION_ORDER_KEY]).toEqual(['a', 'b'])
+    expect(initial[UNGROUPED_KEY]).toEqual(['b'])
+    expect(initial.alpha).toEqual(['a'])
+    act(() => { catalog.set({ ...list, projectionsBySession: {} }) })
+    expect(orders()).toBe(initial)
+    const renamed = { ...a, title: 'New title', displayTitle: 'New title' }
+    act(() => { catalog.set({ ...list, byId: { [a.id]: renamed, [b.id]: b } }) })
+    expect(screen.getByText('New title')).toBeTruthy()
+    expect(orders()).toBe(initial)
+    act(() => { catalog.set({ ...list, byId: { [a.id]: renamed, [b.id]: { ...b, updatedAt: 30 } } }) })
+    expect(orders()[FLAT_SESSION_ORDER_KEY]).toEqual(['b', 'a'])
+  })
+
   it.each(['workspace', 'flat', 'ungrouped'] as const)('passes the standard menu factory through the %s list', (mode) => {
     const preferences = createWorkspaceViewStore().create()
     preferences.actions.setGroupBy(mode === 'flat' ? 'flat' : 'workspace')

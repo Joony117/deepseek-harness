@@ -837,18 +837,21 @@ export class WorkspaceRegistry extends Service {
     try {
       signal?.throwIfAborted()
       if (reservation.hasSubagentOrigin) throw new WorkspaceSessionDeleteOriginError(sessionId)
-      let stored: SessionPersistenceSnapshot | undefined
-      try {
-        stored = await persistence.stat(sessionId, options)
-      } catch (cause) {
-        signal?.throwIfAborted()
-        if (!expected?.cold) throw cause
-        throw new HarnessError('The reserved inbox could not be verified.', 'WORKSPACE_SESSION_DELETE_INBOX', { cause })
-      }
-      if (stored?.header.origin === 'subagent') throw new WorkspaceSessionDeleteOriginError(sessionId)
-      if (expected && ((stored?.revision ?? null) !== expected.revision || (stored === undefined && reservation.hasStoredHistory))) {
-        const code = expected.cold ? 'WORKSPACE_SESSION_DELETE_INBOX' : 'WORKSPACE_SESSION_DELETE_STALE'
-        throw new HarnessError('The reserved Session differs from the checked history.', code)
+      // A verified origin and the family scan suffice unless a caller bound the deletion to a revision.
+      if (expected !== undefined || reservation.hasSubagentOrigin === undefined) {
+        let stored: SessionPersistenceSnapshot | undefined
+        try {
+          stored = await persistence.stat(sessionId, options)
+        } catch (cause) {
+          signal?.throwIfAborted()
+          if (!expected?.cold) throw cause
+          throw new HarnessError('The reserved inbox could not be verified.', 'WORKSPACE_SESSION_DELETE_INBOX', { cause })
+        }
+        if (stored?.header.origin === 'subagent') throw new WorkspaceSessionDeleteOriginError(sessionId)
+        if (expected && ((stored?.revision ?? null) !== expected.revision || (stored === undefined && reservation.hasStoredHistory))) {
+          const code = expected.cold ? 'WORKSPACE_SESSION_DELETE_INBOX' : 'WORKSPACE_SESSION_DELETE_STALE'
+          throw new HarnessError('The reserved Session differs from the checked history.', code)
+        }
       }
       await this.checkSingleSessionDeletion(sessionId, signal)
       this.requireDetached(sessionId)

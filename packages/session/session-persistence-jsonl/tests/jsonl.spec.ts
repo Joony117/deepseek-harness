@@ -53,6 +53,7 @@ const listingProbe = vi.hoisted(() => ({
   inFlight: 0,
   maxInFlight: 0,
   paths: [] as string[],
+  revisionReads: 0,
   failures: new Map<string, Error>(),
   beforeRead: undefined as ((path: string) => Promise<void> | void) | undefined,
 }))
@@ -97,7 +98,13 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     stat: (async (...args: Parameters<typeof actual.stat>) => {
-      if (listingProbe.active) return probeListingRead(String(args[0]), () => actual.stat(...args))
+      if (listingProbe.active) {
+        const identity = await probeListingRead(String(args[0]), () => actual.stat(...args))
+        if (!('ctimeNs' in identity)) return identity
+        const { ctimeNs } = identity
+        Object.defineProperty(identity, 'ctimeNs', { get() { listingProbe.revisionReads++; return ctimeNs } })
+        return identity
+      }
       if (String(args[0]) === statFailure.path && statFailure.error !== undefined) throw statFailure.error
       const identity = await actual.stat(...args)
       if (String(args[0]) !== statRace.path || !('mtimeNs' in identity)) return identity
@@ -2956,6 +2963,7 @@ describe('JsonlSessionPersistence listing concurrency', () => {
     listingProbe.inFlight = 0
     listingProbe.maxInFlight = 0
     listingProbe.paths.length = 0
+    listingProbe.revisionReads = 0
     listingProbe.failures.clear()
     listingProbe.beforeRead = undefined
     await listingCtx.fiber.dispose()
@@ -2995,6 +3003,91 @@ describe('JsonlSessionPersistence listing concurrency', () => {
 
     expect(listingProbe.maxInFlight).toBe(2)
     for (const listing of listings) expect(listing.map(s => s.header.id).sort()).toEqual(expected)
+  })
+
+  it('overlaps targeted project probes within the shared bound and checks each Windows parent once', async () => {
+    for (const cwd of ['/a', '/b', '/c', '/d']) await mkdir(projectDir(listingRoot, cwd))
+    await listingCtx.sessionPersistence.list()
+    const projects = await directoriesOf(listingRoot)
+    const id = brandString<SessionId>('missing')
+    const probes = projects.map(project => join(project, id))
+    const entered = Promise.withResolvers<undefined>()
+    const release = Promise.withResolvers<undefined>()
+    let started = 0
+    listingProbe.beforeRead = async (path) => {
+      if (!probes.includes(path)) return
+      if (++started === 2) entered.resolve(undefined)
+      await release.promise
+    }
+    listingProbe.active = true
+    const lookup = listingCtx.sessionPersistence.stat(id)
+    try {
+      await entered.promise
+      expect(started).toBe(2)
+    } finally {
+      release.resolve(undefined)
+    }
+    expect(await lookup).toBeUndefined()
+    expect(listingProbe.maxInFlight).toBe(2)
+    expect(listingProbe.paths.filter(path => probes.includes(path)).sort()).toEqual(probes.sort())
+    const parents = listingProbe.paths.filter(path => projects.includes(path))
+    expect(parents.sort()).toEqual(process.platform === 'win32' ? projects.sort() : [])
+  })
+
+  it('reports the first project fault even when a later targeted probe fails first', async () => {
+    for (const cwd of ['/a', '/b']) await mkdir(projectDir(listingRoot, cwd))
+    await listingCtx.sessionPersistence.list()
+    const [first, second] = await directoriesOf(listingRoot) as [string, string]
+    const id = brandString<SessionId>('order')
+    const earlier = Object.assign(new Error('first project denied'), { code: 'EACCES' })
+    const later = Object.assign(new Error('second project denied'), { code: 'EACCES' })
+    const secondFailed = Promise.withResolvers<undefined>()
+    listingProbe.beforeRead = async (path) => {
+      if (path === join(first, id)) {
+        await secondFailed.promise
+        throw earlier
+      }
+      if (path === join(second, id)) {
+        secondFailed.resolve(undefined)
+        throw later
+      }
+    }
+    listingProbe.active = true
+    await expect(listingCtx.sessionPersistence.stat(id)).rejects.toBe(earlier)
+    expect(listingProbe.inFlight).toBe(0)
+  })
+
+  it('rejects duplicate targeted matches across projects after checking every project for faults', async () => {
+    const id = brandString<SessionId>('duplicate')
+    for (const cwd of ['/a', '/b', '/c']) {
+      await mkdir(sessionDir(listingRoot, cwd, id), { recursive: true })
+      await writeFile(logPath(listingRoot, cwd, id, 'none'), '')
+    }
+    await listingCtx.sessionPersistence.list()
+    const projects = await directoriesOf(listingRoot)
+    const last = join(projects.at(-1)!, id)
+    const failure = Object.assign(new Error('last project denied'), { code: 'EACCES' })
+    listingProbe.active = true
+    listingProbe.failures.set(last, failure)
+    await expect(listingCtx.sessionPersistence.stat(id)).rejects.toBe(failure)
+    listingProbe.failures.clear()
+    await expect(listingCtx.sessionPersistence.stat(id)).rejects.toThrow(/duplicate JSONL session id/)
+  })
+
+  it('derives each current file revision once and publishes that token through the listing', async () => {
+    await seed('/work-a', ['current-a', 'current-b'])
+    const persistence = listingCtx.sessionPersistence
+    const { signal } = new AbortController()
+    const tracked = persistence.trackListRevisions!(signal)
+    listingProbe.active = true
+    const rows = await persistence.list({ signal })
+    listingProbe.active = false
+    expect(rows).toHaveLength(2)
+    expect(listingProbe.revisionReads).toBe(rows.length)
+    for (const { header, revision } of rows) {
+      expect(revision).toBe((await persistence.stat(header.id))?.revision)
+      expect(tracked.get(header.id)).toBe(revision)
+    }
   })
 
   it('reads the root, each project, and each Session directory once in a cold listing', async () => {

@@ -275,6 +275,42 @@ describe('verified single-Session deletion', () => {
     expect(events).toEqual([])
   })
 
+  it('uses verified origins and the family scan without a pre-removal revision read', async () => {
+    const historical = header('root', undefined)
+    const persistence = Object.assign(new FakePersistence([historical]), {
+      listDeletionHeaders: vi.fn(async () => [historical]),
+    })
+    const { registry, events } = await harness({ persistence })
+    const reserve = persistence.reserveDeletion.bind(persistence)
+    vi.spyOn(persistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => ({
+      ...await reserve(target, options), hasSubagentOrigin: false, hasStoredHistory: true,
+    }))
+    const stat = vi.spyOn(persistence, 'stat').mockImplementation(async (target) => {
+      expect(persistence.stored.has(target)).toBe(false)
+      return undefined
+    })
+    await expect(registry.deleteSession(root, single)).resolves.toEqual([root])
+    expect(persistence.listDeletionHeaders).toHaveBeenCalledOnce()
+    expect(stat).toHaveBeenCalledTimes(2)
+    expect(events).toEqual(['activity:root', 'deleted:root'])
+  })
+
+  it.each([true, false])('checks an expected revision under verified ownership (cold %s)', async (cold) => {
+    const persistence = new FakePersistence([header('root', undefined)])
+    const { registry, events } = await harness({ persistence })
+    const reserve = persistence.reserveDeletion.bind(persistence)
+    vi.spyOn(persistence, 'reserveDeletion').mockImplementationOnce(async (target, options) => ({
+      ...await reserve(target, options), hasSubagentOrigin: false, hasStoredHistory: true,
+    }))
+    const revision = brandString<SessionPersistenceRevision>('before')
+    await expect(registry.deleteSession(root, { ...single, expected: { revision, cold } })).rejects.toMatchObject({
+      code: cold ? 'WORKSPACE_SESSION_DELETE_INBOX' : 'WORKSPACE_SESSION_DELETE_STALE',
+    })
+    expect(persistence.reserved.size).toBe(0)
+    expect(persistence.stored.has(root)).toBe(true)
+    expect(events).toEqual([])
+  })
+
   it('reserves only the selected history, keeps ordinary forks and reconciles before announcing', async () => {
     const dir = await makeDir('single')
     const persistence = new FakePersistence([header('root', dir), header('fork', dir, { parent: 'root' })])

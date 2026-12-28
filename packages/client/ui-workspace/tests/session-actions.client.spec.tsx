@@ -458,6 +458,34 @@ describe('delete action', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
+  it('shares versions across display changes and rechecks availability without reading stable rows', () => {
+    const actions = createSessionActions(async () => undefined)
+    const two = { ...one, id: sid('two') }
+    const read = vi.fn(() => one)
+    const list = { ...sessions, ids: [one.id, two.id], byId: { get [one.id]() { return read() }, [two.id]: two } }
+    actions.reconcile(list)
+    const versions = actions.sessionVersions.getSnapshot()!
+    read.mockClear()
+    actions.reconcile({ ...list, projectionsBySession: {} })
+    actions.reconcile({ ...list, state: 'loading' })
+    expect(actions.sessionVersions.getSnapshot()).toBeNull()
+    actions.reconcile(list)
+    expect(read).not.toHaveBeenCalled()
+    expect(actions.sessionVersions.getSnapshot()).toBe(versions)
+    const renamed = { ...one, displayTitle: 'New name' }
+    actions.reconcile({ ...list, byId: { [one.id]: renamed, [two.id]: two } })
+    expect(actions.sessionVersions.getSnapshot()).toBe(versions)
+    const replacement = { ...renamed, lifecycle: 'replacement' as SessionLifecycle }
+    const replaced = { ...list, byId: { [one.id]: replacement, [two.id]: two } }
+    actions.reconcile(replaced)
+    const changed = actions.sessionVersions.getSnapshot()!
+    expect(changed.get(one.id)).not.toBe(versions.get(one.id))
+    expect(changed.get(two.id)).toBe(versions.get(two.id))
+    actions.removed(one.id)
+    actions.reconcile({ ...replaced })
+    expect(actions.sessionVersions.getSnapshot()!.get(one.id)).toBeGreaterThan(changed.get(one.id)!)
+  })
+
   it.each(['separate lists', 'coalesced events', 'changed revision', 'new connection'])(
     'requires fresh confirmation when the same ID and name return through %s', async (change) => {
       const remove = vi.fn(async () => undefined)

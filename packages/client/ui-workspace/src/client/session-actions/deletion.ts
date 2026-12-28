@@ -49,17 +49,21 @@ export function createSessionActions(
   }
   const reconcile = (list: SessionListState): void => {
     if (list === previous) return
-    const next = new Map<SessionId, number>()
-    let changed = list.ids.length !== versions.size
-    for (const id of list.ids) {
-      const sameRevision = previous?.byId[id]?.updatedAt === list.byId[id]?.updatedAt
-        && previous?.byId[id]?.lifecycle === list.byId[id]?.lifecycle
-      const version = sameRevision ? versions.get(id) : undefined
-      if (version === undefined) changed = true
-      next.set(id, version ?? ++serial)
+    // A removal can invalidate a version before the batched list publication arrives.
+    if (list.ids !== previous?.ids || list.byId !== previous.byId || list.ids.length !== versions.size) {
+      const existingVersion = (id: SessionId): number | undefined => {
+        const before = previous?.byId[id]
+        const row = list.byId[id]
+        if (row !== before && (row?.updatedAt !== before?.updatedAt || row?.lifecycle !== before?.lifecycle)) return undefined
+        return versions.get(id)
+      }
+      if (list.ids.length !== versions.size || list.ids.some(id => existingVersion(id) === undefined)) {
+        const next = new Map<SessionId, number>()
+        for (const id of list.ids) next.set(id, existingVersion(id) ?? ++serial)
+        versions = next
+      }
     }
     previous = list
-    if (changed) versions = next
     publish()
   }
   // The list owner batches structural changes. Remove and re-add can produce just one projection.

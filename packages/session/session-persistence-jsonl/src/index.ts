@@ -125,9 +125,9 @@ export interface Config {
   /** Physical encoding; defaults to checksummed Zstandard frames. */
   compression?: JsonlCompression
   /**
-   * Maximum directory, header, and stat reads in flight across all concurrent
-   * listings of this backend (`list()`, the root encoding check, and historical
-   * fingerprints). Defaults to 3.
+   * Maximum concurrent listing reads and targeted project probes, shared
+   * across this backend, including encoding checks and historical fingerprints.
+   * Defaults to 3.
    */
   listConcurrency?: number
 }
@@ -221,6 +221,14 @@ interface ListedHeader {
   readonly revision: PersistenceRevision
   /** `undefined` when the log is unreadable as a listed Session. */
   readonly metadata: GenerationHeader | undefined
+}
+
+/** The file revision used to validate this listing's header cache entry. */
+interface ListedArtifact extends GenerationHeader {
+  readonly path: string
+  readonly sourceVersion: number
+  readonly identity: JsonlPhysicalIdentity
+  readonly revision: PersistenceRevision
 }
 
 /** One backend-owned historical preparation shared by its current callers. */
@@ -365,8 +373,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
   private root: string
   private compression: JsonlCompression
   /**
-   * Bounds directory, header, and stat I/O across every concurrent listing of
-   * this backend (`list()`, the root encoding check, historical fingerprints).
+   * Bounds listing I/O and targeted project probes on this backend.
    * Queued tasks of a cancelled listing run and reject at their signal check.
    */
   private readonly listLimit: LimitFunction
@@ -758,16 +765,15 @@ export class JsonlSessionPersistence extends SessionPersistence {
     const corpusRevision = artifacts.some(artifact => artifact.sourceVersion < SESSION_FORMAT_VERSION)
       ? corpusDigest(revisions) : undefined
     for (const artifact of artifacts) {
-      const { identity } = artifact
       listed.add(artifact.header.id)
       snapshots.push({
         // Detached from the header the listing cache retains.
         header: { ...artifact.header },
         formatStatus: artifact.formatStatus,
         revision: artifact.sourceVersion < SESSION_FORMAT_VERSION
-          ? brandString<PersistenceRevision>(`${fileRevision(identity)}:${corpusRevision}`)
-          : fileRevision(identity),
-        sizeBytes: Number(identity.size),
+          ? brandString<PersistenceRevision>(`${artifact.revision}:${corpusRevision}`)
+          : artifact.revision,
+        sizeBytes: Number(artifact.identity.size),
         location: { kind: 'jsonl', path: artifact.path },
       })
     }
@@ -1626,11 +1632,11 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * Read every listed Session's generation header with one stat per generation.
    * @param signal - optional cancellation.
    * @param forDeletion - require regular files before looking up or reading selected headers.
-   * @returns the readable artifacts, and the revision of every generation
-   *   (`missing` when it vanished) for {@link corpusDigest}.
+   * @returns the readable artifacts and, for historical listings, the revision
+   *   of every selected generation (`missing` when it vanished) for {@link corpusDigest}.
    */
   private async listArtifacts(signal?: AbortSignal, forDeletion = false): Promise<{
-    artifacts: Array<GenerationHeader & { path: string; sourceVersion: number; identity: JsonlPhysicalIdentity }>
+    artifacts: ListedArtifact[]
     revisions: Array<readonly [string, string]>
   }> {
     signal?.throwIfAborted()
@@ -1647,7 +1653,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
       } catch (error: unknown) {
         signal?.throwIfAborted()
         if (!isENOENT(error)) throw error
-        return { selected, revision: 'missing', identity: undefined, metadata: undefined }
+        return { selected, revision: 'missing' as const, identity: undefined, metadata: undefined }
       }
       signal?.throwIfAborted()
       const revision = fileRevision(identity)
@@ -1658,19 +1664,20 @@ export class JsonlSessionPersistence extends SessionPersistence {
       listed.set(selected.sourcePath, { revision, metadata })
       return { selected, revision, identity, metadata }
     })
-    const artifacts: Array<GenerationHeader & { path: string; sourceVersion: number; identity: JsonlPhysicalIdentity }> = []
+    const artifacts: ListedArtifact[] = []
+    const historical = generations.some(selected => selected.sourceVersion < SESSION_FORMAT_VERSION)
     const revisions: Array<readonly [string, string]> = []
     const ids = new Set<SessionId>()
     for (const outcome of headers) {
       if (outcome.status === 'rejected') throw outcome.reason
       const { selected, revision, identity, metadata } = outcome.value
-      revisions.push([selected.sourcePath, revision])
+      if (historical) revisions.push([selected.sourcePath, revision])
       if (identity === undefined || metadata === undefined) continue
       if (ids.has(metadata.header.id)) {
         throw new Error(`duplicate JSONL session id "${metadata.header.id}" appears in multiple project directories`)
       }
       ids.add(metadata.header.id)
-      artifacts.push({ ...metadata, path: selected.sourcePath, sourceVersion: selected.sourceVersion, identity })
+      artifacts.push({ ...metadata, path: selected.sourcePath, sourceVersion: selected.sourceVersion, identity, revision })
     }
     signal?.throwIfAborted()
     this.listedHeaders = listed
@@ -2097,15 +2104,13 @@ export class JsonlSessionPersistence extends SessionPersistence {
 
   /** Find the unique authoritative generation for an id across project directories. */
   private async findLog(id: SessionId, signal?: AbortSignal): Promise<ResolvedJsonlGeneration | undefined> {
-    const matches: ResolvedJsonlGeneration[] = []
-    for (const project of await this.listProjectDirs(signal)) {
-      signal?.throwIfAborted()
+    const projects = await this.listLimit(() => this.listProjectDirs(signal))
+    const probes = await settleLimited(this.listLimit, projects, async (project) => {
       await this.rejectLegacyFlatArtifact(project, id, signal)
-      signal?.throwIfAborted()
-      const dir = join(project, encodeSegment(id))
-      const selected = await this.resolveGenerationInDirectory(dir, signal)
-      if (selected !== undefined) matches.push(selected)
-    }
+      return this.resolveGenerationInDirectory(join(project, encodeSegment(id)), signal)
+    })
+    // Every project fault takes precedence over duplicate detection, in traversal order.
+    const matches = settledValues(probes).filter(selected => selected !== undefined)
     if (matches.length > 1) {
       throw new Error(`duplicate JSONL session id "${id}" appears in multiple project directories`)
     }
@@ -2285,7 +2290,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
     const encoded = encodeSegment(id)
     for (const compression of ['zstd', 'none'] as const) {
       const path = join(project, encoded + logSuffix(compression))
-      const artifactExists = await this.exists(path)
+      // Both suffixes share a parent. Check it on the first miss, before the second open.
+      const artifactExists = await this.exists(path, compression === 'zstd')
       signal?.throwIfAborted()
       if (artifactExists) throw this.legacyLayout(path)
     }
@@ -2327,7 +2333,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
     )
   }
 
-  private async exists(path: string): Promise<boolean> {
+  private async exists(path: string, checkParent = true): Promise<boolean> {
     try {
       const handle = await open(path, 'r')
       await handle.close()
@@ -2342,7 +2348,7 @@ export class JsonlSessionPersistence extends SessionPersistence {
         // directory a storage fault. POSIX open already reported ENOTDIR before
         // this point, where the extra stat would only cost a syscall per probe.
         /* v8 ignore next -- native Windows coverage exercises this platform dispatch; POSIX reports ENOTDIR from open */
-        if (process.platform === 'win32') await this.assertLogParentAllowsAbsence(path)
+        if (process.platform === 'win32' && checkParent) await this.assertLogParentAllowsAbsence(path)
         return false
       }
       /* v8 ignore next -- Windows repairs ENOTDIR from ENOENT above; POSIX covers direct ENOTDIR. */

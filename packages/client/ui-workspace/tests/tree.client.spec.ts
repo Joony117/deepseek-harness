@@ -769,6 +769,21 @@ describe('deriveSearchResults branch marks', () => {
 })
 
 describe('deriveSearchResults', () => {
+  it('keeps search order across title changes and invalidates it on activity or membership changes', () => {
+    const first = summary('first', 1)
+    const second = summary('second', 2)
+    const previous = sessionSearchIndex(list(first, second), [], noArchive, 'default')
+    const renamed = { ...first, title: 'Minutes' }
+    const updated = sessionSearchIndex(list(renamed, second), [], noArchive, 'default', previous)
+    expect(updated.visible).toBe(previous.visible)
+    expect([...updated.visible]).toEqual([second.id, first.id])
+    expect(updated.text.search('minutes')).toEqual([renamed])
+    const active = sessionSearchIndex(list({ ...renamed, updatedAt: 3 }, second), [], noArchive, 'default', updated)
+    expect([...active.visible]).toEqual([first.id, second.id])
+    const replaced = sessionSearchIndex(list(summary('third', 3), second), [], noArchive, 'default', active)
+    expect([...replaced.visible]).toEqual(['third', second.id])
+  })
+
   it('updates the previous index to the same results as a fresh one', () => {
     const first = { ...summary('first', 1), title: 'Weekly sync notes' }
     const second = { ...summary('second', 2), title: 'Sync dashboard' }
