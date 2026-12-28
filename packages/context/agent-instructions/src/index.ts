@@ -130,7 +130,11 @@ function buildSnapshotRequest(
   const effective = visibleInstructionChanges(agent, authorityMessages)
   const projectPath = displayPathFunctions(cwd)
   const extraDirectories = new Set<string>()
+  const admitted = prepared?.nested?.admitted
+  const scopeKey = (scope: string): string => projectPath.sep === '\\' ? scope.toLowerCase() : scope
+  const active = admitted?.size ? new Set<string>() : undefined
   const addScopeDir = (scope: string): void => {
+    active?.add(scopeKey(scope))
     const { directory } = decodeScopeKey(scope)
     if (!inUserGlobalChain(directory)) extraDirectories.add(directory.split(nodePath.sep).join(projectPath.sep))
   }
@@ -145,6 +149,15 @@ function buildSnapshotRequest(
     prepared?.identity,
     resolved,
   )
+  const suppressedPaths: string[] = []
+  if (relativeRoot !== undefined && admitted !== undefined && active !== undefined) {
+    // Admission records only non-baseline scopes in this checkout. Root changes invalidate the hint on the host.
+    for (const scope of admitted) {
+      if (active.has(scopeKey(scope))) continue
+      const { directory, candidateName } = decodeScopeKey(scope)
+      if (!inUserGlobalChain(directory)) suppressedPaths.push(projectPath.join(...directory.split(nodePath.sep), candidateName))
+    }
+  }
   const expectedVersions: Record<string, string> = {}
   if (relativeRoot !== undefined && versions !== undefined) {
     const reusable = touchedPaths.length === 0 && pending.length > 0
@@ -169,6 +182,7 @@ function buildSnapshotRequest(
     localInstructionFileCandidates: resolved.localInstructionFileCandidates,
     extraDirectories: [...extraDirectories],
     touchedPaths,
+    ...suppressedPaths.length > 0 ? { suppressedPaths } : {},
     expectedVersions,
     ...relativeRoot === undefined ? {} : { expectedRelativeRoot: relativeRoot },
     maxSourceBytes: resolved.maxSourceBytes,
@@ -229,12 +243,13 @@ export function apply(ctx: Context, config: Config): void {
   const projectionTails = new WeakMap<Agent, Promise<void>>()
   // Execution ancestry and the enclosing durable step are the two commit
   // boundaries before an asynchronous projection may mutate the agent inbox.
-  const stepTouches = new WeakMap<Session, ProjectionTouch[]>()
+  type CheckoutTouches = { agent: Agent; host: ToolHostTarget | undefined; paths: Map<string, ProjectionTouch> }
+  const stepTouches = new WeakMap<Session, CheckoutTouches[]>()
 
   /** Whether a touch was made in the checkout that `host` selects. */
   const inCheckout = (
     touch: ProjectionTouch,
-    host: { readonly id: string; readonly cwd: string } | undefined,
+    host: { readonly id: string; readonly cwd?: string } | undefined,
   ): boolean => touch.host?.id === host?.id && sameDirectory(touch.host?.cwd, host?.cwd)
 
   const compose = async (
@@ -499,10 +514,9 @@ export function apply(ctx: Context, config: Config): void {
     syncInbox(agent, claimed, desired)
   }
 
-  const queueProjection = (touch: ProjectionTouch): void => {
-    const { agent } = touch
+  const queueProjection = (agent: Agent, touches: readonly ProjectionTouch[]): void => {
     const previous = projectionTails.get(agent) ?? Promise.resolve()
-    const current = previous.then(() => composeAndSync(agent, projectionLifecycle.signal, [], [touch]))
+    const current = previous.then(() => composeAndSync(agent, projectionLifecycle.signal, [], touches))
       .catch((error: unknown) => {
         if (!projectionLifecycle.signal.aborted) ctx.logger.warn('workspace instruction refresh failed: %o', error)
       })
@@ -525,14 +539,20 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   const projectTouch = (touch: ProjectionTouch): void => {
-    const session = touch.agent.session
+    const { agent, host } = touch
+    const session = agent.session
     if (!stepIsOpen(session)) {
-      queueProjection(touch)
+      queueProjection(agent, [touch])
       return
     }
-    const pending = stepTouches.get(session)
-    if (pending === undefined) stepTouches.set(session, [touch])
-    else pending.push(touch)
+    const pending = stepTouches.get(session) ?? []
+    let batch = pending.find(group => group.agent === agent && inCheckout(touch, group.host))
+    if (batch === undefined) {
+      batch = { agent, host, paths: new Map() }
+      pending.push(batch)
+      stepTouches.set(session, pending)
+    }
+    batch.paths.set(touch.path, touch)
   }
 
   ctx.on('session/event', (session, event) => {
@@ -550,7 +570,7 @@ export function apply(ctx: Context, config: Config): void {
     const pending = stepTouches.get(session)
     if (pending === undefined) return
     stepTouches.delete(session)
-    for (const touch of pending) queueProjection(touch)
+    for (const batch of pending) queueProjection(batch.agent, [...batch.paths.values()])
   })
 
   ctx.on('agent/retry-context', async ({ agent, signal }, next) => {

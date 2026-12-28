@@ -1,15 +1,17 @@
 /** Admission of profile composition rows before the Loader imports any plugin code. */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { parseEntryYaml, type PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import * as include from '@deepseek-ai/cordis-plugin-include'
 import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   PROFILE_COMPATIBILITY_FILENAME, PluginPackages, boot, createRuntimeResolution, getDshRuntimeVersion,
-  loadProfileDirectory, prepareProfileEntries, prepareProfilePatches, recomposeProfile, type ProfileContext,
+  loadProfileDirectory, prepareProfileEntries, prepareProfilePatches, readProfilePatches, recomposeProfile, type ProfileContext,
 } from '../src/index.ts'
 
 const runtime = getDshRuntimeVersion()
@@ -78,6 +80,26 @@ export function apply() { record('apply:${name}') }
 }
 
 const insert = (...names: string[]) => [{ insert: names.map((name, index) => ({ id: `row-${String(index)}`, name })) }]
+
+function countManifestReads() {
+  const read = vi.spyOn(fs, 'readFileSync')
+  syncBuiltinESMExports()
+  onTestFinished(() => {
+    read.mockRestore()
+    syncBuiltinESMExports()
+  })
+  return (manifest: string): number => read.mock.calls.filter(([file]) => file === manifest).length
+}
+
+it('reads one runtime version and one denied manifest for repeated rows during boot', async () => {
+  const f = fixture()
+  f.plugin('denied-plugin', { peer: '^9.0.0' })
+  const reads = countManifestReads()
+  expect(await f.run(insert('denied-plugin', 'denied-plugin'), true)).toEqual([])
+  expect(reads(join(f.dir, 'node_modules', 'denied-plugin', 'package.json'))).toBe(1)
+  expect(reads(fileURLToPath(new URL('../package.json', import.meta.url)))).toBe(1)
+  expect(f.warnings.filter(message => message.includes('disabling profile plugin'))).toHaveLength(2)
+})
 
 it('blocks an incompatible plugin before its module is imported while a compatible sibling loads', async () => {
   const f = fixture()
@@ -221,6 +243,81 @@ describe('manifest resolution', () => {
     ctx.provide('profileContext', f.profile)
     return ctx
   }
+
+  it.each([false, true])('reads a plugin once per preflight and sees edits with package service %s', async (service) => {
+    const f = fixture()
+    const ctx = context(f)
+    if (service) await ctx.plugin(PluginPackages)
+    f.plugin('shared')
+    const dir = join(f.dir, 'node_modules', 'shared')
+    const manifest = join(dir, 'package.json')
+    const inner = join(f.dir, 'inner')
+    const other = join(inner, 'node_modules', 'shared')
+    mkdirSync(other, { recursive: true })
+    writeFileSync(join(other, 'package.json'), JSON.stringify({
+      name: 'shared', version: '2.0.0', engines: { dsh: '999.0.0' },
+    }))
+    const list = join(inner, 'plugins.yml')
+    writeFileSync(list, '- id: inner\n  name: shared\n')
+    const rows = [
+      { id: 'first', name: 'shared' },
+      { id: 'subpath', name: 'shared/feature' },
+      { id: 'file', name: pathToFileURL(join(dir, 'index.mjs')).href },
+      { id: 'include', name: 'cordis:include', config: { path: list } },
+    ]
+    const reads = countManifestReads()
+    const check = (): boolean[] => prepareProfileEntries(ctx, rows, pathToFileURL(f.dir).href + '/')
+      .map(row => row.disabled === true)
+    expect(check()).toEqual([false, false, false, true])
+    expect(reads(manifest)).toBe(1)
+    f.plugin('shared', { peer: '^9.0.0' })
+    expect(check()).toEqual([true, true, true, true])
+    expect(reads(manifest)).toBe(2)
+    writeFileSync(manifest, '{')
+    expect(check()).toEqual([true, true, true, true])
+    // One failed parse for each of the three references, with no cached failure.
+    expect(reads(manifest)).toBe(5)
+  })
+
+  it('composes the profile once with telemetry last and reports skipped patches in order at preflight', () => {
+    const f = fixture()
+    const ctx = context(f)
+    const apply = vi.spyOn(include, 'applyEntryPatches')
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    onTestFinished(() => {
+      apply.mockRestore()
+      warn.mockRestore()
+    })
+    const profile = {
+      name: 'test', dir: f.dir, patchPath: f.profile.patchPath, layers: [], skippedBundles: [],
+      patches: [
+        { id: 'missing', disabled: true },
+        { insert: [
+          { id: 'product-analytics', name: 'cordis:product' },
+          { id: 'session-telemetry-otel', name: 'cordis:session' },
+          { id: 'group', name: 'cordis:group', group: true, config: [] },
+        ] },
+        { id: 'group', insert: [{ id: 'desktop-product-telemetry', name: 'cordis:child' }] },
+        { id: 'product-analytics', name: 'mismatch', disabled: true },
+        { id: 'session-telemetry-otel', disabled: false },
+      ],
+    }
+    const patches = readProfilePatches('test', { ...f.profile, telemetryDisabledEnv: '1' }, profile)
+    expect(patches.slice(-2)).toEqual([
+      { id: 'session-telemetry-otel', disabled: true }, { id: 'product-analytics', disabled: true },
+    ])
+    expect(warn).not.toHaveBeenCalled()
+    const prepared = prepareProfilePatches(ctx, patches, pathToFileURL(f.dir).href + '/')
+    expect(prepared[0]?.insert).toMatchObject([
+      { id: 'product-analytics', disabled: true }, { id: 'session-telemetry-otel', disabled: true },
+      { id: 'group', config: [{ id: 'desktop-product-telemetry', name: 'cordis:child' }] },
+    ])
+    expect(warn.mock.calls.map(([message]) => String(message))).toEqual([
+      'patch: entry "missing" not found',
+      'patch: name mismatch for "product-analytics" (expected "cordis:product", got "mismatch"), skipping',
+    ])
+    expect(apply).toHaveBeenCalledTimes(1)
+  })
 
   it('leaves rows with no resolvable manifest to the Loader', () => {
     const f = fixture()

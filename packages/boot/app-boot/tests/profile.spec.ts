@@ -4,11 +4,11 @@
  * empty-root composition, and runtime package resolution.
  */
 
-import {
+import fs, {
   existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { createRequire } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -75,6 +75,44 @@ function stageInstallation(
   writeFileSync(join(appDir, 'index.js'), `export const packageName = ${JSON.stringify(appName)}\n`)
   return join(appDir, 'package.json')
 }
+
+it('reads each canonical manifest once per resolution and reloads the next generation from disk', async () => {
+  const home = tmp()
+  const installAnchor = stageInstallation({
+    base: { patch: '- insert:\n  - id: row\n    name: shared\n', deps: { shared: '*', alias: '*', linked: '*' } },
+    shared: {},
+  })
+  const modules = join(dirname(installAnchor), 'node_modules')
+  symlinkSync(join(modules, 'shared'), join(modules, 'alias'), process.platform === 'win32' ? 'junction' : 'dir')
+  const linked = join(modules, 'linked')
+  mkdirSync(linked)
+  symlinkSync(join(modules, 'shared', 'package.json'), join(linked, 'package.json'), 'file')
+  const dir = resolveProfileDir('test', home)
+  initProfile(dir, ['base', 'base'])
+  const read = vi.spyOn(fs, 'readFileSync')
+  syncBuiltinESMExports()
+  onTestFinished(() => {
+    read.mockRestore()
+    syncBuiltinESMExports()
+  })
+  const reads = (directory: string): number =>
+    read.mock.calls.filter(([file]) => file === join(directory, 'package.json')).length
+  const profile = loadProfile('test', 'test', installAnchor, home)
+  const bundle = join(modules, 'base')
+  const shared = join(modules, 'shared')
+  expect(profile.layers).toHaveLength(2)
+  expect([reads(dir), reads(bundle)]).toEqual([1, 1])
+  read.mockClear()
+  const first = await createRuntimeResolution({ installAnchor, profile, home })
+  expect([reads(dir), reads(bundle), reads(shared), reads(linked)]).toEqual([1, 1, 1, 0])
+  expect(first.entries.find(entry => entry.name === 'shared')?.version).toBe('0.0.0')
+  writeFileSync(join(shared, 'package.json'), JSON.stringify({ name: 'shared', version: '2.0.0' }))
+  read.mockClear()
+  const next = await first.computeLatestResolution()
+  expect([reads(dir), reads(bundle), reads(shared), reads(linked)]).toEqual([1, 1, 1, 0])
+  expect(next.entries.filter(entry => ['shared', 'alias', 'linked'].includes(entry.name)).map(entry => entry.version))
+    .toEqual(['2.0.0', '2.0.0', '2.0.0'])
+})
 
 it('skips an unsupported saved bundle before composing any runtime overrides and retains the selection', () => {
   const unsupported = process.platform === 'darwin' ? 'win32' : 'darwin'

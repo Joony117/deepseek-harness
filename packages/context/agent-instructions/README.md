@@ -107,7 +107,7 @@ The plugin is built on one principle: workspace instructions are durable convers
 
 ### Main flow
 
-On an empty conversation surface, `agent/pre-step` places the baseline before the prompt. A correction follows any claimed instructions it supersedes. On a nonempty surface, updates follow the claimed batch. If compaction removes the baseline between attempts of one step, `agent/retry-context` restores just the baseline before the retry. It leaves claimed input and nested admissions alone. When discovery is enabled, successful file touches propagate through parent execution tokens. Once the enclosing step commits, the plugin reconciles visible instructions with the inbox and queues additions, replacements or removals. Unchanged visible files need no repeated message. Shell navigation does not trigger discovery.
+On an empty conversation surface, `agent/pre-step` places the baseline before the prompt. A correction follows any claimed instructions it supersedes. On a nonempty surface, updates follow the claimed batch. If compaction removes the baseline between attempts of one step, `agent/retry-context` restores just the baseline before the retry. It leaves claimed input and nested admissions alone. When discovery is enabled, successful file touches propagate through parent execution tokens. Once the enclosing step commits, the plugin batches distinct paths by agent and checkout, reconciles visible instructions with the inbox and queues additions, replacements or removals. In `once` mode, the snapshot skips compacted nested files unless a visible, claimed or pending message still refers to them. Unchanged visible files need no repeated message. Shell navigation does not trigger discovery.
 
 ### Invariants
 

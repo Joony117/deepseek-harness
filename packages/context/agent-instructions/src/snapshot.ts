@@ -28,6 +28,8 @@ export interface ProjectSnapshotRequest {
   readonly extraDirectories: readonly string[]
   /** Touched file paths whose descendant directories under `cwd` are probed alongside the ancestor chain. */
   readonly touchedPaths: readonly string[]
+  /** Compacted nested candidates relative to the project root. Omit to probe every candidate. */
+  readonly suppressedPaths?: readonly string[]
   /**
    * Absolute paths of user-global instruction files in the home directory of the execution host, probed after every
    * project candidate within the message limit and keyed by their absolute path.
@@ -41,7 +43,7 @@ export interface ProjectSnapshotRequest {
    * `expectedRelativeRoot` matches the discovered root.
    */
   readonly expectedVersions: Readonly<Record<string, string>>
-  /** JSON-encoded `path.relative(cwd, projectRoot)` for which `expectedVersions` is valid. */
+  /** JSON-encoded `path.relative(cwd, projectRoot)` for which the version and suppression hints are valid. */
   readonly expectedRelativeRoot?: string
   readonly maxSourceBytes: number
 }
@@ -127,7 +129,14 @@ export async function inspectProjectInstructions(
   }
 
   const projectRoot = await findRoot()
+  const matchesRoot = request.expectedRelativeRoot !== undefined
+    && JSON.stringify(P.relative(resolvedCwd, projectRoot)) === request.expectedRelativeRoot
+  const pathKey = (path: string): string => P.sep === '\\' ? path.toLowerCase() : path
+  const suppressed = request.suppressedPaths !== undefined && (request.expectedRelativeRoot === undefined || matchesRoot)
+    ? new Set(request.suppressedPaths.map(path => pathKey(P.join(projectRoot, path))))
+    : undefined
   const directories = ancestorDirs(projectRoot, resolvedCwd)
+  const baselineCount = directories.length
   for (const extra of request.extraDirectories) {
     if (P.isAbsolute(extra) || P.normalize(extra).split(P.sep).includes('..')) continue
     directories.push(P.join(projectRoot, extra))
@@ -141,19 +150,17 @@ export async function inspectProjectInstructions(
   // Home files lead the list, so the probe below, which starts at its most specific end, reaches them last.
   const candidates: string[] = [...homeFiles]
   const seen = new Set<string>(homeFiles)
-  for (const directory of directories) {
+  for (const [index, directory] of directories.entries()) {
     for (const group of [request.instructionFileCandidates, request.localInstructionFileCandidates]) {
       for (const candidate of group) {
         const absolutePath = P.join(directory, candidate)
-        if (seen.has(absolutePath)) continue
+        if (seen.has(absolutePath) || (index >= baselineCount && suppressed?.has(pathKey(absolutePath)))) continue
         seen.add(absolutePath)
         candidates.push(absolutePath)
       }
     }
   }
 
-  const useExpectedVersions = request.expectedRelativeRoot !== undefined
-    && JSON.stringify(P.relative(resolvedCwd, projectRoot)) === request.expectedRelativeRoot
   let remainingBytes = host.limits === undefined
     ? Number.POSITIVE_INFINITY
     : Math.max(0, host.limits.maxMessageBytes - 4096 - projectRoot.length * 2)
@@ -178,7 +185,7 @@ export async function inspectProjectInstructions(
     // A home file is keyed by its absolute path, a project candidate by its path under the project root.
     let versionKey = P.relative(projectRoot, absolutePath)
     if (homeFiles.has(absolutePath)) versionKey = absolutePath
-    if (useExpectedVersions && Object.hasOwn(request.expectedVersions, versionKey)
+    if (matchesRoot && Object.hasOwn(request.expectedVersions, versionKey)
       && request.expectedVersions[versionKey] === info.version) {
       entries[absolutePath] = {
         status: 'unchanged',

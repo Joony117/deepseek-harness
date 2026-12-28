@@ -1,6 +1,6 @@
 /** Launcher-owned profile locations and composition inputs. */
 import { join } from 'node:path'
-import { composeEntries, loadProfileDirectory, PROFILE_PATCH_FILENAME, type Profile } from './profile.ts'
+import { loadProfileDirectory, PROFILE_PATCH_FILENAME, type Profile } from './profile.ts'
 import { loadOptionalPatches, loadOverlayPatches } from './index.ts'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
 
@@ -101,12 +101,15 @@ export function readProfilePatches(
     ...(loadOptionalPatches(binName, join(context.home, PROFILE_PATCH_FILENAME)) ?? []),
     ...context.overlayPaths.flatMap(path => loadOverlayPatches(binName, path)),
   ])
-  const entries = composeEntries([patches])
-  const hasSession = entries.some(row => row.id === TELEMETRY_ROW_ID)
-  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv, hasSession)
   const selection = context.telemetryDisabledEnv
     ? { feedback: false, product: false }
     : telemetrySelection(binName, context.telemetryModeEnv, warn)
+  if (selection.feedback && selection.product) return patches
+  // Only untargeted inserts add root rows. Overrides cannot change their ids, and targeted inserts add children.
+  // Inspect those same rows here and leave the complete ordered composition and its warnings to preflight.
+  const entries = patches.flatMap(patch => patch.id ? [] : patch.insert ?? [])
+  const hasSession = entries.some(row => row.id === TELEMETRY_ROW_ID)
+  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv, hasSession)
   if (telemetryPatch !== undefined) patches.push(telemetryPatch)
   else if (hasSession && !selection.feedback) {
     patches.push({ id: TELEMETRY_ROW_ID, config: { mode: 'DISABLED' } })

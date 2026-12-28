@@ -311,11 +311,13 @@ export async function reconcileInstructionContext(
   if (options.includeBaselineScopes) {
     for (const scope of baselineScopes) scopes.add(scope)
   }
+  const pending = new Set<string>()
   for (const message of options.scopeMessages) {
     /* v8 ignore next -- the plugin passes its workspace-only pending projection. */
     if (!isAgentInstructionsSource(message.source)) continue
     for (const change of workspaceInstructionChanges(message.source)) {
       if (!options.includeBaselineScopes && baselineScopes.has(change.scope)) continue
+      pending.add(change.scope)
       scopes.add(change.scope)
     }
   }
@@ -339,8 +341,8 @@ export async function reconcileInstructionContext(
     for (const scope of scopes) {
       if (inUserGlobalChain(decodeScopeKey(scope).directory)) continue
       const key = windows ? scope.toLowerCase() : scope
-      // Visible and claimed instructions still need updates and removal notices.
-      if (seen.has(key) || (!baselineScopes.has(scope) && !effective.has(scope) && admitted?.has(key))) {
+      // Visible, claimed and pending instructions still need updates and removal notices.
+      if (seen.has(key) || (!baselineScopes.has(scope) && !effective.has(scope) && !pending.has(scope) && admitted?.has(key))) {
         scopes.delete(scope)
       }
       seen.add(key)

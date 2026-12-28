@@ -10,13 +10,10 @@ import { resolvePluginResource } from './package-meta.ts'
 import { barePackageName } from './profile-resolution/resolver.ts'
 import type {} from './profile-resolution/service.ts'
 import type {} from './profile-context.ts'
-import { evaluatePluginCompatibility, pluginCompatibilityWarning } from './plugin-compatibility.ts'
+import { evaluatePluginCompatibility, getDshRuntimeVersion, pluginCompatibilityWarning } from './plugin-compatibility.ts'
 import { readProfileCompatibility } from './profile-compatibility.ts'
 import { includeFilename } from './include-filename.ts'
-
-function readManifest(filename: string): object {
-  return JSON.parse(readFileSync(filename, 'utf8')) as object
-}
+import { createManifestReader, type ManifestReader } from './profile.ts'
 
 /** Render the patch wording an Include would report, through the profile's logger. */
 function patchWarning(ctx: Context): (message: string, ...args: unknown[]) => void {
@@ -26,12 +23,12 @@ function patchWarning(ctx: Context): (message: string, ...args: unknown[]) => vo
   }
 }
 
-function manifestOf(ctx: Context, name: string, parentURL: string): object | undefined {
+function manifestOf(ctx: Context, name: string, parentURL: string, readManifest: ManifestReader): object | undefined {
   if (name.startsWith('cordis:')) return undefined
   const specifier = name.startsWith('#') ? resolvePluginResource(name, parentURL) : name
   const packages = ctx.get('pluginPackages')
-  const pkg = packages?.packageOf(specifier, parentURL)
-  if (pkg !== undefined) return readManifest(pkg.manifestPath)
+  const pkg = packages?.packageOf(specifier, parentURL, readManifest)
+  if (pkg !== undefined) return pkg.manifest
   const bare = barePackageName(specifier)
   if (bare !== undefined && packages === undefined) {
     // An embedder without the package service falls back to Node's own lookup, as `packageDirFromParent` does.
@@ -109,12 +106,15 @@ function preflight(
   const { exemptions, warnings } = readProfileCompatibility(profile.dir)
   for (const warning of warnings) process.stderr.write(`${warning}\n`)
   const includes = new Set<string>()
+  const readManifest = createManifestReader()
+  let runtimeVersion: string | undefined
   /** Only a compatibility conflict denies a row; every other failure keeps the Loader's own diagnosis. */
   const denial = (row: EntryOptions, base: string): string | undefined => {
     try {
-      const manifest = manifestOf(ctx, row.name, base)
+      const manifest = manifestOf(ctx, row.name, base, readManifest)
       if (manifest === undefined) return undefined
-      const issue = evaluatePluginCompatibility(manifest, exemptions)
+      runtimeVersion ??= getDshRuntimeVersion()
+      const issue = evaluatePluginCompatibility(manifest, exemptions, runtimeVersion)
       return issue === undefined || issue.exempted ? undefined : pluginCompatibilityWarning(issue)
     } catch (error) {
       // Requirement metadata that cannot be read or validated is refused rather than silently admitted.

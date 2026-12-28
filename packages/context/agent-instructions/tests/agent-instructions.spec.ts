@@ -6382,6 +6382,156 @@ describe('workspace context inbox synchronization', () => {
     value: null,
   }
 
+  it('projects five committed file touches in one checkout snapshot before the next pre-step', async () => {
+    const ctx = new Context()
+    const cwd = resolve('batched-workspace')
+    const host = { id: brandString<ToolHostId>('build'), cwd }
+    ctx.provide('workingDirectory', { ensure: async () => cwd, host: () => host })
+    try {
+      pinHarnessHome(join(cwd, '.dsh'))
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      const requests: ProjectSnapshotRequest[] = []
+      ctx.provide('execHosts', {
+        handle: (id: string) => id,
+        define: () => (_id: string, request: ProjectSnapshotRequest) => {
+          requests.push(request)
+          return inspectProjectInstructions(request, { files: fs, path: nodePath })
+        },
+      })
+      fs.entries.set(join(cwd, '.git'), { type: 'directory' })
+      for (const dir of ['first', 'second', 'third']) {
+        fs.entries.set(join(cwd, dir, 'AGENTS.md'), { type: 'file', content: dir })
+      }
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536 })
+      const agent = await stubAgent(cwd)
+      const { session } = agent
+      ctx.emit('session/event', session, session.append('turn/start', { turn: 1 }))
+      ctx.emit('session/event', session, session.append('step/start', { turn: 1, step: 1 }))
+      const paths = ['first/a', 'second/b', 'first/a', 'third/c', 'first/d']
+      for (const [index, file] of paths.entries()) {
+        ctx.emit('tools/result', stubToolExecution({
+          signal: testToolSignal, agent, host: { ...host }, name: 'read', callId: brandString<ToolCallId>(String(index)),
+          arguments: { file_path: file },
+        }), acceptedResult)
+      }
+      expect(requests).toEqual([])
+      ctx.emit('session/event', session, session.append('step/end', { turn: 1, step: 1 }))
+      await syncAgentInstructions(ctx, agent)
+      // The independent pre-step refresh always follows the drained projection queue.
+      expect(requests.map(request => request.touchedPaths)).toEqual([[...new Set(paths)], []])
+      expect(agent.inbox.nextStep).toHaveLength(1)
+      expect(agent.inbox.nextStep[0]?.source).toMatchObject({
+        changes: ['first', 'second', 'third'].map(dir => ({ path: join(dir, 'AGENTS.md') })),
+      })
+    } finally {
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('skips compacted once files before probing while reconciling baseline, visible and sibling files', async () => {
+    const ctx = new Context()
+    const cwd = resolve('suppressed-workspace')
+    provideWorkingDirectoryFixture(ctx)
+    try {
+      pinHarnessHome(join(cwd, '.dsh'))
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      const baseline = join(cwd, 'AGENTS.md')
+      const nested = join(cwd, 'pkg/AGENTS.md')
+      const sibling = join(cwd, 'pkg/AGENTS.local.md')
+      const visible = join(cwd, 'pkg/deep/AGENTS.md')
+      fs.entries.set(join(cwd, '.git'), { type: 'directory' })
+      fs.entries.set(baseline, { type: 'file', content: 'baseline' })
+      fs.entries.set(nested, { type: 'file', content: 'compacted rule' })
+      await mountAgentInstructionsPlugin(ctx, { maxBytes: 65536, nestedOnTouch: 'once' })
+      const agent = await stubAgent(cwd)
+      const touch = (file: string): void => {
+        ctx.emit('tools/result', stubToolExecution({
+          signal: testToolSignal, agent, name: 'edit', callId: brandString<ToolCallId>(file),
+          arguments: { file_path: file },
+        }), acceptedResult)
+      }
+      await appendAdditionalContexts(ctx, agent)
+      touch('pkg/a')
+      const original = await syncedAgentInstructions(ctx, agent)
+      const seq = (await appendAdditionalContexts(ctx, agent))!
+      agent.session.append('user/message', createUserMessage({
+        content: [{ type: 'text', text: 'summary' }], source: checkpointSource('nested'),
+      }), { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] })
+      const probes = vi.spyOn(fs, 'resolve')
+      fs.readTargets.length = 0
+      fs.entries.set(nested, { type: 'file', content: 'still suppressed' })
+      fs.entries.set(visible, { type: 'file', content: 'visible' })
+      touch('pkg/deep/b')
+      await appendAdditionalContexts(ctx, agent)
+      fs.entries.set(baseline, { type: 'file', content: 'changed root' })
+      fs.entries.set(visible, { type: 'file', content: 'changed child' })
+      fs.entries.set(sibling, { type: 'file', content: 'new sibling' })
+      touch('pkg/deep/c')
+      await appendAdditionalContexts(ctx, agent)
+      const updates = blocksText(agent.session.deriveMessages().at(-1)?.content)
+      expect(updates).toContain('changed root')
+      expect(updates).toContain('changed child')
+      expect(updates).toContain('new sibling')
+      fs.entries.delete(baseline)
+      fs.entries.delete(visible)
+      touch('pkg/deep/d')
+      const removals = await syncedAgentInstructions(ctx, agent)
+      expect(removals.source).toMatchObject({ changes: [
+        { action: 'remove', path: 'AGENTS.md' },
+        { action: 'remove', path: join('pkg/deep/AGENTS.md') },
+      ] })
+      expect(probes.mock.calls.map(([path]) => path)).not.toContain(nested)
+      expect(fs.readTargets).not.toContain(nested)
+
+      await appendAdditionalContexts(ctx, agent)
+      agent.inbox.append('next-step', createUserMessage({ content: original.content, source: original.source }))
+      fs.entries.set(nested, { type: 'file', content: 'pending correction' })
+      touch('pkg/e')
+      expect(blocksText((await syncedAgentInstructions(ctx, agent)).content)).toContain('pending correction')
+      const claimed = claimInbox(agent, 'next-step')
+      fs.entries.delete(nested)
+      const decision = await agentEvents(ctx, agent).waterfall(
+        'agent/pre-step', { modelSelection: { provider: 'mock', model: 'mock' }, messages: claimed, turn: 2, step: 1, signal: testToolSignal },
+        async () => ({ kind: 'enter' as const, messages: claimed }),
+      )
+      expect(decision).toMatchObject({ kind: 'enter', messages: [
+        claimed[0], { source: { changes: [{ action: 'remove', path: join('pkg/AGENTS.md') }] } },
+      ] })
+    } finally {
+      vi.unstubAllEnvs()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps baseline files and ignores nested suppression hints from another root', async () => {
+    const cwd = resolve('moved-root')
+    const ctx = new Context()
+    try {
+      await ctx.plugin(RecordingFileSystem)
+      const fs = ctx.fs as RecordingFileSystem
+      const baseline = join(cwd, 'AGENTS.md')
+      const nested = join(cwd, 'pkg/AGENTS.md')
+      fs.entries.set(baseline, { type: 'file', content: 'baseline' })
+      fs.entries.set(nested, { type: 'file', content: 'nested' })
+      const request: ProjectSnapshotRequest = {
+        cwd, projectRootMarkers: [], instructionFileCandidates: ['AGENTS.md'], localInstructionFileCandidates: [],
+        extraDirectories: ['pkg'], touchedPaths: [], expectedVersions: {}, maxSourceBytes: 1000,
+        suppressedPaths: ['AGENTS.md', join('pkg/AGENTS.md')],
+      }
+      const host = { files: fs, path: nodePath }
+      await inspectProjectInstructions(request, host)
+      expect(fs.readTargets).toEqual([baseline])
+      fs.readTargets.length = 0
+      await inspectProjectInstructions({ ...request, expectedRelativeRoot: JSON.stringify('..') }, host)
+      expect(fs.readTargets).toEqual([nested, baseline])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it.each(['overflow', 'lowered cap'])('restores only the baseline in a same-step %s retry', async (kind) => {
     const ctx = new Context()
     const root = resolve('retry-workspace')
@@ -6561,9 +6711,11 @@ describe('workspace context inbox synchronization', () => {
       agent.session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: 'summary' }], source: checkpointSource('case'),
       }), { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] })
+      fs.readTargets.length = 0
       touch(other, 'src')
       await syncAgentInstructions(ctx, agent)
       expect(agent.inbox.nextStep).toHaveLength(distinct ? 1 : 0)
+      expect(fs.readTargets).toHaveLength(distinct ? 1 : 0)
       if (distinct) expect(blocksText(agent.inbox.nextStep[0]?.content)).toContain('src')
     } finally {
       vi.unstubAllEnvs()

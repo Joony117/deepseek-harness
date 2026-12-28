@@ -41,10 +41,14 @@ export interface PluginPackagesConfig {
   resolution?: RuntimeResolution
 }
 
-function readPackage(dir: string, fallbackName: string): PluginPackage | undefined {
+type ManifestReader = (filename: string) => Record<string, unknown>
+
+function readPackage(dir: string, fallbackName: string, readManifest?: ManifestReader): PluginPackage | undefined {
   const manifestPath = join(dir, 'package.json')
   if (!existsSync(manifestPath)) return undefined
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+  const manifest = readManifest === undefined
+    ? JSON.parse(readFileSync(manifestPath, 'utf8')) as Record<string, unknown>
+    : readManifest(manifestPath)
   const name = manifest.name
   const version = manifest.version
   return {
@@ -114,15 +118,17 @@ export class PluginPackages extends Service {
    * Locate the package named by a specifier without requiring a package export.
    * @param specifier - module specifier whose package owns the requested module.
    * @param parentURL - URL whose Node lookup order applies.
+   * @param readManifest - synchronous reader for one composition, bypassing the service's longer-lived metadata cache.
    * @returns the parsed package, or undefined when no package owns the request.
    */
-  packageOf(specifier: string, parentURL: string): PluginPackage | undefined {
+  packageOf(specifier: string, parentURL: string, readManifest?: ManifestReader): PluginPackage | undefined {
     const name = barePackageName(specifier)
     if (name === undefined) return undefined
     const dir = this.interception === undefined
       ? packageDirFromParent(name, parentURL)
       : this.interception.packageDir(name, parentURL)
     if (dir === undefined) return undefined
+    if (readManifest !== undefined) return readPackage(dir, name, readManifest)
     const key = JSON.stringify({ dir, name })
     if (!this.packages.has(key)) this.packages.set(key, readPackage(dir, name))
     return this.packages.get(key)
