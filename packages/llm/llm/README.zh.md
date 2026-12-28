@@ -100,7 +100,7 @@ const configure = (maxTokens: number): ConfigureCall =>
 
 每个流都恰好以一个终止 `finish` 分片结束：失败为 `{ kind: 'error', failure }`，取消为 `{ kind: 'aborted', failure }`。失败携带稳定 code，如 `NO_ADAPTER`、`MISSING_CREDENTIAL`、`AUTH`、`RATE_LIMIT` 与 `CONTEXT_WINDOW_EXCEEDED`；消费方依据 code 路由，绝不解析消息文本。`LLM_FAILURE_CODES` 定义内置提供方与本运行时会抛出的全部 code；`new LlmError` 只接受这些 code 或 `HTTP_<status>`，`LlmError.fromFailure` 用于重新抛出 code 由其他提供方决定的已观察失败。标记了 `retryChoice` 的 code 是提供方 `retryPolicy.retryableCodes` schema 向设置表单发布的选项；成为选项不会把它加入默认重试集合。`QUOTA` 表示提供方中立的额度耗尽，`ACCOUNT_QUOTA` 专用于当前产品能够充值的第一方账号余额不足。点名未注册提供方的请求会以 `NO_ADAPTER` 失败，格式错误的凭据会以 `INVALID_CREDENTIAL` 失败，而不是表现为不透明的 fetch 错误。本服务从不自行重跑请求：重试是 `dsh-llm-retry` 在 agent 失败步骤扩展点上的职责。
 
-`stream()` 根据投影后的请求在 `context.contextWindow` 中留下的空间调整 `maxTokens`。`estimateInputTokens()` 使用相同的投影，适配器提供计价时也会计入图片句柄与视觉 token。`fitOutputCap` 在保证输出上限至少为 `min(1024, maxTokens)` 的前提下，预留剩余空间的四分之一，最多 32,768 个 token。若连最低额度也放不下，流会在调用适配器之前以 `CONTEXT_WINDOW_EXCEEDED` 结束。请求与日志中的请求头保留配置的上限。只有当运行时调低上限时，`max-tokens` 结束原因才会携带 `maxTokens`。
+`stream()` 根据投影后的请求在 `context.contextWindow` 中留下的空间调整 `maxTokens`。`estimateInputTokens()` 使用相同的投影，适配器提供计价时也会计入图片句柄与视觉 token。如果提供方和模型相同，投影保留了原始消息和工具，且适配器按原请求计价，`fitOutputCap` 会采用 `markCalibratedInputTokens()` 记录的更高的有限估值。这个估值仅在当前进程中有效，复制请求不会继承它。`fitOutputCap` 在保证输出上限至少为 `min(1024, maxTokens)` 的前提下，预留剩余空间的四分之一，最多 32,768 个 token。若连最低额度也放不下，流会在调用适配器之前以 `CONTEXT_WINDOW_EXCEEDED` 结束。请求与日志中的请求头保留配置的上限。只有当运行时调低上限时，`max-tokens` 结束原因才会携带 `maxTokens`。
 
 -----
 

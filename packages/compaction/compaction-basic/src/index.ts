@@ -187,8 +187,9 @@ function appendOnlyInput(
   for (let index = boundary; index < surface.length; index++) {
     const message = surface[index]
     const expected = (index - boundary) % 2 === 0 ? 'assistant' : 'user'
-    if (message?.role !== expected || !message.content.some(block => block.type === 'text' && block.text.trim())
-      || message.content.some(block => block.type !== 'text')) return input
+    if (message?.role !== expected
+      || !message.content.some(block => block.type === 'text' && block.text.trim().length > 0)
+      || !message.content.every(block => block.type === 'text' || (message.role === 'assistant' && block.type === 'reasoning'))) return input
   }
 
   // The suffix is exactly the messages after the shadowed range at compaction/start.

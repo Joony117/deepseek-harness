@@ -31,7 +31,7 @@ import { freezeMessage } from './message.ts'
 import { resolveRetryPolicy } from './retry-policy.ts'
 import type { ResolvedRetryPolicy } from './retry-policy.ts'
 import type { ProviderRequestId, ProviderTraceId } from './brand.ts'
-import { callConfigEquals } from './call-config.ts'
+import { calibratedInputTokensOf, callConfigEquals } from './call-config.ts'
 import type { ConfigureCall, LlmCallConfig, LlmCallConfigAdapterDefaults } from './call-config.ts'
 import { estimateRequestInputTokens, fitOutputCap } from './output-cap.ts'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, isHarnessError } from './error.ts'
@@ -55,7 +55,9 @@ export {
 } from './message.ts'
 export * from './retry-policy.ts'
 export { BlockAssembler } from './assembler.ts'
-export { callConfigEquals, isAgentLoopRequest, markAgentLoopRequest } from './call-config.ts'
+export {
+  calibratedInputTokensOf, callConfigEquals, isAgentLoopRequest, markAgentLoopRequest, markCalibratedInputTokens,
+} from './call-config.ts'
 export type { ConfigureCall, LlmCallConfig, LlmCallConfigAdapterDefaults, LlmCallControls } from './call-config.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -1158,6 +1160,7 @@ export class LlmRuntime extends TypertRemoteService {
           'INVALID_PREPARED_CALL',
         )
       }
+      const calibrated = calibratedInputTokensOf(options)
       const resolvedOptions = callConfigEquals(options, resolvedConfig)
         ? options
         : Object.isFrozen(options)
@@ -1190,6 +1193,13 @@ export class LlmRuntime extends TypertRemoteService {
       const pricingOptions = adapterCall.projectForPricing === undefined
         ? adapterOptions
         : adapterCall.projectForPricing(adapterOptions)
+      // Projection can drop billed history, including reasoning from another model.
+      const calibratedInputTokens = calibrated !== undefined
+        && calibrated.provider === adapterOptions.provider && calibrated.model === adapterOptions.model
+        && projectedOptions.messages === options.messages && projectedOptions.tools === options.tools
+        && pricingOptions === adapterOptions
+        ? calibrated.inputTokens
+        : undefined
       let maxTokens: number | undefined
       try {
         maxTokens = fitOutputCap(
@@ -1197,6 +1207,7 @@ export class LlmRuntime extends TypertRemoteService {
           contextWindow,
           pricing,
           minOutputTokens,
+          calibratedInputTokens,
         )
       } catch (error: unknown) {
         if (isHarnessError(error) && error.code === CONTEXT_WINDOW_EXCEEDED_CODE

@@ -146,6 +146,7 @@ export function fittedRequestCap(
  * @param contextWindow - context window of the request's model, if known.
  * @param pricing - image pricing bound to the dispatch route, when available.
  * @param minRequestTokens - smallest valid output cap for the active wire mode, when above the 1,024 floor.
+ * @param calibratedInputTokens - provider-calibrated input for this request, used only if finite and above the heuristic.
  * @returns the fitted cap, or `options.maxTokens` unchanged when `maxTokens` or `contextWindow` is absent.
  */
 export function fitOutputCap(
@@ -153,8 +154,14 @@ export function fitOutputCap(
   contextWindow: number | undefined,
   pricing?: LlmImageRequestPricing,
   minRequestTokens?: number,
+  calibratedInputTokens?: number,
 ): number | undefined {
   const configured = options.maxTokens
   if (configured === undefined || contextWindow === undefined) return configured
-  return fittedRequestCap(configured, contextWindow, estimateRequestInputTokens(options, pricing), minRequestTokens)
+  const estimated = estimateRequestInputTokens(options, pricing)
+  const effectiveInputTokens = calibratedInputTokens !== undefined
+    && Number.isFinite(calibratedInputTokens) && calibratedInputTokens > estimated
+    ? calibratedInputTokens
+    : estimated
+  return fittedRequestCap(configured, contextWindow, effectiveInputTokens, minRequestTokens)
 }

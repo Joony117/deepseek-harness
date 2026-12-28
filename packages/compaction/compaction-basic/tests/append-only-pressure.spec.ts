@@ -11,7 +11,7 @@ import { summaryReservationTokens } from '@deepseek-ai/dsh-compaction-basic/src/
 import ToolResultPruner, { PRUNE_MARKER } from '@deepseek-ai/dsh-compaction-tool-result-pruner'
 import LlmRuntime, {
   CONTEXT_WINDOW_EXCEEDED_CODE, createDeveloperMessage, createMessage, createSystemMessage, createToolResultMessage, createUserMessage,
-  LlmAdapter, type GenerateOptions, type ImageBlock, type LlmResolvedModelInfo, type StreamChunk, type ToolCallId,
+  LlmAdapter, type ContentBlock, type GenerateOptions, type ImageBlock, type LlmResolvedModelInfo, type StreamChunk, type ToolCallId,
 } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionId } from '@deepseek-ai/dsh-session'
 import SessionStore from '@deepseek-ai/dsh-session-store'
@@ -63,13 +63,14 @@ class Adapter extends LlmAdapter {
   }
 }
 
-function appendRead(session: Session, turn: number, image = false): void {
+function appendRead(session: Session, turn: number, result?: 'tool-image' | 'tool-text'): void {
   const callId = brandString<ToolCallId>(`read-${turn}`)
+  const content: ContentBlock[] = [{ type: 'tool-call', id: callId, name: 'read', arguments: '{}' }]
+  if (result === 'tool-text') content.unshift({ type: 'text', text: 'Checking the file.' })
   session.append('assistant/message', {
     turn, step: 1, stream: [],
     message: createMessage({
-      role: 'assistant', source: { kind: 'model', ...route },
-      content: [{ type: 'tool-call', id: callId, name: 'read', arguments: '{}' }],
+      role: 'assistant', source: { kind: 'model', ...route }, content,
     }),
   }, { surfaceOp: 'append' })
   session.append('tool/call', { turn, step: 1, callId, name: 'read', arguments: '{}' })
@@ -77,7 +78,7 @@ function appendRead(session: Session, turn: number, image = false): void {
     turn, step: 1,
     message: createToolResultMessage({
       callId, isError: false,
-      content: image ? [{
+      content: result === 'tool-image' ? [{
         type: 'image', attachment: {
           attachmentId: brandString<ImageBlock['attachment']['attachmentId']>(`sha256:${'b'.repeat(64)}`),
           mediaType: 'image/png', bytes: 12, width: 5, height: 5,
@@ -90,7 +91,7 @@ function appendRead(session: Session, turn: number, image = false): void {
 async function fixture(
   config: BasicCompactionConfig = {},
   declared = false,
-  tail: 'text' | 'developer' | 'reasoning' | 'tool-image' | 'adjacent' = 'text',
+  tail: 'text' | 'developer' | 'reasoning' | 'reasoning-blank' | 'reasoning-text' | 'tool-image' | 'tool-text' | 'adjacent' = 'text',
 ) {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
@@ -130,19 +131,25 @@ async function fixture(
         }),
       }, { surfaceOp: 'append' })
     }
-    const reads = turn === 2 || (turn === 4 && tail === 'tool-image')
+    const retainedRead = turn === 4 && (tail === 'tool-image' || tail === 'tool-text')
+    const reads = turn === 2 || retainedRead
     if (reads) {
-      appendRead(session, turn, turn === 4)
+      appendRead(session, turn, retainedRead ? tail : undefined)
       session.append('step/end', { turn, step: 1 })
       session.append('step/start', { turn, step: 2 })
     }
     const step = reads ? 2 : 1
+    const textReply = turn === 4 ? 'Retained answer. '.repeat(50) : `Answer ${turn}.`
+    const content: ContentBlock[] = [{ type: 'text', text: textReply }]
+    if (tail === 'reasoning-text' && turn >= 3) content.unshift({ type: 'reasoning', text: 'Considering the question.' })
+    if (turn === 4 && (tail === 'reasoning' || tail === 'reasoning-blank')) {
+      content[0] = { type: 'reasoning', text: textReply }
+      if (tail === 'reasoning-blank') content.push({ type: 'text', text: '   ' })
+    }
     session.append('assistant/message', {
       turn, step, stream: [],
       message: createMessage({
-        role: 'assistant', source: { kind: 'model', ...route },
-        content: [{ type: turn === 4 && tail === 'reasoning' ? 'reasoning' : 'text',
-          text: turn === 4 ? 'Retained answer. '.repeat(50) : `Answer ${turn}.` }],
+        role: 'assistant', source: { kind: 'model', ...route }, content,
       }),
     }, { surfaceOp: 'append' })
     session.append('step/end', { turn, step })
@@ -199,9 +206,21 @@ describe('step pressure on an append-only route', () => {
     expect(prune).not.toHaveBeenCalled()
   })
 
-  it.each(['developer', 'reasoning', 'tool-image', 'adjacent'] as const)(
+  it('expands replies with reasoning and visible text at the replacement boundary and in the retained tail', async () => {
+    const { adapter, pressure, original, nodes, session } = await fixture({ appendOnly: true }, false, 'reasoning-text')
+    const result = await pressure()
+    expect(adapter.calls).toHaveLength(1)
+    expect(adapter.calls[0]?.messages.slice(0, -1)).toEqual(original)
+    expect(JSON.stringify(adapter.calls[0]?.messages.at(-1))).toContain('last 2 messages')
+    expect(result?.shadowedSeqs).toEqual(nodes.slice(1, -2))
+    expect(session.deriveMessages().slice(-2)).toEqual(original.slice(-2))
+    const summary = (await session.readEvents()).find(event => event.type === 'compaction/summary')
+    expect(summary?.data).toMatchObject({ llmStreamCall: true, contextOnlySeqs: nodes.slice(-2) })
+  })
+
+  it.each(['developer', 'reasoning', 'reasoning-blank', 'tool-image', 'tool-text', 'adjacent'] as const)(
     'keeps a %s tail out of an ambiguous scope without losing the replaced answer', async (tail) => {
-      const retainTokens = tail === 'tool-image' ? 250 : 1
+      const retainTokens = tail === 'tool-image' || tail === 'tool-text' ? 250 : 1
       const { adapter, pressure, original, nodes, session } = await fixture({ appendOnly: true, retainTokens }, false, tail)
       adapter.replies.push('tool', 'ok')
       const result = await pressure()

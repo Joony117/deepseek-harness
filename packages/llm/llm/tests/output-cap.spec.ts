@@ -4,7 +4,10 @@ import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import LlmRuntime, { CONTEXT_WINDOW_EXCEEDED_CODE, createMessage, createSystemMessage, createUserMessage, LlmAdapter } from '../src/index.ts'
+import LlmRuntime, {
+  calibratedInputTokensOf, CONTEXT_WINDOW_EXCEEDED_CODE, createAssistantMessage, createDeveloperMessage,
+  createMessage, createSystemMessage, createUserMessage, LlmAdapter, markCalibratedInputTokens,
+} from '../src/index.ts'
 import type { FinishReason, GenerateOptions, LlmResolvedModelInfo, PreparedAdapterCall, StreamChunk } from '../src/index.ts'
 import { estimateRequestInputTokens, fitOutputCap, fittedRequestCap } from '../src/output-cap.ts'
 
@@ -21,6 +24,17 @@ describe('fittedRequestCap', () => {
 })
 
 describe('fitOutputCap', () => {
+  it('uses the larger finite input estimate and keeps the minimum-output check', () => {
+    const options = { system: 'a'.repeat((24_000 - 4) * 4), messages: [], maxTokens: 8_192 }
+    expect(estimateRequestInputTokens(options)).toBe(24_000)
+    for (const calibrated of [undefined, 23_000, 24_000, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(fitOutputCap(options, 32_768, undefined, undefined, calibrated)).toBe(6_576)
+    }
+    expect(fitOutputCap(options, 32_768, undefined, undefined, 29_000)).toBe(2_826)
+    expect(() => fitOutputCap(options, 32_768, undefined, 4_096, 29_000))
+      .toThrow(expect.objectContaining({ code: CONTEXT_WINDOW_EXCEEDED_CODE }))
+  })
+
   it('returns the configured cap unchanged when maxTokens or contextWindow is absent', () => {
     const messages = [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })]
     expect(fitOutputCap({ messages }, 10_000)).toBeUndefined()
@@ -119,21 +133,13 @@ class FinishingAdapter extends LlmAdapter {
 }
 
 describe('LlmRuntime output cap', () => {
-  /** Stream one request of about `inputTokens` estimated input and return the adapter and the finish reason. */
-  async function finish(
-    reason: FinishReason,
-    inputTokens: number,
-    contextWindow = 10_000,
-    maxTokens = 4_000,
-  ): Promise<{ adapter: FinishingAdapter; reason: FinishReason | undefined }> {
+  async function dispatch(adapter: FinishingAdapter, options: GenerateOptions) {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
-    const adapter = new FinishingAdapter(reason, contextWindow)
     ctx.llm.registerAdapter(['fitted'], adapter)
     try {
       let finished: FinishReason | undefined
-      const messages = [createUserMessage({ content: [{ type: 'text', text: 'a'.repeat(inputTokens * 4) }], source: { kind: 'user' } })]
-      for await (const chunk of ctx.llm.stream({ provider: 'fitted', model: 'fitted', messages, maxTokens })) {
+      for await (const chunk of ctx.llm.stream(options)) {
         if (chunk.type === 'finish') finished = chunk.reason
       }
       return { adapter, reason: finished }
@@ -141,6 +147,64 @@ describe('LlmRuntime output cap', () => {
       await ctx.fiber.dispose()
     }
   }
+
+  /** Stream one request of about `inputTokens` estimated input and return the adapter and the finish reason. */
+  async function finish(reason: FinishReason, inputTokens: number, contextWindow = 10_000, maxTokens = 4_000) {
+    const messages = [createUserMessage({ content: [{ type: 'text', text: 'a'.repeat(inputTokens * 4) }], source: { kind: 'user' } })]
+    return dispatch(new FinishingAdapter(reason, contextWindow), { provider: 'fitted', model: 'fitted', messages, maxTokens })
+  }
+
+  const route = { provider: 'fitted', model: 'chat' }
+
+  it.each([
+    { measured: route, cap: 2_826 },
+    { measured: { ...route, provider: 'other' }, cap: 6_576 },
+    { measured: { ...route, model: 'other' }, cap: 6_576 },
+  ])('fits a frozen request with adapter defaults against $measured only on the same route', async ({ measured, cap }) => {
+    class DefaultCapAdapter extends FinishingAdapter {
+      override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
+        return { ...await super.resolveModel(provider, model), defaultMaxTokens: 8_192 }
+      }
+    }
+    const options = Object.freeze({ ...route, messages: [createSystemMessage('a'.repeat((24_000 - 4) * 4))] })
+    markCalibratedInputTokens(options, measured, 29_000)
+    expect(calibratedInputTokensOf(options)).toEqual({ ...measured, inputTokens: 29_000 })
+    expect(calibratedInputTokensOf({ ...options })).toBeUndefined()
+    const { adapter, reason } = await dispatch(new DefaultCapAdapter({ kind: 'max-tokens' }, 32_768), options)
+    expect(adapter.sentCaps).toEqual([cap])
+    expect(reason).toEqual({ kind: 'max-tokens', maxTokens: cap })
+  })
+
+  it('prices the visible replay when the adapter removes foreign reasoning', async () => {
+    const source = { provider: 'foreign', model: 'previous' }
+    const text = { type: 'text', text: 'Visible answer.' } as const
+    const reply = createAssistantMessage({ source, content: [{ type: 'reasoning', text: 'x'.repeat(96_000) }, text] })
+    class ReplayAdapter extends FinishingAdapter {
+      override async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {
+        return {
+          ...await super.prepareCall(provider, model),
+          projectForPricing: options => ({ ...options, messages: [{ ...reply, content: [text] }] }),
+        }
+      }
+    }
+    const options = { ...route, messages: [reply], maxTokens: 8_192 }
+    markCalibratedInputTokens(options, route, 29_000)
+    const { adapter } = await dispatch(new ReplayAdapter({ kind: 'stop' }, 32_768), options)
+    expect(adapter.sentCaps).toEqual([8_192])
+  })
+
+  it('discards calibration when route projection drops messages or changes tool declarations', async () => {
+    const update = createDeveloperMessage({
+      source: { kind: 'tool-registry' }, content: [{ type: 'tool-removal', toolName: 'read' }],
+    })
+    const tool = { name: 'read', description: 'Read', parameters: {}, deferLoading: true } as const
+    for (const input of [{ messages: [update] }, { messages: [], tools: [tool] }]) {
+      const options = { ...route, ...input, maxTokens: 8_192 }
+      markCalibratedInputTokens(options, route, 29_000)
+      const { adapter } = await dispatch(new FinishingAdapter({ kind: 'stop' }, 32_768), options)
+      expect(adapter.sentCaps).toEqual([8_192])
+    }
+  })
 
   it.each([204_800, 262_144])('rejects an unfittable minimum before dispatch in a %i-token window', async (window) => {
     for (const [room, configured] of [[-1, 49_152], [0, 49_152], [512, 49_152], [1_023, 49_152], [511, 512]] as const) {

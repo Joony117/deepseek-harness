@@ -11,6 +11,15 @@ import type { GenerateOptions, LlmResolvedModelInfo, ReasoningEffortId } from '.
 /** Process-local identities of request objects assembled by dsh-agent-loop. */
 const AGENT_LOOP_REQUESTS = new WeakSet<GenerateOptions>()
 
+/** Provider usage adjusted for the current request's messages and tools. */
+interface CalibratedInputTokens {
+  readonly provider: string
+  readonly model: string
+  readonly inputTokens: number
+}
+
+const CALIBRATED_INPUT_TOKENS = new WeakMap<GenerateOptions, CalibratedInputTokens>()
+
 /** Concrete generation settings; omitted controls use the selected route's defaults. */
 export interface LlmCallControls {
   reasoningEffort?: ReasoningEffortId
@@ -92,4 +101,29 @@ export function markAgentLoopRequest<T extends GenerateOptions>(request: T): T {
  */
 export function isAgentLoopRequest(request: GenerateOptions): boolean {
   return AGENT_LOOP_REQUESTS.has(request)
+}
+
+/**
+ * Associate a provider-calibrated estimate with one exact request without changing its wire fields.
+ * @param options - request whose messages and tools were measured.
+ * @param route - provider and model used for the measurement.
+ * @param inputTokens - estimated input after adjusting reported usage for changes to the request.
+ * @returns the same request object, including when frozen.
+ */
+export function markCalibratedInputTokens<T extends GenerateOptions>(
+  options: T,
+  route: Pick<LlmCallConfig, 'provider' | 'model'>,
+  inputTokens: number,
+): T {
+  CALIBRATED_INPUT_TOKENS.set(options, Object.freeze({ provider: route.provider, model: route.model, inputTokens }))
+  return options
+}
+
+/**
+ * Read the process-local input estimate before projecting a request for dispatch.
+ * @param options - original request object passed to the runtime.
+ * @returns the measured route and input estimate, or undefined for unmarked requests and copies.
+ */
+export function calibratedInputTokensOf(options: GenerateOptions): CalibratedInputTokens | undefined {
+  return CALIBRATED_INPUT_TOKENS.get(options)
 }

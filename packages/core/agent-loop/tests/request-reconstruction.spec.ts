@@ -12,7 +12,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, { createUserMessage, LlmError, type ReasoningEffortId  } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, LlmModelReasoningInfo, LlmResolvedModelInfo, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
-import type { EpochHeader, SessionId } from '@deepseek-ai/dsh-session'
+import type { EpochHeader, Session, SessionId } from '@deepseek-ai/dsh-session'
 import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionStore, { canonicalHeader } from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -925,6 +925,33 @@ describe('request/context capacity records', () => {
       }
     }(script)
   }
+
+  it('fits only usage-calibrated loop requests before dispatch without changing the logged cap', async () => {
+    const adapter = capacityAdapter({ mock: 32_768 }, [textResponse('a'), textResponse('b')])
+    const ctx = await harness(adapter)
+    const measured: EpochHeader[] = []
+    ctx.provide('tokenMeter', {
+      measure(session: Session, header: EpochHeader) {
+        expect(header).toEqual(session.requestHeader())
+        measured.push(header)
+        const kind = measured.length === 1 ? 'estimated' : 'usage'
+        return { baseline: { kind }, totalTokens: 29_000 }
+      },
+    })
+    const config = { provider: 'mock', model: 'mock', maxTokens: 8_192 }
+    const agent = await createTestAgent(ctx, brandString<SessionId>('calibrated-cap'), config)
+    try {
+      send(agent, 'first')
+      await waitForIdle(ctx, agent)
+      send(agent, 'second')
+      await waitForIdle(ctx, agent)
+      expect(measured.map(header => header.config)).toEqual([config, config])
+      expect(adapter.requests.map(request => request.maxTokens)).toEqual([8_192, 2_826])
+      expect(agent.session.requestHeader()?.config.maxTokens).toBe(8_192)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
 
   it('records capacity once and skips it while the route is unchanged', async () => {
     const adapter = capacityAdapter({ mock: 128_000 }, [textResponse('a'), textResponse('b')])

@@ -26,6 +26,7 @@ import {
   createDeveloperMessage,
   errorChain,
   markAgentLoopRequest,
+  markCalibratedInputTokens,
 } from '@deepseek-ai/dsh-llm'
 import { assertNever, deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Scope } from '@deepseek-ai/dsh-scope'
@@ -48,6 +49,14 @@ interface LoopProjections {
   readonly modelSelection: () => ModelSelectionProjectionState
   /** Current queued and claimed input. */
   readonly inbox: () => InboxProjectionState
+}
+
+/** Optional token meter. Only matching request headers can reuse provider usage. */
+interface RequestTokenMeter {
+  measure(session: Session, header: EpochHeader): {
+    readonly baseline: { readonly kind: 'none' | 'estimated' | 'usage' }
+    readonly totalTokens: number
+  }
 }
 
 type Phase =
@@ -786,6 +795,13 @@ export class ReactLoopAgent implements Agent {
       sessionId: this.session.id,
       signal,
     }))
+    if (contextWindow !== undefined) {
+      const meter = this.loopCtx.get('tokenMeter') as RequestTokenMeter | undefined
+      const measurement = meter?.measure(session, header)
+      if (measurement?.baseline.kind === 'usage') {
+        markCalibratedInputTokens(request, config, measurement.totalTokens)
+      }
+    }
     return request
   }
 }
