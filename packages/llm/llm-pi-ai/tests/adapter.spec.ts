@@ -1729,7 +1729,22 @@ it.each([
 })
 
 describe('PiAiAdapter fitted output cap preservation', () => {
-  const highContextHistory = (): RequestMessage[] => {
+  const nativeReasoningReplay = (provider: string, model: string) => ({
+    response: {
+      kind: 'pi-ai',
+      version: 2,
+      api: 'openai-completions',
+      provider,
+      model,
+      stopReason: 'stop',
+    },
+    blocks: [
+      { type: 'reasoning', thinkingSignature: 'reasoning_content' },
+      { type: 'text' },
+    ],
+  })
+
+  const highContextHistory = (provider = 'local-gateway', model = 'reasoning-256k'): RequestMessage[] => {
     const messages: RequestMessage[] = [createUserMessage({
       content: [{ type: 'text', text: 'solve the task' }],
       source: { kind: 'user' },
@@ -1738,16 +1753,17 @@ describe('PiAiAdapter fitted output cap preservation', () => {
     // chars/4 vs 260,000 tokens at pi-ai's uncalibrated chars/3.5 fallback,
     // which previously crushed max_completion_tokens to 1 in a 262,144 window).
     const reasoning = 'r'.repeat(45_500)
+    const replayState = nativeReasoningReplay(provider, model)
     for (let index = 0; index < 20; index++) {
       messages.push(createAssistantMessage({
         content: [{ type: 'reasoning', text: reasoning }, { type: 'text', text: `step ${index}` }],
-        source: { provider: 'local-gateway', model: 'reasoning-256k' },
+        source: { provider, model, replayState },
       }))
     }
     return messages
   }
 
-  it('preserves LlmRuntime fitted max_completion_tokens on high-utilization reasoning history', async () => {
+  it('preserves LlmRuntime fitted max_completion_tokens and replayed reasoning on high-utilization history', async () => {
     const server = await mockServer([{ events: textEvents }])
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
@@ -1780,6 +1796,9 @@ describe('PiAiAdapter fitted output cap preservation', () => {
     const result = await assemble(ctx, { provider: 'local-gateway', model: 'reasoning-256k', messages })
     expect(result.finish).toEqual({ kind: 'stop' })
     expect(server.requests[0]).toMatchObject({ max_completion_tokens: expectedCap })
+    const sentMessages = (server.requests[0] as { messages: Array<{ role: string; reasoning_content?: string }> }).messages
+    const replayedAssistants = sentMessages.filter(m => m.role === 'assistant' && m.reasoning_content === 'r'.repeat(45_500))
+    expect(replayedAssistants).toHaveLength(20)
   })
 
   it('preserves explicit compaction summary max_completion_tokens near the context window', async () => {
@@ -1819,6 +1838,129 @@ describe('PiAiAdapter fitted output cap preservation', () => {
     expect(server.requests[0]).toMatchObject({ max_completion_tokens: 24_000 })
   })
 
+  it('clamps explicit options.maxTokens to model.maxTokens without attributing context pressure', async () => {
+    const lengthEvents = [
+      '{"choices":[{"delta":{"role":"assistant","content":"cut"},"index":0,"finish_reason":null}]}',
+      '{"choices":[{"delta":{},"index":0,"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":2048}}',
+      '[DONE]',
+    ]
+    const server = await mockServer([{ events: lengthEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'local-gateway': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          models: [{ id: 'cap-2k', contextWindow: 128_000, maxTokens: 2_048 }],
+        },
+      },
+    })
+
+    const result = await assemble(ctx, { provider: 'local-gateway', model: 'cap-2k', maxTokens: 4_096, messages: [] })
+    expect(server.requests[0]).toMatchObject({ max_completion_tokens: 2_048 })
+    expect(result.finish).toEqual({ kind: 'max-tokens' })
+  })
+
+  it('fits bare catalog routes without collapsing to one token and reports genuine context-pressure lowering', async () => {
+    const lengthEvents = [
+      '{"choices":[{"delta":{"role":"assistant","content":"cut"},"index":0,"finish_reason":null}]}',
+      '{"choices":[{"delta":{},"index":0,"finish_reason":"length"}],"usage":{"prompt_tokens":3000,"completion_tokens":1024}}',
+      '[DONE]',
+    ]
+    const server = await mockServer([{ events: textEvents }, { events: lengthEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    // Declare a bare route whose model has no explicit configured defaultMaxTokens (inherits catalog/default cap).
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'bare-small': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          defaultContextWindow: 4_096,
+          defaultMaxTokens: 2_048,
+          models: [{ id: 'tiny-4k' }],
+        },
+      },
+    })
+    const info = await ctx.llm.resolveModelInfo('bare-small', 'tiny-4k')
+    expect(info.defaultMaxTokens).toBeUndefined()
+
+    const empty = await assemble(ctx, { provider: 'bare-small', model: 'tiny-4k', messages: [] })
+    expect(empty.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({ max_completion_tokens: 2_048 })
+
+    const crowded = await assemble(ctx, {
+      provider: 'bare-small',
+      model: 'tiny-4k',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'x'.repeat(10_000) }], source: { kind: 'user' } })],
+    })
+    const expectedRoom = 4_096 - (2_500 + 8)
+    const expectedLowered = Math.floor(expectedRoom - expectedRoom / 4)
+    expect(server.requests[1]).toMatchObject({ max_completion_tokens: expectedLowered })
+    expect(crowded.finish).toEqual({ kind: 'max-tokens', maxTokens: expectedLowered })
+  })
+
+  it('enforces the 2,048-token floor for manual Anthropic thinking and fails fast on smaller explicit caps', async () => {
+    const server = await mockServer([{ events: anthropicTextEvents }, { events: anthropicTextEvents }, { events: anthropicTextEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'manual-anthropic': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'anthropic-messages',
+          baseURL: server.url,
+          reasoning: 'high',
+          thinkingBudgets: { high: 16_384 },
+          models: [{
+            id: 'claude-manual',
+            contextWindow: 10_000,
+            maxTokens: 64_000,
+            reasoningEfforts: { high: 'high' },
+          }],
+        },
+      },
+    })
+
+    // Room = 2,500 -> floor raises fitted cap to 2,048, yielding valid budget_tokens: 1,024 (< max_tokens).
+    const atFloor = await assemble(ctx, {
+      provider: 'manual-anthropic',
+      model: 'claude-manual',
+      maxTokens: 20_000,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'a'.repeat((7_500 - 8) * 4) }], source: { kind: 'user' } })],
+    })
+    expect(atFloor.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({
+      max_tokens: 2_048,
+      thinking: { type: 'enabled', budget_tokens: 1_024 },
+    })
+
+    // Room = 1,500 (< 2,048) -> CONTEXT_WINDOW_EXCEEDED before dispatch so compaction can recover.
+    const overflow = await assemble(ctx, {
+      provider: 'manual-anthropic',
+      model: 'claude-manual',
+      maxTokens: 20_000,
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'a'.repeat((8_500 - 8) * 4) }], source: { kind: 'user' } })],
+    })
+    expect(overflow.finish).toMatchObject({ kind: 'error', failure: { code: CONTEXT_WINDOW_EXCEEDED_CODE } })
+
+    // Explicit maxTokens below 2,048 fails fast with INVALID_REQUEST rather than looping compaction.
+    const invalid = await assemble(ctx, {
+      provider: 'manual-anthropic',
+      model: 'claude-manual',
+      maxTokens: 1_500,
+      messages: [],
+    })
+    expect(invalid.finish).toMatchObject({ kind: 'error', failure: { code: 'INVALID_REQUEST' } })
+    expect(server.requests).toHaveLength(1)
+  })
+
   it('keeps manual Anthropic thinking inside the caller fitted maxTokens cap', async () => {
     const server = await mockServer([{ events: anthropicTextEvents }, { events: anthropicTextEvents }])
     const ctx = new Context()
@@ -1853,6 +1995,100 @@ describe('PiAiAdapter fitted output cap preservation', () => {
       max_tokens: 12_000,
       thinking: { type: 'enabled', budget_tokens: 10_976 },
     })
+  })
+
+  it('reports IMAGE_OFFLOAD_REQUIRED before generic pre-dispatch CONTEXT_WINDOW_EXCEEDED', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(RequestImageStore)
+    const store = ctx.attachments
+    vi.spyOn(store, 'readImageRequest').mockImplementation(async (ref, target) => ({
+      variantId: brandString<ImageVariantId>(`sha256:${'d'.repeat(64)}`),
+      attachment: ref,
+      data: Uint8Array.of(1, 2, 3),
+      mediaType: ref.mediaType,
+      bytes: 3,
+      width: target.width,
+      height: target.height,
+      depth: 'uchar',
+      space: 'srgb',
+      hasAlpha: false,
+    }))
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'tiny-vision': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          maxRequestImages: 1,
+          models: [{ id: 'vision-3k', input: ['text', 'image'], contextWindow: 3_072, maxTokens: 1_024 }],
+        },
+      },
+    })
+
+    const messages = [createUserMessage({
+      content: [{ type: 'image', attachment: IMAGE_REF }, { type: 'image', attachment: IMAGE_REF }],
+      source: { kind: 'user' },
+    })]
+    const result = await assemble(ctx, { provider: 'tiny-vision', model: 'vision-3k', messages })
+    expect(result.finish).toMatchObject({
+      kind: 'error',
+      failure: { code: 'IMAGE_OFFLOAD_REQUIRED', offloadImages: 1 },
+    })
+    expect(server.requests).toHaveLength(0)
+  })
+
+  it('omits foreign unreplayed reasoning from fitOutputCap input pricing', async () => {
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        'local-gateway': {
+          apiKeyEnv: 'PI_TEST_KEY',
+          api: 'openai-completions',
+          baseURL: server.url,
+          models: [{ id: 'small-8k', contextWindow: 8_192, maxTokens: 2_048 }],
+        },
+      },
+    })
+
+    // 32,768 chars of foreign reasoning without replayState would exceed 8,192 if priced,
+    // but pi-ai drops foreign thinking blocks before wire serialization.
+    const messages: RequestMessage[] = [
+      createUserMessage({ content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } }),
+      createAssistantMessage({
+        content: [{ type: 'reasoning', text: 'r'.repeat(32_768) }, { type: 'text', text: 'ok' }],
+        source: { provider: 'other-provider', model: 'other-model' },
+      }),
+      createUserMessage({ content: [{ type: 'text', text: 'next' }], source: { kind: 'user' } }),
+    ]
+    const result = await assemble(ctx, { provider: 'local-gateway', model: 'small-8k', messages })
+    expect(result.finish).toEqual({ kind: 'stop' })
+    expect(server.requests[0]).toMatchObject({ max_completion_tokens: 2_048 })
+  })
+
+  it('prices Mistral vision images using 28px cells rather than the fixed default', () => {
+    const adapter = new PiAiAdapter({
+      profiles: () => resolveProfiles({
+        'local-m5nano': {
+          api: 'openai-completions',
+          baseURL: 'http://127.0.0.1:8084/v1',
+          requestImagePixelBudget: 1_540 * 1_540,
+          models: [{ id: 'mistral-5-nano', input: ['text', 'image'], contextWindow: 262_144, maxTokens: 49_152 }],
+        },
+      }),
+      resolveApiKey: () => Promise.resolve('test-key'),
+      auth: memoryAuth(),
+    })
+    const ref = { ...IMAGE_REF, width: 1_540, height: 1_540 }
+    const pricing = adapter.imageRequestPricing('local-m5nano', 'mistral-5-nano')
+    expect(pricing?.priceImages([{ type: 'image', attachment: ref }])).toEqual([
+      { visualTokens: 3_080, text: requestImageHandleText(ref, adapter.imageRequestTarget('local-m5nano', 'mistral-5-nano', ref)) },
+    ])
   })
 
   it('retains real model contextWindow for silent overflow detection when maxTokens is explicit', async () => {

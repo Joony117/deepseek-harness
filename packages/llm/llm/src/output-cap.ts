@@ -118,12 +118,18 @@ export function estimateRequestInputTokens(
  * @param maxTokens - configured cap.
  * @param contextWindow - context window of the request's model.
  * @param inputTokens - estimated input of the request.
- * @returns the fitted cap, reserving at least the lesser of 1,024 and the configured cap.
+ * @param minRequestTokens - smallest valid output cap for the active wire mode; defaults to 1,024.
+ * @returns the fitted cap, reserving at least the lesser of `minRequestTokens` (at least 1,024 when supplied) and `maxTokens`.
  * @throws CONTEXT_WINDOW_EXCEEDED when even that minimum does not fit.
  */
-export function fittedRequestCap(maxTokens: number, contextWindow: number, inputTokens: number): number {
+export function fittedRequestCap(
+  maxTokens: number,
+  contextWindow: number,
+  inputTokens: number,
+  minRequestTokens = MIN_REQUEST_TOKENS,
+): number {
   const room = contextWindow - inputTokens
-  const minimum = Math.min(MIN_REQUEST_TOKENS, maxTokens)
+  const minimum = Math.min(Math.max(MIN_REQUEST_TOKENS, minRequestTokens), maxTokens)
   if (room < minimum) {
     throw new HarnessError(
       `Estimated input of ${inputTokens} tokens leaves fewer than ${minimum} output tokens in the ${contextWindow}-token context window`,
@@ -139,14 +145,16 @@ export function fittedRequestCap(maxTokens: number, contextWindow: number, input
  * @param options - request fields (`system`, `messages`, `tools`, `maxTokens`).
  * @param contextWindow - context window of the request's model, if known.
  * @param pricing - image pricing bound to the dispatch route, when available.
+ * @param minRequestTokens - smallest valid output cap for the active wire mode, when above the 1,024 floor.
  * @returns the fitted cap, or `options.maxTokens` unchanged when `maxTokens` or `contextWindow` is absent.
  */
 export function fitOutputCap(
   options: Pick<GenerateOptions, 'system' | 'messages' | 'tools' | 'maxTokens'>,
   contextWindow: number | undefined,
   pricing?: LlmImageRequestPricing,
+  minRequestTokens?: number,
 ): number | undefined {
   const configured = options.maxTokens
   if (configured === undefined || contextWindow === undefined) return configured
-  return fittedRequestCap(configured, contextWindow, estimateRequestInputTokens(options, pricing))
+  return fittedRequestCap(configured, contextWindow, estimateRequestInputTokens(options, pricing), minRequestTokens)
 }

@@ -29,6 +29,7 @@ import {
   textOnlyImageText,
 } from '@deepseek-ai/dsh-llm'
 import type {
+  AdapterOutputCapBounds,
   GenerateOptions,
   ImageAttachmentAccess,
   LlmImageRequestPricing,
@@ -45,9 +46,10 @@ import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attac
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
-import { requestImageTarget, toPiContext } from './context.ts'
+import { preflightPiImageBudget, requestImageTarget, toPiContext } from './context.ts'
 import { resolveImageRequestBudget } from './image-policy.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
+import { toPiAssistant } from './replay.ts'
 import { toStreamChunks } from './stream.ts'
 import { bindThinkingToPrefix } from './prefix-binding.ts'
 import type { PrefixDigests } from './prefix-binding.ts'
@@ -139,17 +141,55 @@ function isChatUser(message: unknown): message is ChatUser {
     && 'content' in message && (typeof message.content === 'string' || Array.isArray(message.content))
 }
 
+/** Smallest max_tokens accepted by manual Claude thinking (1,024 budget + 1,024 answer room). */
+const MANUAL_THINKING_MIN_TOKENS = 2_048
+
+/** Bedrock Claude model fragments that use adaptive thinking instead of budget-based manual thinking. */
+const BEDROCK_ADAPTIVE_CLAUDE_FRAGMENTS = [
+  'opus-4-6', 'opus-4-7', 'opus-4-8', 'opus-5',
+  'sonnet-4-6', 'sonnet-5', 'haiku-5', 'fable-5',
+] as const
+
+/** Mistral vision patch size in pixels (rows * (cols + 1) visual tokens). */
+const MISTRAL_VISION_PATCH_PX = 28
+
+function isBedrockManualClaudeModel(model: Model<Api>): boolean {
+  if (model.api !== 'bedrock-converse-stream') return false
+  const id = model.id.toLowerCase()
+  const name = model.name.toLowerCase()
+  const isClaude = id.includes('anthropic.claude') || id.includes('anthropic/claude')
+    || name.includes('anthropic.claude') || name.includes('anthropic/claude') || name.includes('claude')
+  if (!isClaude) return false
+  const candidates = [id, name].flatMap(value => [value, value.replaceAll('.', '-')])
+  return !candidates.some(candidate => BEDROCK_ADAPTIVE_CLAUDE_FRAGMENTS.some(fragment => candidate.includes(fragment)))
+}
+
+/** Whether pi-ai will compute a manual Claude thinking budget that reserves 1,024 answer tokens. */
+function usesManualClaudeThinking(model: Model<Api>, reasoning: string | undefined): boolean {
+  if (!model.reasoning || reasoning === undefined || reasoning === 'off') return false
+  if (model.api === 'anthropic-messages') {
+    return (model as Model<'anthropic-messages'>).compat?.forceAdaptiveThinking !== true
+  }
+  return isBedrockManualClaudeModel(model)
+}
+
+function isMistralVisionModel(model: Model<Api>): boolean {
+  return model.api === 'mistral-conversations' || /(?:^|[/:_-])mistral(?:[/:_-]|$)/i.test(model.id)
+}
+
 /** pi-ai may suppress an assistant or split tool images into a synthetic user turn. */
 function mergeChatUsers(messages: readonly unknown[]): readonly unknown[] {
-  const merged: unknown[] = []
+  let merged: unknown[] | undefined
   let run: unknown[] | undefined
-  for (const message of messages) {
-    const previous = merged.at(-1)
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]
+    const previous = merged === undefined ? messages[index - 1] : merged.at(-1)
     if (!isChatUser(previous) || !isChatUser(message)) {
-      merged.push(message)
+      if (merged !== undefined) merged.push(message)
       run = undefined
       continue
     }
+    if (merged === undefined) merged = messages.slice(0, index)
     if (run === undefined) {
       run = typeof previous.content === 'string' ? [{ type: 'text', text: previous.content }] : [...previous.content]
       merged[merged.length - 1] = { ...previous, content: run }
@@ -157,7 +197,7 @@ function mergeChatUsers(messages: readonly unknown[]): readonly unknown[] {
     if (typeof message.content === 'string') run.push({ type: 'text', text: message.content })
     else for (const block of message.content) run.push(block)
   }
-  return merged.length === messages.length ? messages : merged
+  return merged ?? messages
 }
 
 /** Adjust only the final Chat Completions body, preserving other protocols and the original history. */
@@ -327,8 +367,9 @@ export class PiAiAdapter extends LlmAdapter {
       return { priceImages: images => images.map(({ attachment }) => ({ visualTokens: 0, text: textOnlyImageText(attachment) })) }
     }
     const budget = resolveImageRequestBudget(selected, this.profileOf(snapshot, provider))
-    // pi-ai counts image occurrences independently of their encoded bytes.
-    const visualTokens = estimateTextAndImageContentTokens([{ type: 'image', mimeType: 'image/png', data: '' }])
+    const mistralVision = isMistralVisionModel(selected)
+    // pi-ai counts ordinary image occurrences independently of encoded bytes; Mistral vision scales with 28px cells.
+    const defaultVisualTokens = estimateTextAndImageContentTokens([{ type: 'image', mimeType: 'image/png', data: '' }])
     return {
       priceImages: (images) => {
         const attachments = this.config.resolveAttachments?.()
@@ -336,6 +377,9 @@ export class PiAiAdapter extends LlmAdapter {
           const access = attachments === undefined ? undefined : this.config.resolveImageAccess?.(attachments, attachment)
           if (offloaded) return { visualTokens: 0, text: offloadedImageText(attachment, access) }
           const target = requestImageTarget(attachment, budget)
+          const visualTokens = mistralVision
+            ? Math.ceil(target.height / MISTRAL_VISION_PATCH_PX) * (Math.ceil(target.width / MISTRAL_VISION_PATCH_PX) + 1)
+            : defaultVisualTokens
           return { visualTokens, text: requestImageHandleText(attachment, target, access) }
         })
       },
@@ -453,11 +497,85 @@ export class PiAiAdapter extends LlmAdapter {
     }
   }
 
+  private outputCapBoundsFor(
+    snapshot: PiAiSnapshot,
+    provider: string,
+    model: string,
+    options: GenerateOptions,
+  ): AdapterOutputCapBounds | undefined {
+    const profile = snapshot.profiles.get(provider)
+    const selected = snapshot.models.getModel(provider, model)
+    if (profile === undefined || selected === undefined) return undefined
+    const effort = options.reasoningEffort ?? profile.reasoning
+    const manualThinking = usesManualClaudeThinking(selected, effort)
+    return {
+      maxOutputTokens: selected.maxTokens,
+      ...manualThinking ? { minOutputTokens: MANUAL_THINKING_MIN_TOKENS } : {},
+    }
+  }
+
+  /** Omit historical reasoning blocks that pi-ai's transformMessages will discard as foreign/unreplayed. */
+  private projectForPricingWithSnapshot(
+    snapshot: PiAiSnapshot,
+    provider: string,
+    model: string,
+    options: GenerateOptions,
+  ): GenerateOptions {
+    const selected = snapshot.models.getModel(provider, model)
+    if (selected === undefined) return options
+    let messages: GenerateOptions['messages'] | undefined
+    for (let index = 0; index < options.messages.length; index++) {
+      const message = options.messages[index]
+      if (message?.role !== 'assistant' || !message.content.some(block => block.type === 'reasoning')) {
+        if (messages !== undefined && message !== undefined) messages.push(message)
+        continue
+      }
+      const reconstructed = toPiAssistant(message)
+      const sameModel = reconstructed.provider === selected.provider
+        && reconstructed.api === selected.api
+        && reconstructed.model === selected.id
+      if (sameModel) {
+        if (messages !== undefined) messages.push(message)
+        continue
+      }
+      messages ??= options.messages.slice(0, index)
+      messages.push({
+        ...message,
+        content: message.content.filter(block => block.type !== 'reasoning'),
+      })
+    }
+    return messages === undefined ? options : { ...options, messages }
+  }
+
+  private async preflightImagesWithSnapshot(
+    snapshot: PiAiSnapshot,
+    provider: string,
+    model: string,
+    options: GenerateOptions,
+  ): Promise<void> {
+    const profile = snapshot.profiles.get(provider)
+    const selected = snapshot.models.getModel(provider, model)
+    if (profile === undefined || selected === undefined || !selected.input.includes('image')) return
+    const attachments = this.config.resolveAttachments?.()
+    if (attachments === undefined) return
+    await preflightPiImageBudget(options, {
+      attachments,
+      resolveImageAccess: ref => this.config.resolveImageAccess?.(attachments, ref),
+      maxRequestImageBytes: profile.maxRequestImageBytes,
+      maxRequestImages: profile.maxRequestImages,
+      imageOffloadCountQuantum: profile.imageOffloadCountQuantum,
+      requestImagePolicy: resolveImageRequestBudget(selected, profile),
+    })
+  }
+
   override prepareCall(provider: string, model: string, _signal?: AbortSignal): Promise<PreparedAdapterCall> {
     const snapshot = this.current()
     return Promise.resolve({
       model: this.modelInfo(snapshot, provider, model),
       imageRequestPricing: () => this.pricingFor(snapshot, provider, model),
+      outputCapBounds: options => this.outputCapBoundsFor(snapshot, provider, model, options),
+      projectForPricing: options => this.projectForPricingWithSnapshot(snapshot, provider, model, options),
+      preflightImages: options => this.preflightImagesWithSnapshot(snapshot, provider, model, options),
       stream: options => this.streamWithSnapshot(options, snapshot),
     })
   }
@@ -526,8 +644,16 @@ export class PiAiAdapter extends LlmAdapter {
           imageOffloadCountQuantum: profile.imageOffloadCountQuantum,
           requestImagePolicy: resolveImageRequestBudget(model, profile),
         }, onReplayDegrade, updates.systemPromptUpdate === 'in-history', prefixDigests)
-      const manualThinking = model.reasoning && reasoning !== undefined && reasoning !== 'off'
-        && (model as Model<'anthropic-messages'>).compat?.forceAdaptiveThinking !== true
+      const manualThinking = usesManualClaudeThinking(model, reasoning)
+      const effectiveMaxTokens = options.maxTokens === undefined
+        ? undefined
+        : Math.min(model.maxTokens, options.maxTokens)
+      if (manualThinking && effectiveMaxTokens !== undefined && effectiveMaxTokens < MANUAL_THINKING_MIN_TOKENS) {
+        throw new LlmError(
+          `output cap ${effectiveMaxTokens} is below the ${MANUAL_THINKING_MIN_TOKENS}-token minimum required for manual thinking on provider "${options.provider}" model "${options.model}"`,
+          'INVALID_REQUEST',
+        )
+      }
       const { context, digest } = bindThinkingToPrefix(converted, model.api, prefixDigests, manualThinking, (count) => {
         this.config.onThinkingOmitted?.({ provider: options.provider, model: options.model, count })
       })
@@ -537,17 +663,22 @@ export class PiAiAdapter extends LlmAdapter {
       // LlmRuntime and compaction-basic already fit explicit maxTokens into
       // model.contextWindow. Clearing contextWindow on the dispatch descriptor
       // disables pi-ai's uncalibrated chars/3.5 clampMaxTokensToContext pass
-      // (replayed assistant history carries zeroed usage), while bounding
-      // maxTokens keeps manual Anthropic/Bedrock thinking adjustments inside
-      // the fitted cap. Real model.contextWindow still reaches toStreamChunks.
-      const dispatchModel: Model<Api> = options.maxTokens === undefined
+      // (replayed assistant history carries zeroed usage), while passing
+      // effectiveMaxTokens to both dispatchModel and streamSimple keeps every
+      // protocol and manual thinking adjustment within model.maxTokens. Real
+      // model.contextWindow still reaches toStreamChunks.
+      const dispatchModel: Model<Api> = effectiveMaxTokens === undefined
         ? model
-        : { ...model, contextWindow: 0, maxTokens: Math.min(model.maxTokens, options.maxTokens) }
+        : { ...model, contextWindow: 0, maxTokens: effectiveMaxTokens }
       const events = snapshot.models.streamSimple(dispatchModel, context, {
         ...profileOptions(profile, reasoning, apiKey, model.api),
-        onResponse: (response) => { lastResponse = response },
+        onResponse: (response) => {
+          lastResponse = response
+          watchdog.pulse()
+        },
+        onProviderStreamEvent: () => { watchdog.pulse() },
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
-        ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
+        ...effectiveMaxTokens === undefined ? {} : { maxTokens: effectiveMaxTokens },
         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
         signal: watchdog.signal,
         headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),

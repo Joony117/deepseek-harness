@@ -963,6 +963,10 @@ describe('mapStopReason / mapUsage', () => {
     ['OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)', 'stop.MALFORMED_RESPONSE', EMPTY_RESPONSE_CODE],
     ['Provider stopped with: MALFORMED_FUNCTION_CALL', 'MALFORMED_FUNCTION_CALL', 'PI_AI_ERROR'],
     ['Throttling error: Too many tokens, please wait before trying again.', undefined, 'RATE_LIMIT'],
+    ['Service unavailable: Bedrock overloaded', undefined, 'SERVER'],
+    ['Internal server error: Bedrock stream reset', undefined, 'SERVER'],
+    ['Provider finish_reason: network_error', 'network_error', 'TRANSPORT'],
+    ['429 Too many tokens per minute', undefined, 'RATE_LIMIT'],
     // Claude 5.6 and later could not match a strict tool schema or output format.
     ['Claude\'s output did not match a strict schema (schema_enforcement_failed); the request can be sent again', 'schema_enforcement_failed', 'SERVER'],
     // A Responses `response.failed` event, a Responses `error` event, and a Chat Completions SSE error.
@@ -1001,6 +1005,7 @@ describe('mapStopReason / mapUsage', () => {
       ['a 413 the body does not name', '{"error":{"message":"body rejected"}}', 413, 'INVALID_REQUEST'],
       ['a 404 quoting a 403', 'gateway API error (404): {"message":"upstream status 403"}', 404, 'PI_AI_ERROR'],
       ['a 429 whose body reports an exhausted quota', 'gateway API error (429): insufficient_quota', 429, 'QUOTA'],
+      ['a 429 whose body says too many tokens per minute', 'gateway API error (429): Too many tokens per minute', 429, 'RATE_LIMIT'],
     ] as const)('classifies %s by the reported status', (_label, errorMessage, status, code) => {
       expect(failure(errorMessage, { status })).toEqual({ kind: 'error', failure: { message: errorMessage, code, status } })
     })
@@ -1153,7 +1158,7 @@ describe('mapStopReason / mapUsage', () => {
     })
   })
 
-  it('maps cache fields only when nonzero', () => {
+  it('maps cache and reasoning fields only when nonzero', () => {
     expect(mapUsage(usage(10, 5, 8, 2))).toEqual({
       inputTokens: 10,
       outputTokens: 5,
@@ -1162,6 +1167,17 @@ describe('mapStopReason / mapUsage', () => {
       cacheWriteTokens: 2,
     })
     expect(mapUsage(usage(10, 5))).toEqual({ inputTokens: 10, outputTokens: 5, totalTokens: 15 })
+    expect(mapUsage({ ...usage(10, 12), reasoning: 7 })).toEqual({
+      inputTokens: 10,
+      outputTokens: 12,
+      totalTokens: 22,
+      reasoningTokens: 7,
+    })
+    expect(mapUsage({ ...usage(10, 12), reasoning: 0 })).toEqual({
+      inputTokens: 10,
+      outputTokens: 12,
+      totalTokens: 22,
+    })
   })
 })
 

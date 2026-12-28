@@ -22,12 +22,16 @@ import { toPiReplayState } from './replay.ts'
  *   when non-zero (pi-ai reports zeros, not absence).
  */
 export function mapUsage(usage: PiUsage): TokenUsage {
+  const hasReasoning = typeof usage.reasoning === 'number'
+    && Number.isSafeInteger(usage.reasoning)
+    && usage.reasoning > 0
   return {
     inputTokens: usage.input,
     outputTokens: usage.output,
     totalTokens: usage.totalTokens,
     ...usage.cacheRead > 0 ? { cacheReadTokens: usage.cacheRead } : {},
     ...usage.cacheWrite > 0 ? { cacheWriteTokens: usage.cacheWrite } : {},
+    ...hasReasoning ? { reasoningTokens: usage.reasoning } : {},
   }
 }
 
@@ -55,7 +59,7 @@ function transportCode(message: string): Extract<BuiltinLlmFailureCode, 'TIMEOUT
   // finish_reason`). The connection dropped mid-response, so this is a transport
   // truncation, not a model-level error.
   if (/stream ended (?:before|without)\b/i.test(message)) return 'TRANSPORT'
-  if (/\b(?:network|connection|socket|fetch)\b|\bECONN[A-Z]+\b/i.test(message)
+  if (/\b(?:network(?:_error)?|connection|socket|fetch)\b|\bECONN[A-Z]+\b/i.test(message)
     || /\b(?:other side closed|HTTP2 request did not get a response|WebSocket closed unexpectedly)\b/i.test(message)
     // undici renders a mid-stream socket drop as `terminated`; Node's stream
     // layer says `Premature close`.
@@ -93,7 +97,9 @@ function classifyPiAiError(message: string, status?: number, rawStopReason?: str
   if (status === undefined && rawStopReason === 'MALFORMED_RESPONSE') return 'SERVER'
   // pi-ai gives the same Gemini stop this wording when OpenRouter relays it as a completed turn without visible output.
   if (status === undefined && /returned an empty response/i.test(message)) return EMPTY_RESPONSE_CODE
+  if (status === undefined && rawStopReason === 'network_error') return 'TRANSPORT'
   if (status === undefined && /^Throttling error:/i.test(message)) return 'RATE_LIMIT'
+  if (status === undefined && /^(?:Service unavailable|Internal server error):/i.test(message)) return 'SERVER'
   // Claude 5.6 and later end a generation that cannot match a strict schema with this stop; the request is valid.
   if (status === undefined && /schema_enforcement_failed/i.test(message)) return 'SERVER'
   return transportCode(message) ?? 'PI_AI_ERROR'
@@ -174,7 +180,16 @@ function responseFacts(
  *   to non-retryable `PI_AI_ERROR` failures.
  */
 export function mapStopReason(message: AssistantMessage, contextWindow?: number, response?: ProviderResponse): FinishReason {
-  const piAiOverflow = isContextOverflow(message, contextWindow)
+  const failed = message.stopReason === 'error' && message.errorMessage !== undefined
+    ? failedResponse(message.errorMessage, response)
+    : undefined
+  const leadingStatus = message.stopReason === 'error' && message.errorMessage !== undefined
+    ? LEADING_HTTP_STATUS.exec(message.errorMessage)?.[0]
+    : undefined
+  // An authoritative HTTP 429 is throttling/quota rather than context overflow;
+  // pi-ai's generic `/too many tokens/i` regex otherwise traps TPM limits.
+  const isHttp429 = failed?.status === 429 || (failed === undefined && leadingStatus === '429')
+  const piAiOverflow = !isHttp429 && isContextOverflow(message, contextWindow)
   const harnessOverflow = message.stopReason === 'error'
     && message.errorMessage !== undefined
     && isContextWindowExceededError(message.errorMessage)

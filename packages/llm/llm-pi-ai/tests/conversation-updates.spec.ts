@@ -228,7 +228,30 @@ describe('serialized conversation updates', () => {
       messages: [system('initial'), user('first'), system('updated')],
     })
     expect(requests[0]).toMatchObject({ messages: [
-      { role: 'system', content: 'initial' }, { role: 'user', content: [{ type: 'text', text: 'first' }] },
+      { role: 'system', content: 'initial' },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'first' },
+          { type: 'text', text: '<system-reminder>\nupdated\n</system-reminder>' },
+        ],
+      },
+    ] })
+  })
+
+  it('does not merge a late system reminder across an intervening assistant turn on DeepSeek V4 Pro', async () => {
+    const { requests } = await send('deepseek', 'deepseek-v4-pro', {
+      messages: [
+        system('initial'),
+        user('first'),
+        createAssistantMessage({ source: { provider: 'deepseek', model: 'deepseek-v4-pro' }, content: [{ type: 'text', text: 'answer' }] }),
+        system('updated'),
+      ],
+    })
+    expect(requests[0]).toMatchObject({ messages: [
+      { role: 'system', content: 'initial' },
+      { role: 'user', content: [{ type: 'text', text: 'first' }] },
+      expect.objectContaining({ role: 'assistant' }),
       { role: 'user', content: '<system-reminder>\nupdated\n</system-reminder>' },
     ] })
   })

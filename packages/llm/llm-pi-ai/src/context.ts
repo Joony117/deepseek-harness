@@ -338,14 +338,22 @@ export function toPiContext(
     : toPiContextWithImages(options, images, supportsMidConvoSystemMessages, onReplayDegrade, prefixDigests)
 }
 
-async function toPiContextWithImages(
+/**
+ * Validate route image count and encoded-byte budgets against durable request
+ * versions, returning those versions and the post-system-prompt message slice.
+ * @param options - projected request containing one or more retained images.
+ * @param images - attachment provider and route image limits.
+ * @returns split prompt plus resolved request image versions.
+ * @throws {LlmError} `IMAGE_OFFLOAD_REQUIRED` when retained occurrences exceed the route budget.
+ */
+export async function preflightPiImageBudget(
   options: GenerateOptions,
   images: PiImageRequestContext,
-  supportsMidConvoSystemMessages: boolean,
-  onReplayDegrade?: (reason: string) => void,
-  prefixDigests?: PrefixDigests,
-): Promise<PiContext> {
-  const { attachments, resolveImageAccess, maxRequestImageBytes, maxRequestImages, imageOffloadCountQuantum } = images
+): Promise<{
+  split: SystemPromptSplit
+  requestImages: ReadonlyMap<AttachmentId, RequestImageAttachment>
+}> {
+  const { attachments, maxRequestImageBytes, maxRequestImages, imageOffloadCountQuantum } = images
   const requestImagePolicy = images.requestImagePolicy ?? {
     maxPixels: DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET,
     maxWidth: DEFAULT_REQUEST_IMAGE_MAX_WIDTH,
@@ -366,6 +374,18 @@ async function toPiContextWithImages(
     ...imageOffloadCountQuantum === undefined ? {} : { countQuantum: imageOffloadCountQuantum },
   }, 'pi-ai request images exceed the route image budget')
   if (failure !== undefined) throw LlmError.fromFailure(failure)
+  return { split, requestImages }
+}
+
+async function toPiContextWithImages(
+  options: GenerateOptions,
+  images: PiImageRequestContext,
+  supportsMidConvoSystemMessages: boolean,
+  onReplayDegrade?: (reason: string) => void,
+  prefixDigests?: PrefixDigests,
+): Promise<PiContext> {
+  const { resolveImageAccess } = images
+  const { split, requestImages } = await preflightPiImageBudget(options, images)
   const exactMessages = projectOffloadedImages(
     split.messages,
     ref => offloadedImageText(ref, resolveImageAccess(ref)),

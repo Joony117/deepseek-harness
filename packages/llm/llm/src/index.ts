@@ -34,7 +34,7 @@ import type { ProviderRequestId, ProviderTraceId } from './brand.ts'
 import { callConfigEquals } from './call-config.ts'
 import type { ConfigureCall, LlmCallConfig, LlmCallConfigAdapterDefaults } from './call-config.ts'
 import { estimateRequestInputTokens, fitOutputCap } from './output-cap.ts'
-import { HarnessError } from './error.ts'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, HarnessError, isHarnessError } from './error.ts'
 import type { BuiltinLlmFailureCode } from './error.ts'
 import { normalizeLlmFailure } from './adapter-failure.ts'
 import {
@@ -181,12 +181,26 @@ export interface PreparedLlmCall {
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
 }
 
+/** Adapter-owned output-cap bounds for fitting one prepared request. */
+export interface AdapterOutputCapBounds {
+  /** Maximum output tokens the model can generate, separate from durable request defaults. */
+  readonly maxOutputTokens?: number
+  /** Smallest valid output cap required by the request's active wire mode (for example manual Claude thinking). */
+  readonly minOutputTokens?: number
+}
+
 /** One adapter-owned model-resolution generation bound to its eventual stream call. */
 export interface PreparedAdapterCall {
   /** Exact model metadata from the same adapter generation as {@link stream}. */
   readonly model: LlmResolvedModelInfo
   /** Resolve image pricing from this generation only when projected images need it. */
   imageRequestPricing?(): LlmImageRequestPricing | undefined
+  /** Resolve output-cap capability bounds for one request without altering durable call defaults. */
+  outputCapBounds?(options: GenerateOptions): AdapterOutputCapBounds | undefined
+  /** Project request history for input-token fitting by omitting blocks this route will drop on replay. */
+  projectForPricing?(options: GenerateOptions): GenerateOptions
+  /** Validate route image count and byte budgets before reporting a generic context overflow. */
+  preflightImages?(options: GenerateOptions): Promise<void> | void
   /** Dispatch through that generation without re-reading dynamic connection facts. */
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
 }
@@ -1149,22 +1163,56 @@ export class LlmRuntime extends TypertRemoteService {
         : Object.isFrozen(options)
           ? deepFreeze({ ...options, ...resolvedConfig })
           : { ...options, ...resolvedConfig }
-      let projectedOptions = this.projectRequest(resolvedOptions, modelInfo)
+      const projectedOptions = this.projectRequest(resolvedOptions, modelInfo)
+      let adapterOptions = this.forAdapter(projectedOptions, adapter)
       const contextWindow = modelInfo.context?.contextWindow
+      const bounds = adapterCall.outputCapBounds?.(adapterOptions)
+      let ceiling = adapterOptions.maxTokens
+      if (bounds?.maxOutputTokens !== undefined) {
+        ceiling = ceiling === undefined
+          ? bounds.maxOutputTokens
+          : Math.min(ceiling, bounds.maxOutputTokens)
+      }
+      const minOutputTokens = bounds?.minOutputTokens
+      if (ceiling !== undefined && minOutputTokens !== undefined && ceiling < minOutputTokens) {
+        throw new LlmError(
+          `output cap ${ceiling} is below the ${minOutputTokens}-token minimum required for provider "${options.provider}" model "${options.model}"`,
+          'INVALID_REQUEST',
+        )
+      }
+      const hasImages = adapterOptions.messages.some(message => contentHasImage(message.content))
       let pricing: LlmImageRequestPricing | undefined
-      if (projectedOptions.maxTokens !== undefined && contextWindow !== undefined
-        && projectedOptions.messages.some(message => contentHasImage(message.content))) {
+      if (ceiling !== undefined && contextWindow !== undefined && hasImages) {
         pricing = adapterCall.imageRequestPricing === undefined
           ? adapter.imageRequestPricing(options.provider, options.model)
           : adapterCall.imageRequestPricing()
       }
-      const maxTokens = fitOutputCap(projectedOptions, contextWindow, pricing)
-      if (maxTokens !== undefined && projectedOptions.maxTokens !== undefined && maxTokens < projectedOptions.maxTokens) {
-        projectedOptions = { ...projectedOptions, maxTokens }
-        if (Object.isFrozen(resolvedOptions)) Object.freeze(projectedOptions)
+      const pricingOptions = adapterCall.projectForPricing === undefined
+        ? adapterOptions
+        : adapterCall.projectForPricing(adapterOptions)
+      let maxTokens: number | undefined
+      try {
+        maxTokens = fitOutputCap(
+          ceiling === undefined ? pricingOptions : { ...pricingOptions, maxTokens: ceiling },
+          contextWindow,
+          pricing,
+          minOutputTokens,
+        )
+      } catch (error: unknown) {
+        if (isHarnessError(error) && error.code === CONTEXT_WINDOW_EXCEEDED_CODE
+          && hasImages && adapterCall.preflightImages !== undefined) {
+          await adapterCall.preflightImages(adapterOptions)
+        }
+        throw error
+      }
+      if (maxTokens !== undefined && maxTokens !== adapterOptions.maxTokens) {
+        adapterOptions = { ...adapterOptions, maxTokens }
+        if (Object.isFrozen(resolvedOptions)) Object.freeze(adapterOptions)
+      }
+      if (maxTokens !== undefined && ceiling !== undefined && maxTokens < ceiling) {
         lowered = maxTokens
       }
-      const stream = adapterCall.stream(this.forAdapter(projectedOptions, adapter))
+      const stream = adapterCall.stream(adapterOptions)
       iterator = stream[Symbol.asyncIterator]()
     } catch (error: unknown) {
       yield adapterFailureChunk(error, options.signal)
