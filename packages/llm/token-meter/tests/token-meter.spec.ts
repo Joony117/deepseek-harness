@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from 'vitest'
+import { assert, describe, expect, expectTypeOf, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { AssistantStreamAccumulator, createAssistantMessage, createUserMessage, createSystemMessage, type ToolCallId, createMessage } from '@deepseek-ai/dsh-llm'
@@ -334,6 +334,29 @@ describe('replay anchors and surface folds', () => {
     expect(() => {
       ;((result.baseline as { usage: { inputTokens: number } }).usage.inputTokens) = 1
     }).toThrow(TypeError)
+  })
+
+  it('detaches nested provider usage and positional nodes on every measurement', async () => {
+    const ctx = meterContext()
+    const service = meter()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('nested-usage') })
+    const usage = { ...USAGE, providerDetail: { counts: [1, 2] } }
+    appendSuccessfulCall(session, header('deepseek-v4-flash'), { usage })
+
+    const first = service.measure(session)
+    const second = service.measure(session)
+    expect(first).toEqual(second)
+    expect(first.nodes[0]).not.toBe(second.nodes[0])
+    expect(first.baseline).toMatchObject({ kind: 'usage', usage })
+    assert(first.baseline.kind === 'usage' && second.baseline.kind === 'usage')
+    const saved = first.baseline.usage as typeof usage
+    const next = second.baseline.usage as typeof usage
+    expect(saved).not.toBe(next)
+    expect(saved.providerDetail).not.toBe(next.providerDetail)
+    expect(saved.providerDetail.counts).not.toBe(usage.providerDetail.counts)
+    expect(Object.isFrozen(saved.providerDetail)).toBe(true)
+    expect(Object.isFrozen(saved.providerDetail.counts)).toBe(true)
+    expect(() => saved.providerDetail.counts.push(3)).toThrow(TypeError)
   })
 
   it('selects a heuristic anchor when provider usage would undercut its scale', async () => {

@@ -429,8 +429,24 @@ describe('projectToolUpdates', () => {
     const tools = [search]
     const projected = projectToolUpdates(messages, tools, 'in-history', { tools, updates: [] })
     expect(projected.messages).toBe(messages)
-    expect(projected.tools).toEqual(tools)
+    expect(projected.tools).toBe(tools)
     expect(projectToolUpdates(messages, tools, undefined).messages).toBe(messages)
+  })
+
+  it.each(['addition-only', 'in-history'] as const)('reuses only identical ordered declarations on %s routes', (mode) => {
+    const tools = Object.freeze([search, fetch])
+    const history = { tools: [search, fetch], updates: [] }
+    const earlier = developer([{ type: 'tool-addition', toolName: 'search' }])
+    const projected = projectToolUpdates([earlier, prompt], tools, mode, history)
+    expect(projected.messages).toEqual([prompt])
+    expect(projected.tools).toBe(tools)
+
+    const reordered = projectToolUpdates([prompt], tools, mode, { tools: [fetch, search], updates: [] })
+    expect(reordered.tools).toEqual([fetch, search])
+    const replacement = { ...fetch, deferLoading: true as const }
+    const changed = projectToolUpdates([prompt], tools, mode, { tools: [search, replacement], updates: [] })
+    expect(changed.tools?.[1]).toBe(replacement)
+    expect(projectToolUpdates([prompt], undefined, mode, { tools: [], updates: [] }).tools).toEqual([])
   })
 
   it('strips deferred loading and developer updates when the route declares no mode', () => {

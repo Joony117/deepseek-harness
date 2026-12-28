@@ -142,6 +142,26 @@ describe('request projection pricing', () => {
     expect(measurement.nodes[0]?.tokens).toBeGreaterThan(estimateMessage(message))
   })
 
+  it('prices an unchanged mixed file and image anchor exactly like its public nodes', async () => {
+    const { meter, session } = await harness(() => fixedPricing)
+    const message = createUserMessage({
+      content: [
+        { type: 'file', attachment: fileRef('archive.zip') },
+        { type: 'image', attachment: imageRef('photo') },
+      ],
+      source: { kind: 'user' },
+    })
+    session.append('user/message', message, { surfaceOp: 'append' })
+    const route = header('vision')
+    const before = meter.measure(session, route)
+    appendSuccessfulCall(session, route, { inputTokens: 10_000, outputTokens: 1 })
+    const after = meter.measure(session)
+    expect(after.baseline.kind).toBe('usage')
+    expect(after.nodes[0]).toEqual(before.nodes[0])
+    // The recorded stream is empty, so only the durable answer adds pressure.
+    expect(after.surfaceDeltaTokens).toBe(after.nodes[1]?.tokens)
+  })
+
   it('prices a first multimodal request estimate with the routed visual tokens', async () => {
     const { ctx, meter, session } = await harness(() => fixedPricing)
     const message = imageMessage('photo')

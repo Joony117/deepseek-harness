@@ -37,7 +37,7 @@ import { advanceMeasurement, measurementProjectionDefinition } from './measureme
 import type { MeasurementState } from './measurement-projection.ts'
 import { commitSurfaceTokens, planSurfaceTokens } from './surface-fold.ts'
 import type { MeterSurfaceNode } from './surface-fold.ts'
-import { priceSurface } from './route-pricing.ts'
+import { priceSurface, priceSurfaceTokens } from './route-pricing.ts'
 
 export type * from './types.ts'
 
@@ -52,12 +52,17 @@ interface ReplayState {
   pendingMeasurement: MeasurementState
 }
 
-/** Sum disjoint provider usage buckets without double-counting reasoning output. */
-function usageTokens(usage: TokenUsage): number {
-  return usage.inputTokens
-    + (usage.cacheReadTokens ?? 0)
-    + (usage.cacheWriteTokens ?? 0)
-    + usage.outputTokens
+/** Use disjoint provider buckets only when they cover the full estimated anchor. */
+function anchorBaseline(usage: TokenUsage | null, estimatedTokens: number): TokenMeasurementBaseline {
+  if (usage !== null) {
+    const tokens = usage.inputTokens
+      + (usage.cacheReadTokens ?? 0)
+      + (usage.cacheWriteTokens ?? 0)
+      + usage.outputTokens
+    // Provider extensions can contain nested data owned by the replay projection.
+    if (tokens >= estimatedTokens) return { kind: 'usage', tokens, usage: structuredClone(usage) }
+  }
+  return { kind: 'estimated', tokens: estimatedTokens }
 }
 
 /** Compare optional envelopes so a headerless estimate can track later surface deltas. */
@@ -163,15 +168,12 @@ export class TokenMeter extends Service {
       // Matching headers share one route, so the anchored snapshot reprices
       // under the same pricing as the current surface and the signed delta
       // compares like with like.
-      const anchorSurfaceTokens = priceSurface(state.anchorNodes, pricing, fileText).surfaceTokens
+      const anchorSurfaceTokens = priceSurfaceTokens(state.anchorNodes, pricing, fileText)
         + anchor.assistantTokens
       const estimatedAnchorTokens = estimateToolsTokens(header) + anchorSurfaceTokens
-      const usage = anchor.usage
       // Signed heuristic deltas remain conservative only from an anchor
       // that is at least as large as the matching full heuristic price.
-      baseline = usage !== null && usageTokens(usage) >= estimatedAnchorTokens
-        ? { kind: 'usage', tokens: usageTokens(usage), usage }
-        : { kind: 'estimated', tokens: estimatedAnchorTokens }
+      baseline = anchorBaseline(anchor.usage, estimatedAnchorTokens)
       surfaceDeltaTokens = surface.surfaceTokens - anchorSurfaceTokens
     } else if (header === undefined && surface.surfaceTokens === 0) {
       baseline = { kind: 'none', tokens: 0 }
@@ -184,14 +186,14 @@ export class TokenMeter extends Service {
       surfaceDeltaTokens = 0
     }
 
-    return deepFreeze(structuredClone({
+    return deepFreeze({
       logRevision: state.consumedEvents,
       baseline,
       surfaceDeltaTokens,
       totalTokens: Math.max(0, baseline.tokens + surfaceDeltaTokens),
       surfaceTokens: surface.surfaceTokens,
       nodes: surface.nodes,
-    }))
+    })
   }
 
   /** Resolve the routed model's image pricing, when the llm service and route declare one. */

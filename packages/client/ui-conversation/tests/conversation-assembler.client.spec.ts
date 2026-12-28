@@ -134,6 +134,7 @@ function transientChunk(
   turn: number,
   step: number,
   chunk: StreamChunk,
+  attemptId = brandString<LlmAttemptId>('test-attempt'),
 ): SessionEventLikeEntry {
   return {
     type: 'transient',
@@ -141,7 +142,7 @@ function transientChunk(
       type: 'assistant/live-chunk',
       seq,
       time: 1_700_000_000_000 + seq,
-      data: { attemptId: brandString<LlmAttemptId>('test-attempt'), turn, step, chunk },
+      data: { attemptId, turn, step, chunk },
     },
   }
 }
@@ -900,6 +901,38 @@ describe('ConversationNodeAssembler', () => {
     expect(updates.mock.calls.filter(([, match]) => (
       match.event.type === 'assistant/live-chunk'
     ))).toHaveLength(1)
+  })
+
+  it('retires only the indexed attempt across window changes without enumerating loaded inputs', () => {
+    const assembler = new ConversationNodeAssembler(new TestEventDefinitions([]), new TestViewDefinitions([]))
+    const first = brandString<LlmAttemptId>('first')
+    const second = brandString<LlmAttemptId>('second')
+    const chunk = (seq: number, id: LlmAttemptId) => transientChunk(seq, 1, 1, {
+      type: 'text-delta', index: 0, text: 'delta',
+    }, id)
+    const start = input(at(SessionSeq(1), 'step/start', { turn: 1, step: 1 }))
+    assembler.replaceWindow([chunk(1.3, first), chunk(1.4, second)], true)
+    assembler.prepend([start, chunk(1.2, first)], false)
+    assembler.append(chunk(1.5, first))
+    assembler.append(chunk(1.6, second))
+    expect(assembler.append(chunk(1.6, first))).toBe('none')
+
+    const inputs = assembler['inputs']
+    const scan = vi.spyOn(inputs, 'values')
+    expect(assembler.settleAssistant(first)).toBe('immediate')
+    expect(assembler.settleAssistant(first)).toBe('none')
+    expect(scan).not.toHaveBeenCalled()
+    scan.mockRestore()
+    expect([...inputs.keys()].sort((a, b) => a - b)).toEqual([1, 1.4, 1.6])
+
+    assembler.rebuildRegistry()
+    expect(assembler.settleAssistant(second)).toBe('immediate')
+    expect([...inputs.values()]).toEqual([start])
+    assembler.append(chunk(1.5, first))
+    assembler.replaceWindow([start, chunk(1.5, second)], false)
+    expect(assembler.settleAssistant(first)).toBe('none')
+    expect(assembler.settleAssistant(second)).toBe('immediate')
+    expect([...inputs.values()]).toEqual([start])
   })
 
   it('settles one Assistant attempt without replacing unrelated Contexts', () => {

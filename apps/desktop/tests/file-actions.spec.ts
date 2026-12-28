@@ -169,6 +169,44 @@ it('reports a synchronous Chromium launch failure and releases pending listeners
   expect(f.owner.webContents.listenerCount('did-start-navigation')).toBe(0)
 })
 
+it('returns one exact-size owned image from multiple chunk views at the byte limit', async () => {
+  vi.stubEnv('DSH_DESKTOP_IMAGE_READ_MAX_BYTES', '4')
+  const f = harness(await directory())
+  const source = new Uint8Array([99, 0, 128, 255, 10, 99])
+  const response = new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(source.subarray(1, 3))
+      controller.enqueue(source.subarray(3, 5))
+      controller.close()
+    },
+  }), { headers: { 'content-type': 'image/gif' } })
+  vi.stubGlobal('fetch', async () => response)
+  const concat = vi.spyOn(Buffer, 'concat')
+  try {
+    const result = await f.invoke(DESKTOP_IPC.clipboardImageRead, 'https://images.example/original.gif') as {
+      bytes: Uint8Array
+      mediaType: string
+    }
+    expect(concat).not.toHaveBeenCalled()
+    source.fill(0)
+    expect(result).toEqual({ bytes: new Uint8Array([0, 128, 255, 10]), mediaType: 'image/gif' })
+    expect(result.bytes.buffer.byteLength).toBe(4)
+    expect(result.bytes.byteOffset).toBe(0)
+  } finally {
+    concat.mockRestore()
+  }
+})
+
+it('rejects an oversized clipboard image before assembling the byte array', async () => {
+  vi.stubEnv('DSH_DESKTOP_IMAGE_READ_MAX_BYTES', '3')
+  const f = harness(await directory())
+  vi.stubGlobal('fetch', async () => new Response(new Uint8Array([0, 128, 255, 10])))
+  await expect(f.invoke(DESKTOP_IPC.clipboardImageRead, 'https://images.example/large.gif'))
+    .rejects.toThrow('exceeds the download limit')
+  expect(f.owner.listenerCount('closed')).toBe(0)
+  expect(f.owner.webContents.listenerCount('did-start-navigation')).toBe(0)
+})
+
 it('aborts original-image reads on window navigation and releases lifecycle listeners', async () => {
   const f = harness(await directory())
   let signal!: AbortSignal

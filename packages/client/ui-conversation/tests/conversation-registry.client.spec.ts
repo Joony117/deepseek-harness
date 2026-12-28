@@ -94,6 +94,7 @@ function fakeSessions(ctx: Context): {
     ids: [],
     byId: {},
     phase: 'ready',
+    state: 'idle',
     projectionsBySession: {},
   })
   const reference = {
@@ -197,10 +198,12 @@ async function bootChunkProbe(isActive: (snapshot: number) => boolean = () => fa
   const conversation = uiConversation.binding(binding)
   conversation.activate('chat')
   const source = binding.eventSource as MutableSessionEventSource
-  const append = (seq: number): void => source.append({ type: 'transient', event: {
-    seq: SessionSeq(seq), time: seq, type: 'assistant/live-chunk',
-    data: { attemptId: brandString<LlmAttemptId>('chunk'), turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' } },
-  } })
+  const append = (seq: number): void => {
+    source.append({ type: 'transient', event: {
+      seq: SessionSeq(seq), time: seq, type: 'assistant/live-chunk',
+      data: { attemptId: brandString<LlmAttemptId>('chunk'), turn: 1, step: 1, chunk: { type: 'text-delta', index: 0, text: 'a' } },
+    } })
+  }
   return { retained, conversation, append, apply, views }
 }
 
@@ -1095,9 +1098,11 @@ describe('Conversation registries', () => {
     await Promise.resolve()
     const conversation = uiConversation.binding(binding)
     const source = binding.eventSource as MutableSessionEventSource
-    const append = (turn: number) => source.append({
-      type: 'event', event: { type: 'turn/start', seq: SessionSeq(turn), time: turn, data: { turn } },
-    })
+    const append = (turn: number) => {
+      source.append({
+        type: 'event', event: { type: 'turn/start', seq: SessionSeq(turn), time: turn, data: { turn } },
+      })
+    }
     conversation.activate('recovery-probe')
     append(1)
     expect(apply).toHaveBeenCalledOnce()

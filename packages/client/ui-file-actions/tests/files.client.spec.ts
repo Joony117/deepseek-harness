@@ -99,6 +99,29 @@ describe('file actions', () => {
     await expect(pending).rejects.toThrow()
     expect(bridge.save).not.toHaveBeenCalled()
   })
+  it.each([false, true])('reuses the exact Desktop image view unless its buffer is shared (shared=%s)', async (shared) => {
+    const bridge = native(), actions = new BrowserFileActions(bridge)
+    const storage = shared ? new SharedArrayBuffer(5) : new ArrayBuffer(5)
+    const source = new Uint8Array(storage)
+    source.set([99, 0, 128, 255, 99])
+    const bytes = source.subarray(1, 4)
+    vi.mocked(bridge.readClipboardImage).mockResolvedValue({ bytes, mediaType: 'image/png' })
+    const received = vi.fn()
+    vi.stubGlobal('Blob', class extends Blob {
+      constructor(parts: BlobPart[], options: BlobPropertyBag) {
+        super(parts, options)
+        received(parts[0], this.size, this.type)
+      }
+    })
+    await actions.copyImage({ url: 'https://images.example/original.png' })
+    expect(received).toHaveBeenCalledWith(new Uint8Array([0, 128, 255]), 3, 'image/png')
+    const part = received.mock.calls[0]?.[0] as Uint8Array
+    expect(part.buffer).toBeInstanceOf(ArrayBuffer)
+    if (shared) expect(part).not.toBe(bytes)
+    else expect(part).toBe(bytes)
+    actions.dispose()
+  })
+
   it('converts a browser-decodable original to PNG for the browser clipboard in Desktop', async () => {
     vi.stubGlobal('Blob', NodeBlob)
     const bitmap = fakeImage(2, 3)

@@ -38,6 +38,26 @@ describe('BlockAssembler', () => {
     expect(assembler.blocks()).toEqual([{ type: 'text', text: 'hi' }])
   })
 
+  it('releases closed text and tool fragments while other blocks continue streaming', () => {
+    const assembler = new BlockAssembler()
+    const id = brandString<ToolCallId>('call')
+    const text = { type: 'text' as const, text: 'final' }
+    const tool = { type: 'tool-call' as const, id, name: 'echo', arguments: '{}' }
+    assembler.push({ type: 'text-delta', index: 0, text: 'draft' })
+    assembler.push({ type: 'tool-call-delta', index: 1, id, argumentsDelta: '{"draft":' })
+    assembler.push({ type: 'reasoning-delta', index: 2, text: 'still open' })
+    assembler.push({ type: 'block-end', index: 0, block: text })
+    assembler.push({ type: 'block-end', index: 1, block: tool })
+    assembler.push({ type: 'text-delta', index: 0, text: 'late' })
+    assembler.push({ type: 'tool-call-delta', index: 1, id, argumentsDelta: 'true}' })
+
+    expect(assembler['partials'].get(0)?.text).toBe('')
+    expect(assembler['partials'].get(1)?.toolCallArguments).toBe('')
+    const open = { type: 'reasoning', text: 'still open' }
+    expect(assembler.blocks()).toEqual([text, tool, open])
+    expect(assembler.interruptedBlocks()).toEqual([text, open])
+  })
+
   it('tolerates deltas without explicit block-start/end', () => {
     const assembler = new BlockAssembler()
     assembler.push({ type: 'text-delta', index: 0, text: 'implicit' })

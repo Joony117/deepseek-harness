@@ -200,7 +200,7 @@ function bench(over?: BenchOptions) {
     useSessionRetainInfo: () => undefined,
     useResource,
     useSessions: bindSnapshotSelector(createSnapshotStore<SessionListState>({
-      ids: [], byId: {}, phase: 'ready',
+      ids: [], byId: {}, phase: 'ready', state: 'idle',
       projectionsBySession: {},
     })),
     useWorkspaces: bindSnapshotSelector(createSnapshotStore({

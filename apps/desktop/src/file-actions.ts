@@ -183,7 +183,13 @@ export function installFileActions(
       } finally { await reader.cancel(); reader.releaseLock() }
       assertOwner(event)
       lifetime.signal.throwIfAborted()
-      return { bytes: new Uint8Array(Buffer.concat(chunks)), mediaType: response.headers.get('content-type') ?? '' }
+      const bytes = new Uint8Array(size)
+      let offset = 0
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      return { bytes, mediaType: response.headers.get('content-type') ?? '' }
     } finally {
       owner.removeListener('closed', abort)
       contents.removeListener('did-start-navigation', navigate)

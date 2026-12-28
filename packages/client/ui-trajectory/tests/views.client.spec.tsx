@@ -172,7 +172,7 @@ function standaloneDuration(): Pick<
 /** Empty sessions-list hook; breadcrumbs therefore fall back to the raw id. */
 function emptySessions() {
   const store = createSnapshotStore<SessionListState>(
-    { ids: [], byId: {}, phase: 'ready', projectionsBySession: {} })
+    { ids: [], byId: {}, phase: 'ready', state: 'idle', projectionsBySession: {} })
   return bindSnapshotSelector(store)
 }
 
@@ -1384,24 +1384,59 @@ describe('TrajectoryView state', () => {
     },
   ]
 
+  function renderStreamingTrajectory() {
+    const nodes: TrajectorySnapshot['eventNodes'] = [{ kind: 'user', seq: 1, time: 1_000, content: [], source: null }]
+    const streaming = (text: string) => historySnapshot(nodes, {
+      partial: { turn: 1, step: 1, blocks: [{ kind: 'text', text }] },
+    })
+    const history = createSnapshotStore(streaming('draft'))
+    const view = render(<TrajectoryView
+      {...standaloneProps(nodes)}
+      {...standaloneHistory(history.getSnapshot())}
+      {...standaloneDuration()}
+      useTrajectory={bindSnapshotSelector(history)}
+    />)
+    const input = screen.getByRole('searchbox', { name: '搜索轨迹' })
+    return {
+      view,
+      stream: (text: string) => { act(() => { history.set(streaming(text)) }) },
+      search: (value: string) => fireEvent.change(input, { target: { value } }),
+    }
+  }
+
+  it('skips idle search timers and searches the latest layout immediately on open and reopen', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      const { view, stream, search } = renderStreamingTrajectory()
+      const idle = vi.getTimerCount()
+      stream('newest')
+      expect(vi.getTimerCount()).toBe(idle)
+      search('newest')
+      expect(screen.getByRole('row', { name: /newest/ })).toBeTruthy()
+      stream('pending')
+      expect(vi.getTimerCount()).toBe(idle + 1)
+      search('   ')
+      expect(vi.getTimerCount()).toBe(idle)
+      stream('reopened')
+      expect(vi.getTimerCount()).toBe(idle)
+      search('reopened')
+      expect(screen.getByRole('row', { name: /reopened/ })).toBeTruthy()
+      stream('final')
+      view.unmount()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('refreshes an open search with the latest streaming text when the layout timer fires', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
-      const nodes: TrajectorySnapshot['eventNodes'] = [{ kind: 'user', seq: 1, time: 1_000, content: [], source: null }]
-      const streaming = (text: string) => historySnapshot(nodes, {
-        partial: { turn: 1, step: 1, blocks: [{ kind: 'text', text }] },
-      })
-      const history = createSnapshotStore(streaming('draft'))
-      const view = render(<TrajectoryView
-        {...standaloneProps(nodes)}
-        {...standaloneHistory(history.getSnapshot())}
-        {...standaloneDuration()}
-        useTrajectory={bindSnapshotSelector(history)}
-      />)
-      fireEvent.change(screen.getByRole('searchbox', { name: '搜索轨迹' }), { target: { value: 'revised' } })
-      act(() => { history.set(streaming('updated')) })
+      const { view, stream, search } = renderStreamingTrajectory()
+      search('revised')
+      stream('updated')
       act(() => { vi.advanceTimersByTime(1_000) })
-      act(() => { history.set(streaming('revised')) })
+      stream('revised')
       act(() => { vi.advanceTimersByTime(1_999) })
       expect(screen.queryByRole('row', { name: /revised/ })).toBeNull()
       act(() => { vi.advanceTimersByTime(1) })

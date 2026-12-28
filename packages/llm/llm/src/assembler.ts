@@ -80,6 +80,8 @@ export class BlockAssembler {
         // and the final assembled block in agreement.
         if (partial.block) return
         partial.block = chunk.block
+        partial.text = ''
+        partial.toolCallArguments = ''
         return
       }
       case 'usage': {

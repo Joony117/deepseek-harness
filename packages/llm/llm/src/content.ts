@@ -312,7 +312,8 @@ function withoutDeveloperMessages(messages: readonly RequestMessage[]): readonly
 }
 
 function toolDeclarations(history: ToolHistory): Map<string, ToolSchema> {
-  const declarations = new Map(history.tools.map(tool => [tool.name, tool]))
+  const declarations = new Map<string, ToolSchema>()
+  for (const tool of history.tools) declarations.set(tool.name, tool)
   for (const update of history.updates) {
     for (const tool of update.additions) {
       if (!declarations.has(tool.name)) {
@@ -323,6 +324,21 @@ function toolDeclarations(history: ToolHistory): Map<string, ToolSchema> {
   }
 
   return declarations
+}
+
+function projectedTools(
+  declarations: ReadonlyMap<string, ToolSchema>,
+  tools: readonly ToolSchema[] | undefined,
+): readonly ToolSchema[] {
+  if (tools !== undefined && declarations.size === tools.length) {
+    let index = 0
+    for (const declaration of declarations.values()) {
+      if (declaration !== tools[index]) break
+      index++
+    }
+    if (index === tools.length) return tools
+  }
+  return [...declarations.values()]
 }
 
 /** Rebuild declarations on removals or additions to an empty set, where the request prefix changes. */
@@ -366,7 +382,8 @@ function rebaseAdditionOnlyHistory(
  * @param tools - currently active tool schemas.
  * @param toolUpdate - the resolved route's update mode.
  * @param history - immutable state folded from committed headers and developer messages.
- * @returns provider declarations and the corresponding filtered history.
+ * @returns provider declarations and the corresponding filtered history, reusing
+ *   the input arrays when their entries are unchanged in order and identity.
  */
 export function projectToolUpdates(
   messages: readonly RequestMessage[],
@@ -437,6 +454,6 @@ export function projectToolUpdates(
     && projectedMessages.every((message, index) => message === messages[index])
   return {
     messages: unchanged ? messages : projectedMessages,
-    tools: [...declarations.values()],
+    tools: projectedTools(declarations, tools),
   }
 }

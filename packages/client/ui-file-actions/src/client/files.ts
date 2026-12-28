@@ -12,6 +12,11 @@ export function exportName(name: string | undefined, mediaType: string): string 
   return resolveDragFileName({ name: name ?? 'image', mediaType })
 }
 
+/** Blob accepts ArrayBuffer views but excludes shared memory. */
+function isBlobView(bytes: Uint8Array): bytes is Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer
+}
+
 /** File action owner; browser download requests never imply a saved path. */
 export class BrowserFileActions implements FileActions {
   private downloadUrl: string | undefined
@@ -28,7 +33,8 @@ export class BrowserFileActions implements FileActions {
     if (this.desktop !== undefined && ['http:', 'https:'].includes(url.protocol) && url.origin !== location.origin) {
       const content = await this.desktop.readClipboardImage(url.href)
       this.lifetime.signal.throwIfAborted()
-      return new Blob([new Uint8Array(content.bytes)], { type: content.mediaType || source.mediaType || '' })
+      const bytes = isBlobView(content.bytes) ? content.bytes : new Uint8Array(content.bytes)
+      return new Blob([bytes], { type: content.mediaType || source.mediaType || '' })
     }
     const response = await fetch(source.url, { signal: this.lifetime.signal, referrerPolicy: 'no-referrer' })
     if (!response.ok) throw new Error('Original file unavailable')

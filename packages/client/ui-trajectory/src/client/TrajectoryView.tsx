@@ -162,7 +162,7 @@ export function TrajectoryView({
   const [searchIndex] = useState(() => new TrajectorySearchIndex())
   const [searchIndexRevision, setSearchIndexRevision] = useState(0)
   const searchIndexTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const searchIndexInitialized = useRef(false)
+  const searchActive = useRef(false)
   const [selectedTimelineIndex, setSelectedTimelineIndex] = useState<number | null>(null)
   const [timelineRecordSelection, setTimelineRecordSelection] = useState<{
     readonly index: number
@@ -379,15 +379,20 @@ export function TrajectoryView({
   )
   const latestSearchLayouts = useRef(searchLayouts)
   latestSearchLayouts.current = searchLayouts
-  useEffect(() => {
-    if (!searchIndexInitialized.current) {
-      searchIndexInitialized.current = true
-      if (searchIndex.update(searchLayouts)) {
-        setSearchIndexRevision(revision => revision + 1)
-      }
-      return
+  const changeSearchQuery = useCallback((query: string) => {
+    const active = query.trim() !== ''
+    if (active && !searchActive.current) {
+      // The query change itself renders the first results against the latest stream.
+      searchIndex.update(latestSearchLayouts.current)
+    } else if (!active && searchIndexTimer.current !== null) {
+      clearTimeout(searchIndexTimer.current)
+      searchIndexTimer.current = null
     }
-    if (searchIndexTimer.current !== null) return
+    searchActive.current = active
+    setSearchQuery(query)
+  }, [searchIndex])
+  useEffect(() => {
+    if (!searchActive.current || searchIndexTimer.current !== null) return
     searchIndexTimer.current = setTimeout(() => {
       searchIndexTimer.current = null
       if (searchIndex.update(latestSearchLayouts.current)) {
@@ -585,7 +590,7 @@ export function TrajectoryView({
         allSubCallsCollapsed={allSubCallsCollapsed}
         onToggleAllSubCalls={toggleAllSubCalls}
         searchQuery={searchQuery}
-        onSearchQueryChange={setSearchQuery}
+        onSearchQueryChange={changeSearchQuery}
         t={t}
       />
       <TrajectoryTimeline
