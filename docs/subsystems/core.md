@@ -1162,6 +1162,33 @@ Types: [Scoped](scope.md)
 
 Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
 
+<a id="agentretry-context--waterfall"></a>
+
+#### `agent/retry-context` — waterfall
+
+Restore missing context after a surface replacement between attempts of the same step. Listeners extend the messages from `next()` without claiming or replaying inbox input. The loop logs each contribution before deriving the retried request. Agent-scoped listeners receive only their own agent's retries.
+
+```ts cordis-catalog
+/**
+ * Restore missing context after a surface replacement between attempts of the same step.
+ * Listeners extend the messages from `next()` without claiming or replaying inbox input.
+ * The loop logs each contribution before deriving the retried request.
+ * Agent-scoped listeners receive only their own agent's retries.
+ * @param payload.agent - agent retrying the request.
+ * @param payload.turn - open turn number.
+ * @param payload.step - open step number.
+ * @param payload.signal - current turn's cancellation signal.
+ * @param next - collect contributions from later listeners.
+ * @returns new context messages in admission order.
+ * @mode waterfall
+ */
+'agent/retry-context'(this: Scoped<Agent>, payload: { agent: Agent; turn: number; step: number; signal: AbortSignal }, next: () => Promise<readonly UserMessage[]>): Promise<readonly UserMessage[]>
+```
+
+Types: [Scoped](scope.md) · [UserMessage](session.md)
+
+Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
+
 <a id="agentstatus--emit"></a>
 
 #### `agent/status` — emit

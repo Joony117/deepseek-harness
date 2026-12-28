@@ -4720,6 +4720,18 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'one snapshot per stored session.',
       },
       {
+        signature: 'trackListRevisions?(signal: AbortSignal): ReadonlyMap<SessionId, SessionPersistenceSnapshot[\'revision\']>',
+        description: 'Capture revisions for one list request through a query that returns detached headers.',
+        parameters: [{ name: 'signal', description: 'fresh signal used only by that listing, even when its caller shares a cancellation source.' }],
+        returns: 'a map populated when that listing succeeds. Verify the revision again under write ownership.',
+      },
+      {
+        signature: 'listDeletionHeaders?(options?: SessionPersistenceStatOptions): Promise<readonly SessionHeader[]>',
+        description: 'Inspect lineage across all retained generations for verified deletion. Backends with one generation per Session can omit this and use the deletion listing.',
+        parameters: [{ name: 'options', description: 'optional cancellation during header reads.' }],
+        returns: 'every retained header, including predecessors hidden by an empty successor.',
+      },
+      {
         signature: 'abstract capabilities(): SessionPersistenceCapabilities',
         description: 'Report the optional operations this backend supports.',
         parameters: [],
@@ -6727,9 +6739,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'settlement when no activity or protected child was found.',
       },
       {
-        signature: 'deleteSession( sessionId: SessionId, options?: { readonly scope: \'single\', readonly signal?: AbortSignal }, ): Promise<readonly SessionId[]>',
+        signature: 'deleteSession( sessionId: SessionId, options?: { readonly scope: \'single\' readonly signal?: AbortSignal readonly expected?: { readonly revision: SessionPersistenceSnapshot[\'revision\'] | null; readonly cold: boolean } }, ): Promise<readonly SessionId[]>',
         description: 'Permanently delete Session history and registry references. Deletions run one at a time, outside the queue of other registry writes.\n\nThe single scope requires verified deletion. It refuses attached Sessions, activity, subagent roots and roots with subagent or side descendants. It never stops work and announces only a fully reconciled absence. A verified clean absence can finish a previous deletion.\n\nWithout options the registry deletes the root and its subagent and side-conversation descendants. The root must exist and must not be a subagent whose creator still exists and session persistence must support deletion. The registry dispatches `workspace/session-stop` for the whole set, waits up to `deleteReleaseTimeoutMs`, and then takes each member\'s write lock; a stop that does not finish in time or a member still owned by another process refuses the deletion before any state changes. With every lock held it removes the stored history, descendants first. It then checks which members are gone and removes those from the header index, their Workspace accounts, and the archive and pin sets; members that still exist keep their registry state. `workspace/session-deleted` announces the gone members, which is a subset of the set when some member survives. The registry writes no state while the deletion runs, so admission is not blocked, and a crash mid-deletion is not recovered. The deletion dispatches no `workspace/session-archived` and asks no `workspace/session-activity` provider.',
-        parameters: [{ name: 'sessionId', description: 'The Session to delete.' }, { name: 'options', description: 'Select single-Session verification and optional cancellation before removal.' }],
+        parameters: [{ name: 'sessionId', description: 'The Session to delete.' }, { name: 'options', description: 'Select single-Session verification, optional cancellation and the observed inbox or owner revision.' }],
         returns: 'the deleted Session ids, root first.',
         throws: ['{WorkspaceUnknownSessionError} when the default cascade cannot find the root.', '{WorkspaceSessionDeleteOriginError} when the requested scope protects the subagent root.', '{HarnessError} when single-Session checks, removal or reconciliation fail.', '{WorkspaceSessionDeleteUnsupportedError} when session persistence cannot delete.', '{WorkspaceSessionReleaseTimeoutError} when releasing the live holders does not finish in time.', '{SessionAlreadyOwnedError} when another process holds a member\'s write lock.', '{WorkspaceSessionDeleteFailedError} when removing stored history or registry references fails.'],
       },
@@ -7027,6 +7039,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'One blocking wait previously announced by `agent/paused` ended (settled, aborted, or timed out).',
     description: 'One blocking wait previously announced by `agent/paused` ended (settled, aborted, or timed out). Other overlapping waits on the same agent may still be active.',
     parameters: [{ name: 'payload', description: '.cancelled - true when the wait ended because its cancellation signal aborted. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
+  },
+  {
+    name: 'agent/retry-context',
+    mode: 'waterfall',
+    signature: '\'agent/retry-context\'(this: Scoped<Agent>, payload: { agent: Agent; turn: number; step: number; signal: AbortSignal }, next: () => Promise<readonly UserMessage[]>): Promise<readonly UserMessage[]>',
+    summary: 'Restore missing context after a surface replacement between attempts of the same step.',
+    description: 'Restore missing context after a surface replacement between attempts of the same step. Listeners extend the messages from `next()` without claiming or replaying inbox input. The loop logs each contribution before deriving the retried request. Agent-scoped listeners receive only their own agent\'s retries.',
+    parameters: [{ name: 'payload', description: '.signal - current turn\'s cancellation signal.' }, { name: 'next', description: 'collect contributions from later listeners.' }],
   },
   {
     name: 'agent/status',
@@ -7955,6 +7975,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ActionCardView',
     declaration: 'export interface ActionCardView {\n    readonly proposals: Readonly<Record<string, ActionCardProposal>>;\n    readonly decisions: Readonly<Record<string, ActionCardDecision>>;\n}',
+  },
+  {
+    name: 'AdapterOutputCapBounds',
+    declaration: 'export interface AdapterOutputCapBounds {\n    readonly maxOutputTokens?: number;\n    readonly minOutputTokens?: number;\n}',
   },
   {
     name: 'AdapterRegistrationHandle',
@@ -11742,7 +11766,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'PreparedAdapterCall',
-    declaration: 'export interface PreparedAdapterCall {\n    readonly model: LlmResolvedModelInfo;\n    imageRequestPricing?(): LlmImageRequestPricing | undefined;\n    stream(options: GenerateOptions): AsyncIterable<StreamChunk>;\n}',
+    declaration: 'export interface PreparedAdapterCall {\n    readonly model: LlmResolvedModelInfo;\n    imageRequestPricing?(): LlmImageRequestPricing | undefined;\n    outputCapBounds?(options: GenerateOptions): AdapterOutputCapBounds | undefined;\n    projectForPricing?(options: GenerateOptions): GenerateOptions;\n    preflightImages?(options: GenerateOptions): Promise<void> | void;\n    stream(options: GenerateOptions): AsyncIterable<StreamChunk>;\n}',
   },
   {
     name: 'PreparedDeepSeekLlmApiExtension',
@@ -12622,7 +12646,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionDeleteRequest',
-    declaration: 'export interface SessionDeleteRequest {\n    readonly sessionId: SessionId;\n}',
+    declaration: 'export interface SessionDeleteRequest {\n    readonly sessionId: SessionId;\n    readonly expectedLifecycle?: SessionLifecycle;\n}',
   },
   {
     name: 'SessionDeleteValue',
@@ -12634,7 +12658,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionDeletionReservation',
-    declaration: 'export interface SessionDeletionReservation extends AsyncDisposable {\n    readonly hasSubagentOrigin?: boolean;\n    delete(): Promise<void>;\n    release(): Promise<void>;\n}',
+    declaration: 'export interface SessionDeletionReservation extends AsyncDisposable {\n    readonly hasStoredHistory?: boolean;\n    readonly hasSubagentOrigin?: boolean;\n    delete(): Promise<void>;\n    release(): Promise<void>;\n}',
   },
   {
     name: 'SessionEndInput',
@@ -12799,6 +12823,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionId',
     declaration: 'export type SessionId = Branded<\'SessionId\'>;',
+  },
+  {
+    name: 'SessionLifecycle',
+    declaration: 'export type SessionLifecycle = Branded<\'SessionLifecycle\'>;',
   },
   {
     name: 'SessionLineageNode',
@@ -13238,7 +13266,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionSummary',
-    declaration: 'export interface SessionSummary {\n    readonly agentAvailable: boolean;\n    readonly formatStatus?: \'current\' | \'migration-required\';\n    readonly sessionId: SessionId;\n    readonly updatedAt: number;\n    readonly running: boolean;\n    readonly blank: boolean;\n    readonly parentSessionId?: SessionId;\n    readonly origin?: SessionOrigin;\n    readonly cwd?: string;\n    readonly projections?: SessionProjectionHints;\n}',
+    declaration: 'export interface SessionSummary {\n    readonly lifecycle?: SessionLifecycle;\n    readonly agentAvailable: boolean;\n    readonly formatStatus?: \'current\' | \'migration-required\';\n    readonly sessionId: SessionId;\n    readonly updatedAt: number;\n    readonly running: boolean;\n    readonly blank: boolean;\n    readonly parentSessionId?: SessionId;\n    readonly origin?: SessionOrigin;\n    readonly cwd?: string;\n    readonly projections?: SessionProjectionHints;\n}',
   },
   {
     name: 'SessionSurface',

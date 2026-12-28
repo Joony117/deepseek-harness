@@ -946,7 +946,7 @@ async checkSingleSessionDeletion(sessionId: SessionId, signal?: AbortSignal): Pr
  * is not recovered. The deletion dispatches no `workspace/session-archived`
  * and asks no `workspace/session-activity` provider.
  * @param sessionId - The Session to delete.
- * @param options - Select single-Session verification and optional cancellation before removal.
+ * @param options - Select single-Session verification, optional cancellation and the observed inbox or owner revision.
  * @returns the deleted Session ids, root first.
  * @throws {WorkspaceUnknownSessionError} when the default cascade cannot find the root.
  * @throws {WorkspaceSessionDeleteOriginError} when the requested scope protects the subagent root.
@@ -956,7 +956,7 @@ async checkSingleSessionDeletion(sessionId: SessionId, signal?: AbortSignal): Pr
  * @throws {SessionAlreadyOwnedError} when another process holds a member's write lock.
  * @throws {WorkspaceSessionDeleteFailedError} when removing stored history or registry references fails.
  */
-deleteSession( sessionId: SessionId, options?: { readonly scope: 'single', readonly signal?: AbortSignal }, ): Promise<readonly SessionId[]>
+deleteSession( sessionId: SessionId, options?: { readonly scope: 'single' readonly signal?: AbortSignal readonly expected?: { readonly revision: SessionPersistenceSnapshot['revision'] | null; readonly cold: boolean } }, ): Promise<readonly SessionId[]>
 
 /**
  * Find the workspace new Sessions in a directory belong to, without creating
@@ -985,7 +985,7 @@ async findByMainDirectory(path: string): Promise<readonly Workspace[]>
 resolveBySession(sessionId: SessionId): Workspace | undefined
 ```
 
-Types: [SessionId](core.zh.md)
+Types: [SessionId](core.zh.md) · [SessionPersistenceSnapshot](persistence.zh.md)
 
 Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
 

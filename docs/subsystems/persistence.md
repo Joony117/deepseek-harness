@@ -459,6 +459,21 @@ abstract stat(id: SessionId, options?: SessionPersistenceStatOptions): Promise<S
 abstract list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]>
 
 /**
+ * Capture revisions for one list request through a query that returns detached headers.
+ * @param signal - fresh signal used only by that listing, even when its caller shares a cancellation source.
+ * @returns a map populated when that listing succeeds. Verify the revision again under write ownership.
+ */
+trackListRevisions?(signal: AbortSignal): ReadonlyMap<SessionId, SessionPersistenceSnapshot['revision']>
+
+/**
+ * Inspect lineage across all retained generations for verified deletion.
+ * Backends with one generation per Session can omit this and use the deletion listing.
+ * @param options - optional cancellation during header reads.
+ * @returns every retained header, including predecessors hidden by an empty successor.
+ */
+listDeletionHeaders?(options?: SessionPersistenceStatOptions): Promise<readonly SessionHeader[]>
+
+/**
  * Report the optional operations this backend supports.
  * @returns the backend's fixed capability set.
  */
