@@ -47,7 +47,11 @@ The fallback's synchronous `auth` selector requires `required` for root and conf
 
 The static fallback sets `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` on its GET and HEAD responses, including 304, 403 and 404 responses.
 
-Browsers revalidate every served file except the index. Such a response carries `cache-control: no-cache` and a weak ETag built from a SHA-1 of the file's bytes, so a file whose content changes gets a new ETag even when its name stays the same; a request whose `If-None-Match` equals the current ETag receives an empty 304. The rendered index carries no cache headers.
+HTML responses include a local-only `Content-Security-Policy` by default. `script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:` permits inline boot data, Cordis module and expression evaluation, and WebAssembly compilation in blob workers. External scripts and fonts remain blocked. `frame-src`, `img-src`, `media-src` and `connect-src` include `http://127.0.0.1:*` and `http://localhost:*`. Connections also allow `ws://127.0.0.1:*` and `ws://localhost:*`. The policy omits IPv6 literals such as `[::1]:*` because Chromium rejects them as CSP sources.
+
+`DSH_EGRESS_ALLOW_HOSTS` adds HTTP(S) sources for images, media and connections and matching WS(S) sources for connections only. Separate entries with commas or whitespace. `*.example.com` adds `http://*.example.com:*` and `https://*.example.com:*`. `api.example.com:8443` adds `http://api.example.com:8443` and `https://api.example.com:8443`. The server ignores invalid source syntax and never adds these exceptions to `frame-src`. Set `DSH_LOCAL_ONLY` to `0`, `false` or `off` to omit the policy.
+
+Browsers revalidate every served file except the index. Such a response carries `cache-control: no-cache` and a weak ETag built from a SHA-1 of the applicable HTML policy and the file's bytes, so a file whose content changes gets a new ETag even when its name stays the same; a request whose `If-None-Match` equals the current ETag receives an empty 304. The rendered index carries no cache headers.
 
 ### Observable failures
 

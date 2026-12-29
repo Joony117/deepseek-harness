@@ -2,3 +2,5 @@
     - id: remote-config
       name: '@deepseek-ai/dsh-remote-config'
       disabled: false
+      config:
+        enabled: false

@@ -12,6 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { PeerScope } from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { isLocalOnlyEnabled, parseAllowHostEntries } from '@deepseek-ai/dsh-http-proxy'
 
 /** Stable Cordis plugin name. */
 export const name = 'frontend-static'
@@ -58,6 +59,37 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'referrer-policy': 'no-referrer',
 }
 
+function htmlPolicy(env: NodeJS.ProcessEnv): string | undefined {
+  if (!isLocalOnlyEnabled(env)) return undefined
+  const hosts = new Set<string>()
+  for (const { host, port } of parseAllowHostEntries(env)) {
+    // CSP accepts a leading wildcard label, but no IPv6 literals or arbitrary URL syntax.
+    const domain = host.startsWith('*.') ? host.slice(2) : host
+    if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/u.test(domain) || URL.parse(`http://${domain}/`)?.hostname !== domain) continue
+    if (port !== undefined && (!/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535)) continue
+    hosts.add(`${host}:${port ?? '*'}`)
+  }
+  const remote = [...hosts].flatMap(host => [`http://${host}`, `https://${host}`])
+  const sockets = [...hosts].flatMap(host => [`ws://${host}`, `wss://${host}`])
+  const loopback = ['http://127.0.0.1:*', 'http://localhost:*']
+  // Boot injects inline scripts. Cordis compiles config expressions and client modules with new Function.
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+    "style-src 'self' 'unsafe-inline' blob:",
+    "font-src 'self' data:",
+    "worker-src 'self' blob:",
+    ["frame-src 'self' blob:", ...loopback].join(' '),
+    ["img-src 'self' data: blob:", ...loopback, ...remote].join(' '),
+    ["media-src 'self' data: blob:", ...loopback, ...remote].join(' '),
+    ["connect-src 'self' data: blob:", ...loopback, 'ws://127.0.0.1:*', 'ws://localhost:*', ...remote, ...sockets].join(' '),
+    "object-src 'none'",
+    "frame-ancestors 'self'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ')
+}
+
 /** A Response body that is `bytes` itself, without the copy a buffer body gets. */
 function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -75,6 +107,7 @@ function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
  * @param request - dist request with an optional If-None-Match validator.
  * @param distRoot - absolute dist root directory (resolved by the caller).
  * @param distIndex - absolute path of index.html inside distRoot.
+ * @param policy - local-only restrictions on HTML documents, including cached previews.
  * @param renderIndex - present for index requests to turn the raw index.html
  * into the served document; omitted for ordinary static files.
  * @returns A dist response with `X-Content-Type-Options: nosniff` and
@@ -84,7 +117,7 @@ function bytesBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
  * request whose `If-None-Match` equals that ETag receives an empty 304.
  */
 async function serveStatic(
-  request: Request, distRoot: string, distIndex: string,
+  request: Request, distRoot: string, distIndex: string, policy: string | undefined,
   renderIndex?: (html: string) => string,
 ): Promise<Response> {
   const target = resolve(normalize(join(distRoot, decodeURIComponent(new URL(request.url).pathname))))
@@ -94,6 +127,9 @@ async function serveStatic(
   if (target !== distRoot && !target.startsWith(distRoot + sep)) {
     return new Response(null, { status: 403, headers: { ...SECURITY_HEADERS } })
   }
+  const type = renderIndex === undefined ? MIME[extname(target)] ?? 'application/octet-stream' : HTML_MIME
+  const csp = type === HTML_MIME ? policy : undefined
+  const security = csp === undefined ? SECURITY_HEADERS : { ...SECURITY_HEADERS, 'content-security-policy': csp }
   let body: string | Uint8Array<ArrayBuffer>
   let headers: Record<string, string>
   try {
@@ -101,15 +137,15 @@ async function serveStatic(
       const html = await readFile(distIndex, 'utf8')
       request.signal.throwIfAborted()
       body = renderIndex(html)
-      headers = { 'content-type': HTML_MIME, ...SECURITY_HEADERS }
+      headers = { 'content-type': type, ...security }
     } else {
       body = await readFile(target)
       // Weak: gzip changes the transferred bytes.
-      const cache = { 'cache-control': 'no-cache', etag: `W/"${createHash('sha1').update(body).digest('base64url')}"` }
+      const cache = { 'cache-control': 'no-cache', etag: `W/"${createHash('sha1').update(csp ?? '').update(body).digest('base64url')}"` }
       if (request.headers.get('if-none-match') === cache.etag) {
-        return new Response(null, { status: 304, headers: { ...cache, ...SECURITY_HEADERS } })
+        return new Response(null, { status: 304, headers: { ...cache, ...security } })
       }
-      headers = { 'content-type': MIME[extname(target)] ?? 'application/octet-stream', ...cache, ...SECURITY_HEADERS }
+      headers = { 'content-type': type, ...cache, ...security }
     }
   } catch (error) {
     // Only absent or non-file targets are 404; other filesystem failures reach
@@ -129,6 +165,7 @@ async function serveStatic(
 export function apply(ctx: Context, config: Config): void {
   const distIndex = config.distIndex
   const distRoot = dirname(distIndex)
+  const policy = htmlPolicy(process.env)
   ctx.effect(() => ctx.webServer.registerFallback({
     auth: (request) => {
       const target = resolve(normalize(join(distRoot, decodeURIComponent(request.url.pathname))))
@@ -137,7 +174,7 @@ export function apply(ctx: Context, config: Config): void {
     resource: (request, peer) => {
       request.signal.throwIfAborted()
       const target = resolve(normalize(join(distRoot, decodeURIComponent(new URL(request.url).pathname))))
-      if (target !== distRoot && target !== distIndex) return serveStatic(request, distRoot, distIndex)
+      if (target !== distRoot && target !== distIndex) return serveStatic(request, distRoot, distIndex, policy)
       // WebServer admits every index request before invoking this resource.
       const pagePeer = peer as PeerScope
       const render = (html: string): string => {
@@ -146,7 +183,7 @@ export function apply(ctx: Context, config: Config): void {
         return ctx.webServer.renderIndex(html, pagePeer)
           .replace(/<head(?:\s[^>]*)?>/i, open => `${open}<base href="./">`)
       }
-      return serveStatic(request, distRoot, distIndex, render)
+      return serveStatic(request, distRoot, distIndex, policy, render)
     },
   }), 'frontend-static: fallback seat')
 }

@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Keep the latest validated remote settings available across requests and restarts. Failed requests retain the last usable settings; a first launch without a cache uses conservative defaults. Retrieval runs in the background and never changes the selected update channel or enables plugins itself.
+When enabled, keep the latest validated remote settings available across requests and restarts. Failed requests retain the last usable settings; a first launch without a cache uses conservative defaults. Retrieval runs in the background and never changes the selected update channel or enables plugins itself.
 
 ## Table of Contents
 
@@ -22,7 +22,7 @@ Keep the latest validated remote settings available across requests and restarts
 <a id="use-this-package"></a>
 ## Use this package
 
-The private Desktop Host bundle is hidden from the plugin manager and enables `remote-config` by default. Set `disabled: true` in a profile patch to stop retrieval. The npm CLI composition does not include this plugin. A custom composition requires `storageDomain` with a configured backend.
+The plugin manager hides the private Desktop Host bundle. The bundle keeps `remote-config` available with retrieval off. The default snapshot stays readable without opening storage, reading identity or scheduling requests. To enable retrieval, set `config.enabled` to `true` in a profile patch. The npm CLI composition does not include this plugin. A custom composition requires `storageDomain` with a configured backend.
 
 Only the fixed configuration endpoint receives identity headers. `X-Harness-Anonymous-User-Id` carries the Harness-home UUID. When the account profile ID is available, `X-Harness-User-Hash` carries the lowercase hexadecimal SHA-256 digest of its original UTF-8 string. Each refresh reads the current identity and omits unavailable fields.
 
@@ -30,6 +30,7 @@ Only the fixed configuration endpoint receives identity headers. `X-Harness-Anon
 - id: remote-config
   disabled: false
   config:
+    enabled: true
     endpoint: https://harness.deepseek.com/api/v0/config
 ```
 
@@ -39,6 +40,7 @@ Read `ctx.remoteConfig.get()` after declaring a `remoteConfig` injection. Reads 
 
 | Setting | Default | Meaning |
 |---|---|---|
+| `enabled` | false | Load the cache and start background requests |
 | `refreshIntervalMs` | 1200000 | Delay after a successful request |
 | `retryIntervalsMs` | [120000, 300000, 600000, 1200000, 1800000] | Failure delays; the last repeats |
 | `jitterRatio` | 0.1 | Symmetric fractional scheduling jitter |
@@ -68,7 +70,7 @@ Consumers own the effect lifetime and user decisions. A new subscription after r
 <details>
 <summary>Implementation internals — click to expand</summary>
 
-The [controller](src/controller.ts) loads the cache once, publishes usable values in memory, and schedules the next request after completion. The [request adapter](src/request.ts) bounds the complete response before parsing. Equality compares normalized supported fields and revision, so unchanged responses update only in-memory retrieval time.
+When enabled, the [controller](src/controller.ts) loads the cache once, publishes usable values in memory, and schedules the next request after completion. The [request adapter](src/request.ts) bounds the complete response before parsing. Equality compares normalized supported fields and revision, so unchanged responses update only in-memory retrieval time.
 
 The [storage adapter](src/cache.ts) uses domain `remote_config`, local version 1. With the default JSON backend it writes `$DSH_HOME/storages/remote_config/snapshots/current.json`. The saved endpoint must match the configured endpoint. Cache data has no expiry. The JSON backend backs up records that fail configuration validation and treats malformed JSON or unsupported record versions as absent. The next successful fetch writes a fresh record. A failed save retains the new in-memory configuration and retries persistence after a later successful fetch.
 

@@ -44,7 +44,7 @@ async function identityHeaders(readers: IdentityReaders): Promise<Record<string,
  */
 export async function requestConfiguration(config: Config, signal: AbortSignal, identity?: IdentityReaders): Promise<RequestResult> {
   const cancelled = () => signal.aborted
-  if (cancelled()) return { kind: 'cancelled' }
+  if (!config.enabled || cancelled()) return { kind: 'cancelled' }
   const deadline = new AbortController()
   const timer = setTimeout(() => { deadline.abort() }, config.timeoutMs)
   timer.unref()

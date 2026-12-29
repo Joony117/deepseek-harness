@@ -22,7 +22,7 @@ it('uses real HTTP, bounds a stalled body and never follows a redirect', async (
   if (!address || typeof address === 'string') throw new Error('Expected TCP server address')
   const base = `http://127.0.0.1:${address.port}`
   const request = (path: string, timeoutMs = 10_000) =>
-    requestConfiguration(Config({ endpoint: base + path, timeoutMs }), new AbortController().signal)
+    requestConfiguration(Config({ enabled: true, endpoint: base + path, timeoutMs }), new AbortController().signal)
   try {
     expect(await request('/valid')).toMatchObject({ kind: 'success', configuration: { revision: 'real-http' } })
     expect(await request('/redirect')).toEqual({ kind: 'failure', reason: 'http', status: 302 })

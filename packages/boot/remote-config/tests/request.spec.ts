@@ -3,8 +3,17 @@ import { Config } from '../src/config.ts'
 import { requestConfiguration } from '../src/request.ts'
 
 const good = 'schema_version: 1\nrevision: test\nfeatures:\n  recommended_update_channel: develop\n  auto_enable_experimental_plugins: true\n'
-const config = Config({})
+const config = Config({ enabled: true })
 afterEach(() => vi.unstubAllGlobals())
+it('skips identity and transport even when the disabled request adapter is called directly', async () => {
+  const readers = { anonymousId: vi.fn(), userId: vi.fn() }
+  vi.stubGlobal('fetch', vi.fn())
+  expect(await requestConfiguration(Config({}), new AbortController().signal, readers)).toEqual({ kind: 'cancelled' })
+  expect(readers.anonymousId).not.toHaveBeenCalled()
+  expect(readers.userId).not.toHaveBeenCalled()
+  expect(fetch).not.toHaveBeenCalled()
+})
+
 it('validates YAML and removes unknown fields', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(good + 'future: ignored\n')))
   expect(await requestConfiguration(config, new AbortController().signal)).toEqual({ kind: 'success', configuration: {

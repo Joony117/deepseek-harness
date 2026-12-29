@@ -34,7 +34,7 @@ const overlays = await vi.hoisted(async () => {
 })
 vi.mock('electron', () => ({ ipcMain: ipc, BrowserWindow: overlays.Window, WebContentsView: overlays.Window, app: { isPackaged: true }, session: { fromPartition: () => ({
   setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(), setDevicePermissionHandler: vi.fn(),
-  setDisplayMediaRequestHandler: vi.fn(), on: vi.fn(), webRequest: { onBeforeRequest: vi.fn() },
+  setDisplayMediaRequestHandler: vi.fn(), setProxy: vi.fn(async () => {}), on: vi.fn(), webRequest: { onBeforeRequest: vi.fn() },
 }) } }))
 const { installDesktopShortcuts } = await import('../src/keyboard.ts')
 const { DesktopBrowserGuests } = await import('../src/browser-guests.ts')
@@ -75,7 +75,7 @@ function browserGuest(reservation: DesktopBrowserReservation) {
   const frame: FrameFixture = { url: `about:blank#${reservation.lease}`, name: '', parent: null }
   const guest = Object.assign(new EventEmitter(), { mainFrame: frame, focusedFrame: frame,
     getURL: () => frame.url, isDestroyed: () => false, isFocused: vi.fn(() => true),
-    setWindowOpenHandler: vi.fn(), setIgnoreMenuShortcuts: vi.fn(), send: vi.fn(), close: vi.fn(),
+    setWindowOpenHandler: vi.fn(), setWebRTCIPHandlingPolicy: vi.fn(), setIgnoreMenuShortcuts: vi.fn(), send: vi.fn(), close: vi.fn(),
     focus: vi.fn(), sendInputEvent: vi.fn() })
   onTestFinished(() => { guest.emit('destroyed') })
   return { frame, guest }
@@ -723,7 +723,9 @@ it.each(['macos', 'windows', 'linux'] as const)('routes approved %s browser gues
   const rejected = { preventDefault: vi.fn() }
   f.contents.emit('will-attach-webview', rejected, {}, { src: 'about:blank#unknown', partition: reservation.partition })
   expect(rejected.preventDefault).toHaveBeenCalledOnce()
-  const invalid = Object.assign(new EventEmitter(), { getURL: () => 'about:blank#unknown', setWindowOpenHandler: vi.fn(), close: vi.fn() })
+  const invalid = Object.assign(new EventEmitter(), {
+    getURL: () => 'about:blank#unknown', setWindowOpenHandler: vi.fn(), setWebRTCIPHandlingPolicy: vi.fn(), close: vi.fn(),
+  })
   f.contents.emit('did-attach-webview', {}, invalid)
   invalid.emit('dom-ready')
   expect(invalid.close).toHaveBeenCalledExactlyOnceWith({ waitForBeforeUnload: false })

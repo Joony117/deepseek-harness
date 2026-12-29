@@ -16,7 +16,7 @@ vi.mock('node:timers/promises', () => ({
 }))
 
 const configuration = configurationSchema.parse({ schema_version: 1, revision: 'one', features: {} })
-const config = Config({ refreshIntervalMs: 100, retryIntervalsMs: [10, 20, 30], jitterRatio: 0 })
+const config = Config({ enabled: true, refreshIntervalMs: 100, retryIntervalsMs: [10, 20, 30], jitterRatio: 0 })
 const owners: ConfigController[] = []
 function setup(request: RequestConfiguration, saved?: CacheEntry) {
   const records: ConfigLogRecord[] = []
@@ -29,6 +29,24 @@ async function settle() { for (let n = 0; n < 20; n++) await Promise.resolve() }
 afterEach(async () => { await Promise.all(owners.splice(0).map(c => c.stop())); waits.splice(0); vi.useRealTimers() })
 
 describe('persistent remote configuration', () => {
+  it('serves the default snapshot without opening storage, requesting configuration or scheduling work', async () => {
+    const request = vi.fn<RequestConfiguration>()
+    const cache = { load: vi.fn<ConfigCache['load']>(), save: vi.fn<ConfigCache['save']>(), close: vi.fn(async () => {}) }
+    const controller = new ConfigController(Config({}), cache, { write: vi.fn() }, request)
+    owners.push(controller)
+    const listener = vi.fn()
+    const unsubscribe = controller.subscribe(listener)
+    await settle()
+    expect(controller.get()).toMatchObject({ source: 'default', configuration: undefined })
+    expect(listener).toHaveBeenCalledExactlyOnceWith(controller.get())
+    unsubscribe()
+    expect(cache.load).not.toHaveBeenCalled()
+    expect(request).not.toHaveBeenCalled()
+    expect(waits).toEqual([])
+    await controller.stop()
+    expect(cache.close).toHaveBeenCalledOnce()
+  })
+
   it('loads matching cache once and retains it through request failures', async () => {
     const { controller, cache } = setup(async () => ({ kind: 'failure', reason: 'network' }), {
       endpoint: config.endpoint, fetchedAt: 123, configuration,
@@ -145,7 +163,8 @@ it('suppresses repeated cache failures and updates the diagnostic when HTTP stat
 
 it.each([[0, 108_000], [1, 132_000]])('applies bounded jitter with random value %s', async (random, expected) => {
   const spy = vi.spyOn(Math, 'random').mockReturnValue(random)
-  const controller = new ConfigController(Config({}), { load: async () => undefined, save: async () => {}, close: async () => {} },
+  const controller = new ConfigController(Config({ enabled: true }),
+    { load: async () => undefined, save: async () => {}, close: async () => {} },
     { write: () => {} }, async () => ({ kind: 'failure', reason: 'network' }))
   owners.push(controller)
   try { await settle(); expect(waits[0]?.ms).toBe(expected) }

@@ -60,7 +60,13 @@ import { desktopUpdateErrorSummary, presentDesktopUpdate } from './update-presen
 import { desktopErrorState } from './startup-error.ts'
 import { resetCredentialsDocument } from '@deepseek-ai/dsh-credentials-local/document-recovery'
 import { readDesktopLoginShellEnvironment, resolveDesktopLoginShellConfig } from './login-shell-environment.ts'
-import { DesktopMandatoryUpdatePolicy, resolveDesktopPolicyConfig, type DesktopPolicyState } from './mandatory-update-policy.ts'
+import {
+  applyDesktopHostResolverPrivacy,
+  desktopAutoUpdateEnabled,
+  installDesktopEgressGuard,
+  installDesktopWebContentsPrivacy,
+} from './network-policy.ts'
+import { DesktopMandatoryUpdatePolicy, desktopStartupPolicy, type DesktopPolicyState } from './mandatory-update-policy.ts'
 import { desktopClientMetadata, desktopClientVersion } from './client-metadata.ts'
 import { DesktopMandatoryUpdateWindow } from './mandatory-update-window.ts'
 import { DesktopPolicyTestAuth } from './policy-test-auth.ts'
@@ -421,6 +427,8 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 }
 
 async function main(): Promise<void> {
+  installDesktopWebContentsPrivacy(app, process.env)
+  await installDesktopEgressGuard(session.defaultSession, process.env)
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
   const defaultChannel = typeof manifest === 'object' && manifest !== null
     && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'
@@ -854,7 +862,14 @@ async function main(): Promise<void> {
     return state
   }
 
-  const updateSchedule = new DesktopUpdateSchedule(updates, resolveDesktopUpdateScheduleConfig(process.env))
+  if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
+  const policyConfig = desktopStartupPolicy(manifest, app.isPackaged, process.env)
+  const updateSchedule = desktopAutoUpdateEnabled(process.env)
+    ? new DesktopUpdateSchedule(updates, resolveDesktopUpdateScheduleConfig(process.env))
+    : undefined
+  const automaticChecks = policyConfig !== undefined || updateSchedule !== undefined
+  // A one-off manual check must not arm the periodic timer.
+  const checkUpdatesManually = () => updateSchedule?.check(true) ?? updates.check(true)
 
   const downloadUpdate = async (version: string, revision = updates.revision): Promise<DesktopUpdateState> => {
     void track('desktop_upgrade_click', {})
@@ -917,9 +932,11 @@ async function main(): Promise<void> {
     reportFatal(new Error(message), 'web-boot')
   })
 
-  ipcMain.handle(DESKTOP_IPC.browserAcquire, (event, workspace: unknown) => {
+  ipcMain.handle(DESKTOP_IPC.browserAcquire, async (event, workspace: unknown) => {
     assertProductSender(event)
-    return browserGuests.acquire(event.sender, workspace)
+    const reservation = browserGuests.acquire(event.sender, workspace)
+    await browserGuests.whenSessionReady(reservation.partition)
+    return reservation
   })
   ipcMain.handle(DESKTOP_IPC.browserRelease, (event, lease: unknown) => {
     assertProductSender(event)
@@ -1161,7 +1178,7 @@ async function main(): Promise<void> {
       if (joinedPolicyAuthentication) await authenticatePolicy()
       if (isMandatory()) {
         mandatoryUI?.focus()
-        if (manual) await Promise.all([checkPolicyManually(), updateSchedule.check(true)])
+        if (manual) await Promise.all([checkPolicyManually(), checkUpdatesManually()])
         return
       }
       let controller: AbortController | undefined
@@ -1178,7 +1195,7 @@ async function main(): Promise<void> {
           if (!joinedPolicyAuthentication) {
             void checkPolicyManually('deferred').catch((error: unknown) => { console.error(error) })
           }
-          state = await updateSchedule.check(true)
+          state = await checkUpdatesManually()
         }
         if (revision !== updates.revision) return
         if (isMandatory()) { mandatoryUI?.focus(); return }
@@ -1273,11 +1290,11 @@ async function main(): Promise<void> {
 
   const automaticCheck = (): void => {
     if (!quitting) void mandatoryPolicy?.check('foreground-or-resume').catch((error: unknown) => { console.error(error) })
-    if (!quitting) void updateSchedule.check().catch((error: unknown) => { console.error(error) })
+    if (!quitting) void updateSchedule?.check().catch((error: unknown) => { console.error(error) })
   }
-  powerMonitor.on('resume', automaticCheck)
+  if (automaticChecks) powerMonitor.on('resume', automaticCheck)
   app.on('will-quit', () => {
-    updateSchedule.dispose()
+    updateSchedule?.dispose()
     powerMonitor.off('resume', automaticCheck)
     updates.dispose()
   })
@@ -1533,7 +1550,7 @@ async function main(): Promise<void> {
     mainWindow = window
     browserGuests.bind(window, (guest, name) => shortcuts.attachGuest(window, guest, name))
     shortcuts.attach(window)
-    window.on('focus', automaticCheck)
+    if (automaticChecks) window.on('focus', automaticCheck)
     // Linux separates the caption button from compositor close requests.
     if (process.platform === 'linux') bindLinuxClose(window, () => false)
     else window.on('close', (event) => {
@@ -1750,7 +1767,7 @@ async function main(): Promise<void> {
     stopAccount?.()
     if (welcomeWindow !== undefined && !welcomeWindow.isDestroyed()) welcomeWindow.hide()
     if (mainWindow !== undefined && !mainWindow.isDestroyed()) mainWindow.hide()
-    updateSchedule.dispose()
+    updateSchedule?.dispose()
     updateDialog.dispose()
     mandatoryUI?.dispose()
     void Promise.all([stopOperationReports(), Promise.resolve(mandatoryPolicy?.dispose()).then(() => policyAuth?.dispose()),
@@ -1789,12 +1806,6 @@ async function main(): Promise<void> {
   })
 
   mainWindow = createMainWindow()
-  if (typeof manifest !== 'object' || manifest === null) throw new Error('desktop policy: invalid application manifest')
-  const developmentPolicy = app.isPackaged ? undefined : process.env.DSH_DESKTOP_MANDATORY_UPDATE_CONFIG
-  const policyInput: unknown = app.isPackaged
-    ? ('dshMandatoryUpdatePolicy' in manifest ? manifest.dshMandatoryUpdatePolicy : undefined)
-    : developmentPolicy === undefined ? undefined : JSON.parse(developmentPolicy) as unknown
-  const policyConfig = resolveDesktopPolicyConfig(policyInput, !app.isPackaged)
   if (policyConfig !== undefined) {
     if (policyConfig.authentication === 'feishu-test') {
       policyAuth = new DesktopPolicyTestAuth(policyConfig.origin, policyConfig.allowedAuthOrigins, locale,
@@ -1814,7 +1825,7 @@ async function main(): Promise<void> {
         if (!wasBlocking) updateDialog.cancel()
       }
       mandatoryUI?.sync()
-      if (state.blocking && !wasBlocking) void updateSchedule.check(false, true).catch((error: unknown) => { console.error(error) })
+      if (state.blocking && !wasBlocking) void updateSchedule?.check(false, true).catch((error: unknown) => { console.error(error) })
       if (state.blocking !== wasBlocking) {
         wasBlocking = state.blocking
         refreshApplicationMenu()
@@ -1828,7 +1839,7 @@ async function main(): Promise<void> {
       policy: () => policy.state, update: () => updates.state,
       refresh: async () => {
         if (channelState?.error !== undefined) await showConfigurationError()
-        if (channelState?.error === undefined) await Promise.all([checkPolicyManually(), updateSchedule.check(true)])
+        if (channelState?.error === undefined) await Promise.all([checkPolicyManually(), checkUpdatesManually()])
       },
       download: downloadUpdate, install: version => updates.install(version),
     })
@@ -1836,7 +1847,7 @@ async function main(): Promise<void> {
       if (app.isPackaged && state.error === 'authentication-required' && !isQuitting()) queuePolicyAuthentication()
     }).catch((error: unknown) => { console.error(error) })
   }
-  automaticCheck()
+  if (automaticChecks) automaticCheck()
   await reconcileBackend().catch(() => undefined)
   // Window lifecycle callbacks run while backend startup is pending.
   if (isQuitting()) return
@@ -1862,17 +1873,20 @@ const ownsDesktopInstance = claimDesktopSingleInstance(app, (data) => {
   void appImageWork.then(() => { focusPrimaryWindow(true) })
 }, launchIdentity)
 
-if (ownsDesktopInstance) void app.whenReady().then(main).catch(async (error: unknown) => {
-  const message = error instanceof Error ? error.message : String(error)
-  console.error(error)
-  const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE
-  if (diagnosticFile !== undefined) {
-    await writeFile(diagnosticFile, `${error instanceof Error ? error.stack ?? message : message}\n`).catch(() => undefined)
-  }
-  reportFatal(error, 'main')
-}).catch(async (error: unknown) => {
-  console.error(error)
-  shuttingDown = true
-  await stopOperationReports()
-  app.exit(1)
-})
+if (ownsDesktopInstance) {
+  applyDesktopHostResolverPrivacy(app.commandLine, process.env)
+  void app.whenReady().then(main).catch(async (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error)
+    console.error(error)
+    const diagnosticFile = process.env.DSH_DESKTOP_DIAGNOSTIC_FILE
+    if (diagnosticFile !== undefined) {
+      await writeFile(diagnosticFile, `${error instanceof Error ? error.stack ?? message : message}\n`).catch(() => undefined)
+    }
+    reportFatal(error, 'main')
+  }).catch(async (error: unknown) => {
+    console.error(error)
+    shuttingDown = true
+    await stopOperationReports()
+    app.exit(1)
+  })
+}

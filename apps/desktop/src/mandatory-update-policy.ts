@@ -1,6 +1,7 @@
 /** Mandatory-update policy, independent of local business traffic and updater artifacts. */
 
 import { valid } from 'semver'
+import { desktopRemotePolicyEnabled } from './network-policy.ts'
 import type { AccountClientMetadata } from '@deepseek-ai/dsh-deepseek-account'
 import { platformClientHeaders } from '@deepseek-ai/dsh-deepseek-account/client-metadata'
 
@@ -46,6 +47,20 @@ function origin(value: unknown, local: boolean): string {
     throw new Error('desktop policy: expected an HTTPS origin without credentials, path, query, or fragment')
   }
   return url.origin
+}
+
+/**
+ * Resolve the deployment policy only after the user opts in to remote checks.
+ * @param manifest Application package metadata.
+ * @param packaged Whether to use the packaged deployment instead of development overrides.
+ * @param env Desktop launch environment.
+ * @returns The permitted startup policy, or undefined without an explicit opt-in.
+ */
+export function desktopStartupPolicy(manifest: object, packaged: boolean, env: NodeJS.ProcessEnv): DesktopPolicyConfig | undefined {
+  if (!desktopRemotePolicyEnabled(env)) return undefined
+  if (packaged) return resolveDesktopPolicyConfig(record(manifest)?.dshMandatoryUpdatePolicy)
+  const development = env.DSH_DESKTOP_MANDATORY_UPDATE_CONFIG
+  return development === undefined ? undefined : resolveDesktopPolicyConfig(JSON.parse(development), true)
 }
 
 /**

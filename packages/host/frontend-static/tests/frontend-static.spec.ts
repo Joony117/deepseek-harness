@@ -44,6 +44,7 @@ let root: string | undefined
 let context: Context | undefined
 
 afterEach(async () => {
+  vi.unstubAllEnvs()
   heldIndex.path = undefined
   heldIndex.entered = undefined
   heldIndex.release = undefined
@@ -134,6 +135,82 @@ async function request(
 }
 
 describe('real Loader composition', () => {
+  it('keeps boot scripts, local assets and loopback connections available under the default HTML policy', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+    const loaded = await loadComposition()
+    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
+    loaded.connection.authentication.register({ authenticate: () => reader })
+    loaded.on('webserver/index-inject', (rows) => { rows.push({ kind: 'global', name: '__DSH_BOOT__', value: { local: true } }) })
+    const port = loaded.webServer.port
+    const index = await request(port, '/')
+    expect(index.status).toBe(200)
+    expect(index.body).toContain('globalThis["__DSH_BOOT__"] = {"local":true}')
+    const policy = index.headers.get('content-security-policy')
+    expect(policy?.split('; ')).toEqual([
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:",
+      "style-src 'self' 'unsafe-inline' blob:",
+      "font-src 'self' data:",
+      "worker-src 'self' blob:",
+      "frame-src 'self' blob: http://127.0.0.1:* http://localhost:*",
+      "img-src 'self' data: blob: http://127.0.0.1:* http://localhost:*",
+      "media-src 'self' data: blob: http://127.0.0.1:* http://localhost:*",
+      "connect-src 'self' data: blob: http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*",
+      "object-src 'none'",
+      "frame-ancestors 'self'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ])
+    const preview = await request(port, '/preview.html')
+    expect(preview.headers.get('content-security-policy')).toBe(policy)
+    const cached = await request(port, '/preview.html', { headers: { 'if-none-match': preview.headers.get('etag')! } })
+    expect(cached.status).toBe(304)
+    expect(cached.headers.get('content-security-policy')).toBe(policy)
+    for (const path of ['/index.html', '/preview.html']) {
+      expect((await request(port, path, { method: 'HEAD' })).headers.get('content-security-policy')).toBe(policy)
+    }
+    expect((await request(port, '/app.js')).headers.has('content-security-policy')).toBe(false)
+  })
+
+  it('restricts CSP exceptions to valid exact hosts, wildcard subdomains and ports', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', 'unknown')
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', [
+      'Images.Example, *.example.com\nimages.example api.example.com:8443',
+      '* https: bad; /x user@host "quoted" \'unsafe-inline\' [::1] [::1]:8443',
+      'api.invalid:443; bad.invalid:123456 wrong.invalid:* empty.invalid: bad.*.invalid',
+    ].join(' '))
+    const loaded = await loadComposition()
+    const html = await request(loaded.webServer.port, '/preview.html')
+    const policy = html.headers.get('content-security-policy')
+    expect(policy).not.toContain('[::1]')
+    const directives = policy?.split('; ') ?? []
+    const loopback = 'http://127.0.0.1:* http://localhost:*'
+    const remote = 'http://images.example:* https://images.example:* http://*.example.com:* https://*.example.com:*'
+      + ' http://api.example.com:8443 https://api.example.com:8443'
+    const sockets = 'ws://images.example:* wss://images.example:* ws://*.example.com:* wss://*.example.com:*'
+      + ' ws://api.example.com:8443 wss://api.example.com:8443'
+    expect(directives).toContain(`frame-src 'self' blob: ${loopback}`)
+    expect(directives.filter(d => d.includes('example'))).toEqual([
+      `img-src 'self' data: blob: ${loopback} ${remote}`,
+      `media-src 'self' data: blob: ${loopback} ${remote}`,
+      `connect-src 'self' data: blob: ${loopback} ws://127.0.0.1:* ws://localhost:* ${remote} ${sockets}`,
+    ])
+    expect(directives).toHaveLength(13)
+  })
+
+  it.each(['0', 'false', 'off', ' OFF ', ' False '])('omits local-only restrictions when explicitly disabled with %s', async (mode) => {
+    vi.stubEnv('DSH_LOCAL_ONLY', mode)
+    const loaded = await loadComposition()
+    const reader = loaded.connection.createPeer({ principal: { kind: 'owner' } })
+    const index = await loaded.webServer.readResource(new Request('http://reader.invalid/'), reader)
+    expect(index.headers.has('content-security-policy')).toBe(false)
+    expectStaticHeaders(index.headers)
+    await index.text()
+    const preview = await request(loaded.webServer.port, '/preview.html')
+    expect(preview.headers.has('content-security-policy')).toBe(false)
+  })
+
   it('serves explicit index entries and files while preserving HTTP error semantics', { timeout: 60_000 }, async () => {
     const loaded = await loadComposition()
     const unloaded = [...loaded.loader.entries()]

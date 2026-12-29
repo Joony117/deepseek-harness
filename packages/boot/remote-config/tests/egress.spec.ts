@@ -21,7 +21,7 @@ it('retrieves a remote configuration through the configured HTTP proxy', async (
       get: name => name === 'HTTP_PROXY' ? { value: `http://127.0.0.1:${address.port}` } : undefined,
     }, () => undefined)
     try {
-      const result = await requestConfiguration(Config({ endpoint }), new AbortController().signal)
+      const result = await requestConfiguration(Config({ enabled: true, endpoint }), new AbortController().signal)
       expect(result).toMatchObject({ kind: 'success', configuration: { revision: 'proxy' } })
       expect(routes).toEqual([endpoint])
     } finally {

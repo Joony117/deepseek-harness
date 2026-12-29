@@ -9,6 +9,9 @@
   ],
   "references": [
     {
+      "path": "../../packages/util/http-proxy"
+    },
+    {
       "path": "../desktop-host"
     },
     {

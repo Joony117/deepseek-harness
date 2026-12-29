@@ -2,7 +2,10 @@
 import { randomUUID } from 'node:crypto'
 import { app, session, type BrowserWindow, type Session, type WebContents } from 'electron'
 import type { DesktopBrowserLeaseId, DesktopBrowserOpenRequest, DesktopBrowserReservation } from '@deepseek-ai/dsh-client-ui-sidebar-browser/types'
+import { isUrlDestinationAllowed, localOnlyProxyBypassRules, resolveProcessLocalOnlyPolicy } from '@deepseek-ai/dsh-http-proxy'
 import { DESKTOP_IPC } from './ipc.ts'
+
+const LOCAL_ONLY_SINKHOLE_PROXY = 'http=127.0.0.1:0;https=127.0.0.1:0;socks=127.0.0.1:0'
 
 interface GuestLease {
   readonly owner: WebContents
@@ -14,7 +17,9 @@ interface GuestLease {
 
 /** Owns workspace storage partitions independently from individual tab guests. */
 export class DesktopBrowserGuests {
+  private readonly policy = resolveProcessLocalOnlyPolicy()
   private readonly partitions = new Map<string, string>()
+  private readonly partitionReady = new Map<string, Promise<void>>()
   private readonly leases = new Map<DesktopBrowserLeaseId, GuestLease>()
 
   /** @param hostUrl - current authenticated DSH Host, which guests cannot request. */
@@ -33,12 +38,20 @@ export class DesktopBrowserGuests {
     let partition = this.partitions.get(workspace)
     if (partition === undefined) {
       partition = `dsh-sidebar-browser-${randomUUID()}`
-      this.configureSession(session.fromPartition(partition))
+      this.partitionReady.set(partition, this.configureSession(session.fromPartition(partition)))
       this.partitions.set(workspace, partition)
     }
     const lease = randomUUID() as DesktopBrowserLeaseId
     this.leases.set(lease, { owner, partition, attached: false })
     return { lease, partition }
+  }
+
+  /**
+   * Wait until the partition's sinkhole proxy configuration has been committed by Chromium.
+   * @param partition - partition name returned by {@link acquire}.
+   */
+  async whenSessionReady(partition: string): Promise<void> {
+    await this.partitionReady.get(partition)
   }
 
   /**
@@ -92,6 +105,7 @@ export class DesktopBrowserGuests {
       params.httpreferrer = ''
     })
     owner.on('did-attach-webview', (_event, guest) => {
+      if (this.policy.enabled) guest.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
       let attachedLease: DesktopBrowserLeaseId | undefined
       // The first document is an inert about:blank carrying the approved lease.
       // Bind on the main-process event before the renderer can navigate the ready guest.
@@ -138,33 +152,43 @@ export class DesktopBrowserGuests {
     owner.once('destroyed', releaseAll)
   }
 
-  private configureSession(browserSession: Session): void {
+  private async configureSession(browserSession: Session): Promise<void> {
     browserSession.setPermissionRequestHandler((_contents, _permission, callback) => { callback(false) })
     browserSession.setPermissionCheckHandler(() => false)
     browserSession.setDevicePermissionHandler(() => false)
     browserSession.setDisplayMediaRequestHandler((_request, callback) => { callback({}) })
     browserSession.on('will-download', (event) => { event.preventDefault() })
     browserSession.webRequest.onBeforeRequest((details, callback) => {
-      const url = new URL(details.url)
-      const network = ['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol)
-      callback({ cancel: network
-        ? url.username !== '' || url.password !== '' || this.isApplicationHost(url)
-        : !['about:', 'data:', 'blob:'].includes(url.protocol) })
+      const url = URL.parse(details.url)
+      const allowed = url !== null && (['about:', 'data:', 'blob:'].includes(url.protocol)
+        || (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol) && this.allowedDestination(url)))
+      callback({ cancel: !allowed })
     })
+    if (this.policy.enabled) {
+      await browserSession.setProxy({
+        mode: 'fixed_servers',
+        proxyRules: LOCAL_ONLY_SINKHOLE_PROXY,
+        proxyBypassRules: localOnlyProxyBypassRules(this.policy),
+      })
+    }
   }
 
   private allowedNavigation(value: string): boolean {
-    if (!URL.canParse(value)) return false
-    const url = new URL(value)
-    return ['http:', 'https:'].includes(url.protocol) && url.username === '' && url.password === ''
-      && !this.isApplicationHost(url)
+    const url = URL.parse(value)
+    return url !== null && ['http:', 'https:'].includes(url.protocol) && this.allowedDestination(url)
+  }
+
+  private allowedDestination(url: URL): boolean {
+    return url.username === '' && url.password === '' && !this.isApplicationHost(url)
+      && isUrlDestinationAllowed(url, this.policy)
   }
 
   private isApplicationHost(url: URL): boolean {
     const value = this.hostUrl()
     if (value === undefined) return false
     const host = new URL(value)
-    return url.port === host.port
-      && (url.hostname === host.hostname || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+    const port = url.port || (url.protocol === 'https:' || url.protocol === 'wss:' ? '443' : '80')
+    return port === (host.port || (host.protocol === 'https:' ? '443' : '80'))
+      && (url.hostname === host.hostname || isUrlDestinationAllowed(url, { enabled: true, allowHosts: [] }))
   }
 }

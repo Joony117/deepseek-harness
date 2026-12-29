@@ -47,7 +47,11 @@ kind: "package-reference"
 
 静态文件回退处理程序为其返回的 GET 和 HEAD 响应设置 `X-Content-Type-Options: nosniff` 和 `Referrer-Policy: no-referrer`，包括 304、403 和 404 响应。
 
-除 index 外，所有提供的文件都由浏览器重新验证。这类响应携带 `cache-control: no-cache` 和由文件内容 SHA-1 生成的弱 ETag，因此文件内容变化后即使名字不变也会得到新的 ETag；`If-None-Match` 等于当前 ETag 的请求得到空的 304。渲染出的 index 不带缓存头。
+HTML 响应默认带有仅允许本地访问的 `Content-Security-Policy`。`script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:` 允许内联启动数据、Cordis 模块和表达式求值，以及在 blob worker 中编译 WebAssembly。外部脚本和字体仍会被阻止。`frame-src`、`img-src`、`media-src` 和 `connect-src` 均包含 `http://127.0.0.1:*` 与 `http://localhost:*`。连接还允许 `ws://127.0.0.1:*` 与 `ws://localhost:*`。Chromium 不接受 `[::1]:*` 等 IPv6 字面量作为 CSP 来源，因此策略省略这些地址。
+
+`DSH_EGRESS_ALLOW_HOSTS` 为图片、媒体和连接添加 HTTP(S) 来源，并仅为连接添加对应的 WS(S) 来源。各项以逗号或空白分隔。`*.example.com` 添加 `http://*.example.com:*` 和 `https://*.example.com:*`。`api.example.com:8443` 添加 `http://api.example.com:8443` 和 `https://api.example.com:8443`。服务器忽略语法无效的来源，也不会将这些例外添加到 `frame-src`。将 `DSH_LOCAL_ONLY` 设为 `0`、`false` 或 `off` 可省略此策略。
+
+除 index 外，所有提供的文件都由浏览器重新验证。这类响应携带 `cache-control: no-cache` 和由适用的 HTML 策略与文件内容的 SHA-1 生成的弱 ETag，因此文件内容变化后即使名字不变也会得到新的 ETag；`If-None-Match` 等于当前 ETag 的请求得到空的 304。渲染出的 index 不带缓存头。
 
 ### 可观察的失败
 

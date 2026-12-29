@@ -7,6 +7,8 @@ export const CONFIG_ENDPOINT = 'https://harness.deepseek.com/api/v0/config'
 
 /** Request limits and completion-based refresh scheduling. */
 export interface Config {
+  /** Allow background retrieval and endpoint identity reads. */
+  enabled: boolean
   /** HTTP(S) endpoint without embedded credentials. */
   endpoint: string
   /** Interval after a successful retrieval. */
@@ -25,6 +27,7 @@ export interface Config {
 const delay = () => z.number().step(1).min(1).max(Math.floor(MAX_TIMER_DELAY_MS / 1.5))
 /** Loader-validated deployment configuration. */
 export const Config = z.object({
+  enabled: z.boolean().default(false),
   endpoint: z.transform(z.string(), (value) => {
     const url = new URL(value)
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) {

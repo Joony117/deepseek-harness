@@ -23,7 +23,7 @@ export class ConfigController {
   private loggerFailed = false
 
   /**
-   * Start cache loading and background retrieval without blocking the caller.
+   * When enabled, start cache loading and background retrieval without blocking the caller.
    * @param config Validated deployment settings.
    * @param cache Controller-owned persistence adapter, closed during shutdown.
    * @param logger External diagnostic sink; a thrown error cannot stop retrieval.
@@ -111,6 +111,7 @@ export class ConfigController {
     const { signal } = this.lifetime
     const cancelled = () => signal.aborted
     try {
+      if (!this.config.enabled) return
       try {
         // TODO: Before serving account-specific values, scope cache reuse and in-flight responses to the requesting identity.
         const saved = await this.cache.load()

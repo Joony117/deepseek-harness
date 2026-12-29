@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-跨请求和重启保留最新的有效配置。请求失败时保留上次可用配置；首次启动且无缓存时使用保守默认值。后台获取配置本身不会修改更新渠道或启用插件。
+启用后，跨请求和重启保留最新的有效配置。请求失败时保留上次可用配置；首次启动且无缓存时使用保守默认值。后台获取配置本身不会修改更新渠道或启用插件。
 
 ## 目录
 
@@ -22,7 +22,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用此包
 
-私有 Desktop Host bundle 在插件管理器中隐藏，并默认启用 `remote-config`。可以在 profile patch 中设置 `disabled: true` 停止获取配置。npm CLI 组合不包含此插件。自定义组合需要已配置存储后端的 `storageDomain`。
+插件管理器隐藏私有 Desktop Host bundle。该 bundle 保留 `remote-config` 服务，默认关闭获取功能。此时仍可读取默认快照，服务不会打开存储、读取身份信息或调度请求。要启用获取功能，请在 profile patch 中将 `config.enabled` 设为 `true`。npm CLI 组合不包含此插件。自定义组合需要已配置存储后端的 `storageDomain`。
 
 仅固定配置接口携带身份请求头。`X-Harness-Anonymous-User-Id` 使用 Harness home 的匿名 UUID；账号资料 ID 可用时，`X-Harness-User-Hash` 使用其原始 UTF-8 字符串的 SHA-256 小写十六进制摘要。每次刷新重新读取身份，缺失字段直接省略。
 
@@ -30,6 +30,7 @@ kind: "package-reference"
 - id: remote-config
   disabled: false
   config:
+    enabled: true
     endpoint: https://harness.deepseek.com/api/v0/config
 ```
 
@@ -39,6 +40,7 @@ kind: "package-reference"
 
 | 配置项 | 默认值 | 含义 |
 |---|---|---|
+| `enabled` | false | 加载缓存并启动后台请求 |
 | `refreshIntervalMs` | 1200000 | 请求成功后的等待时间 |
 | `retryIntervalsMs` | [120000, 300000, 600000, 1200000, 1800000] | 连续失败的等待时间；重复使用最后一项 |
 | `jitterRatio` | 0.1 | 调度间隔的对称抖动比例 |
@@ -68,7 +70,7 @@ ctx.effect(() => ctx.remoteConfig.subscribe(({ features }) => {
 <details>
 <summary>实现细节——点击展开</summary>
 
-[控制器](src/controller.ts) 仅在启动时加载缓存，在内存中提供可用配置，并在请求结束后调度下一次请求。[请求适配器](src/request.ts) 在解析前限制完整响应大小。相等性比较覆盖规范化后的受支持字段与 revision，因此相同响应只更新内存中的成功时间。
+启用后，[控制器](src/controller.ts) 仅在启动时加载缓存，在内存中提供可用配置，并在请求结束后调度下一次请求。[请求适配器](src/request.ts) 在解析前限制完整响应大小。相等性比较覆盖规范化后的受支持字段与 revision，因此相同响应只更新内存中的成功时间。
 
 [存储适配器](src/cache.ts) 使用 `remote_config` domain，本地版本为 1。默认 JSON 后端写入 `$DSH_HOME/storages/remote_config/snapshots/current.json`。缓存中的 endpoint 必须与当前配置完全匹配。缓存没有过期时间。JSON 后端会备份未通过配置校验的记录，并将无法解析的 JSON 或版本不受支持的记录视为缺失。下次成功获取配置时写入新记录。保存失败时仍保留内存中的新配置，并在后续请求成功后重试持久化。
 
