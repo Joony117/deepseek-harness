@@ -42,7 +42,9 @@ The `/client-metadata` entry provides pure Platform header and cookie helpers fo
 
 `hasRunningAccountTasks()` answers through the reports model routes register with `registerRunningTaskReport()` inside `ctx.effect()`; without a report, nothing is known to be running. The `llm-deepseek-account` route registers one and owns cancelling its running Agents after sign-out.
 
-The profile projection maps `id_profile.picture` to `avatarUrl`, using null when no picture is configured.
+Local-only mode is on by default. Platform queries, Harness notifications, display reports, chat-history requests and avatar URLs each require a loopback host or a match in `DSH_EGRESS_ALLOW_HOSTS`. A port in an entry must match the effective URL port, including the HTTPS default of `443`. A blocked query returns `null` and a blocked event returns `false`. The stored grant remains available for local sign-out. Remote revocation requires a permitted Platform host. Set `DSH_LOCAL_ONLY=0` to permit external requests.
+
+The profile maps `id_profile.picture` to `avatarUrl`. A missing or blocked picture yields `null`.
 
 Token resolution refuses requests while local sign-out is in progress. Successful local removal publishes `deepseek-account/signed-out`, then aborts the `revoked` signal of the request credentials released for that sign-in, before returning the signed-out snapshot; a rejected token signs out the same way. Remote revocation remains independent.
 

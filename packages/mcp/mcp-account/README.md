@@ -55,6 +55,7 @@ The returned disposer withdraws the account from every page.
 | Waiting for authorization because no grant exists | Disconnected | Connect; the activation prompt's Connect starts it too |
 | Waiting for authorization because the grant expired, no longer matches the settings, was rejected, or lacks a scope | Disconnected, with the reason in the detail | Connect again |
 | Closed | Unavailable | Retry, which restarts the server |
+| Blocked by local-only mode | Unavailable | No Connect or Retry action. The [manager](../mcp-manager/README.md) checks the destination before starting OAuth. |
 | Waiting for credentials, disabled, or failed | Unavailable | Retry only when a restart recovers the failure |
 
 After a failed authorization, a disconnected or unavailable section also shows that authorization did not complete. The line under every section says that authorization completes in a browser on the computer running DSH. A connection and a sign-out report the connector's notice in the browser that started them.

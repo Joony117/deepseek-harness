@@ -27,6 +27,8 @@ kind: "package-reference"
 
 在已加载 web 服务和为它释放凭据的 [`dsh-deepseek-auth`](../../account/deepseek-auth/README.zh.md) 的组合中挂载本提供方；它以 `deepseek-official` 搜索提供方身份注册，因此当它是唯一可用的搜索后端时，`ctx.web.search()` 会自动解析到它；没有配置搜索提供方时，为 `deepseek-official` 或 `deepseek-account` 模型路由上的模型请求发起的搜索也解析到它（[提供方选择](../web/README.zh.md#provider-selection)）——也可以用 `searchProvider: deepseek-official` 固定。
 
+仅本地模式会阻止默认的 `api.deepseek.com` 端点。请使用回环端点，或在[共享 `DSH_EGRESS_ALLOW_HOSTS` 列表](../../util/http-proxy/README.zh.md)中允许该目标。例如，`api.deepseek.com:443` 允许使用默认的 HTTPS 端口。将 `DSH_LOCAL_ONLY` 设为 `0`、`false` 或 `off` 可解除此限制。被阻止的提供方会报告不可用，并在解析凭据或发送查询前以 `WEB_PROVIDER_UNAVAILABLE` 拒绝直接调用。
+
 ### 何时选择
 
 当部署希望使用 DeepSeek 原生服务端 web 搜索、且其用户登录 DeepSeek 账号或持有 `DEEPSEEK_API_KEY` 时选择此后端——提供方按[鉴权](#authentication)所述复用这些凭据。一次搜索比专用检索端点更重：DeepSeek 在完整模型轮次内执行搜索，因此每次搜索都要预期一次 Messages 调用的延迟与生成 token，每次请求最多 `maxUses` 次服务端搜索。DeepSeek 不对它按次收费，因此其成本是该模型轮次的 token。当延迟占主导时避免使用它。

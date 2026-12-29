@@ -10,6 +10,7 @@ import { normalizeApiKey } from '@deepseek-ai/dsh-credentials'
 import { INVALID_CREDENTIAL_CODE, LlmError } from '@deepseek-ai/dsh-llm'
 import type { LlmDiscoveredModel, LlmModelDiscoveryOperation } from '@deepseek-ai/dsh-llm'
 import { attributionHeaders } from '@deepseek-ai/dsh-llm'
+import { isAllowedEgressUrl, isLocalOnlyMode } from './egress.ts'
 import { catalogModels } from './catalog.ts'
 
 /**
@@ -317,6 +318,12 @@ export async function discoverModels(
     )
   }
   const url = listingUrl(request.baseURL, api)
+  if (!isAllowedEgressUrl(url)) {
+    throw new LlmError(
+      'Local-only mode blocked model discovery. Configure a local endpoint or allow its host in DSH_EGRESS_ALLOW_HOSTS.',
+      'DISCOVERY_FAILED',
+    )
+  }
   // A key typed into the form wins: it may replace the stored key that is
   // failing. The stored profile is asked past the catalog and protocol checks,
   // and its credential resolver remains lazy so a typed key cannot fail over a
@@ -340,6 +347,7 @@ export async function discoverModels(
     for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
     response = await fetch(url, {
       method: 'GET',
+      ...isLocalOnlyMode() ? { redirect: 'error' } : {},
       headers,
       ...request.signal === undefined ? {} : { signal: request.signal },
     })

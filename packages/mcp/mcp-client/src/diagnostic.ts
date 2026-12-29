@@ -13,6 +13,8 @@ import type { McpAuthorizationReason } from './types.ts'
  * Every {@link McpLocalError} code:
  * - `MCP_CONNECTION_CLOSED`: the connection generation closed; outcomes of requests in flight are unknown.
  * - `MCP_TIMEOUT`: a startup, operation, or cleanup budget elapsed.
+ * - `MCP_EGRESS_BLOCKED`: local-only mode denies the requested MCP or OAuth destination.
+ * - `MCP_REDIRECT_BLOCKED`: an HTTP redirect is unsafe to follow or exceeds the hop limit.
  * - `MCP_CREDENTIALS_UNAVAILABLE`: credential templates are configured but no credentials provider is mounted.
  * - `MCP_CREDENTIAL_NOT_FOUND`: a referenced credential has no configured value.
  * - `MCP_INSTRUCTIONS_TOO_LARGE`: server instructions exceed `maxInstructionBytes`.
@@ -23,6 +25,8 @@ import type { McpAuthorizationReason } from './types.ts'
 export const MCP_LOCAL_ERROR_CODES = [
   'MCP_CONNECTION_CLOSED',
   'MCP_TIMEOUT',
+  'MCP_EGRESS_BLOCKED',
+  'MCP_REDIRECT_BLOCKED',
   'MCP_CREDENTIALS_UNAVAILABLE',
   'MCP_CREDENTIAL_NOT_FOUND',
   'MCP_INSTRUCTIONS_TOO_LARGE',

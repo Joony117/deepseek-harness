@@ -43,6 +43,7 @@ export async function oauthWorld(interactive = true, webHost = '127.0.0.1') {
     rejection?: { status: number; challenge?: string }
     metadata?: false
     authorizationEndpoint?: string
+    tokenEndpoint?: string
     resource?: string
   } = {}
   const mcp = createMcpHandler(({ requestInfo }) => {
@@ -87,7 +88,8 @@ export async function oauthWorld(interactive = true, webHost = '127.0.0.1') {
     } else if (path.startsWith('/.well-known/oauth-protected-resource')) {
       json({ resource: behavior.resource ?? origin + '/mcp', authorization_servers: [origin], scopes_supported: ['tools'] })
     } else if (path === '/.well-known/oauth-authorization-server') {
-      json({ issuer: origin, authorization_endpoint: behavior.authorizationEndpoint ?? origin + '/authorize', token_endpoint: origin + '/token', registration_endpoint: origin + '/register',
+      json({ issuer: origin, authorization_endpoint: behavior.authorizationEndpoint ?? origin + '/authorize',
+        token_endpoint: behavior.tokenEndpoint ?? origin + '/token', registration_endpoint: origin + '/register',
         response_types_supported: ['code'], grant_types_supported: ['authorization_code', 'refresh_token'], code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['client_secret_post', 'none'], authorization_response_iss_parameter_supported: true })
     } else if (path === '/register') {

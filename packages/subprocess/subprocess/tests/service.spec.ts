@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { execFileSync } from 'node:child_process'
 import { PassThrough } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import { scrubbedParentEnv, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
@@ -77,6 +78,45 @@ describe('SubprocessRuntime seam', () => {
     class SecondService extends StubSubprocessRuntime {}
     await expect(ctx.plugin(SecondService)).rejects.toThrow(/service "subprocess" has been registered/)
   })
+
+  it('keeps development and egress settings in a real child while dropping ambient credentials', () => {
+    onTestFinished(() => { vi.unstubAllEnvs() })
+    const sensitive = [
+      'DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY',
+      'BRAVE_API_KEY', 'OPENROUTER_API_KEY', 'XAI_API_KEY', 'DSH_AUTH_TOKEN', 'DSH_API_KEY', 'DSH_ACCOUNT_TOKEN',
+      'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'mixed_Case_aPi_KeY',
+      'AWS_SHARED_CREDENTIALS_FILE', 'GOOGLE_APPLICATION_CREDENTIALS', 'AZURE_STORAGE_CONNECTION_STRING',
+      'NPM_CONFIG__AUTH', 'DSH_SESSION_ID', 'DSH_LOCAL_ONLY_EXTRA', 'DSH_SUBPROCESS_CONTROL',
+      'MYSQL_PWD', 'GITHUB_PAT', 'GH_PAT', 'GITLAB_PAT', 'DB_PASS', 'SMTP_PASS',
+      'DATABASE_URL', 'REDIS_URL', 'POSTGRES_URL', 'MONGO_URL', 'MONGODB_URI', 'SENTRY_DSN', 'PGPASSWORD', 'REDIS_PASSWORD',
+    ]
+    for (const key of sensitive) vi.stubEnv(key, 'fixture-only')
+    const ordinary = {
+      HOME: 'home', USERPROFILE: 'profile', LANG: 'en_US.UTF-8', TERM: 'xterm', TEMP: 'temp', TMP: 'tmp',
+      NODE_ENV: 'test', NODE_NO_WARNINGS: '1', DSH_LOCAL_ONLY: '1', DSH_EGRESS_ALLOW_HOSTS: 'one.test, two.test',
+    }
+    for (const [key, value] of Object.entries(ordinary)) vi.stubEnv(key, value)
+    const env = scrubbedParentEnv()
+    const script = `
+      const missing = ${JSON.stringify(sensitive)}.every(key => process.env[key] === undefined)
+      const retained = Object.entries(${JSON.stringify(ordinary)}).every(([key, value]) => process.env[key] === value)
+      process.stdout.write(String(missing && retained && Boolean(process.env.PATH)))
+    `
+    expect(execFileSync(process.execPath, ['-e', script], { env, encoding: 'utf8', windowsHide: true })).toBe('true')
+    expect(process.env.DEEPSEEK_API_KEY).toBe('fixture-only')
+    expect(env).not.toBe(process.env)
+  })
+
+  it.each(['MySql_Pwd', 'GitHub_Pat', 'Database_Url', 'App_Db_Dsn', 'PgPassword', 'Redis_Password'])(
+    'drops %s regardless of casing and keeps ordinary database settings', (name) => {
+      onTestFinished(() => { vi.unstubAllEnvs() })
+      vi.stubEnv(name, 'fixture-only')
+      vi.stubEnv('DATABASE_HOST', 'localhost')
+      const env = scrubbedParentEnv()
+      expect(Object.keys(env).map(key => key.toUpperCase())).not.toContain(name.toUpperCase())
+      expect(env.DATABASE_HOST).toBe('localhost')
+    },
+  )
 
   it('scrubbedParentEnv drops credential-shaped and DSH_ names (case-insensitively) but keeps PATH', () => {
     process.env.DSH_SCRUB_PROBE = 'stale'

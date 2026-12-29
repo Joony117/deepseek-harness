@@ -35,6 +35,8 @@ Choose this adapter when the same composition serves several providers, when a r
 
 ### Configure provider routes
 
+Local-only mode permits loopback hosts and `DSH_EGRESS_ALLOW_HOSTS` entries by default. Separate entries with commas or whitespace. A `*.domain` entry matches subdomains only. An entry with a port matches only that port. For example, `api.example.com:8443` permits `https://api.example.com:8443` and excludes the default HTTPS port `443`. The adapter checks the model URL before resolving keys and again after SDK authentication. Draft probes reject redirects. Offline catalog metadata remains available. Set `DSH_LOCAL_ONLY=0` to enable unrestricted provider access.
+
 Each profile may set a `retryPolicy`; omission uses normal mode with five retries. `apiKeyEnv` is a credential reference resolved per request through the harness credential seam, so no secret enters the configuration file; a reference that resolves to nothing fails the request with `MISSING_CREDENTIAL`. Omitting it leaves the route configured-but-keyless, which for an installed catalog route defers to pi-ai's provider-native ambient discovery.
 
 ```yaml
@@ -131,7 +133,7 @@ Settings gives each provider row a form of its own under the row's id, and the c
 
 ### Sign in to a provider
 
-A provider pi-ai ships a login for can be signed into through the harness authorization seam: the flow offers OAuth or an interactive key prompt (a key is typed into pi-ai's own login prompt, not into the settings form), and the resulting credential is stored in the harness credential store at `llm-pi-ai/<provider id>`. The stored sign-in authenticates its route beneath any `apiKeyEnv` override and refreshes itself under the store's cross-process lock; signing out deletes the stored record. A hand-declared route key outside the record grammar — a lowercase hyphenated identifier — cannot be signed into, because a record write for it refuses with `LlmError('UNSTORABLE_PROVIDER_ID')`; such a route authenticates through `apiKeyEnv` or ambient provider settings instead.
+A provider pi-ai ships a login for can be signed into through the harness authorization seam: the flow offers OAuth or an interactive key prompt (a key is typed into pi-ai's own login prompt, not into the settings form), and the resulting credential is stored in the harness credential store at `llm-pi-ai/<provider id>`. The stored sign-in authenticates its route beneath any `apiKeyEnv` override and, when local-only mode is disabled, refreshes under the store's cross-process lock; signing out deletes the stored record. A hand-declared route key outside the record grammar — a lowercase hyphenated identifier — cannot be signed into, because a record write for it refuses with `LlmError('UNSTORABLE_PROVIDER_ID')`; such a route authenticates through `apiKeyEnv` or ambient provider settings instead.
 
 ### Resolve the model catalog
 

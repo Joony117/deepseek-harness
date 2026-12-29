@@ -3,7 +3,7 @@
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-auxiliary-model'
-import type {} from '@deepseek-ai/dsh-agent-default-model'
+import { permittedModelRoutes } from '@deepseek-ai/dsh-agent-default-model'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -14,13 +14,15 @@ import type {
 } from './types.ts'
 
 /**
- * Build the browser model catalog without requiring a Session.
+ * Build the browser model catalog without requiring a Session. Check the route before listModels,
+ * which may refresh a provider's remote catalog on every client startup or refresh.
  * @param ctx - Host context carrying the live LLM registry.
  * @returns the catalog with non-empty provider groups, isolated failures and any active auxiliary tasks.
  */
 async function buildModelCatalog(ctx: Context): Promise<ModelCatalog> {
   const defaultSelection = ctx.agentDefaultModel.currentSelection()
-  const providers = ctx.llm.listProviders()
+  const permitted = permittedModelRoutes(ctx)
+  const providers = ctx.llm.listProviders().filter(provider => permitted === undefined || permitted.has(provider.id))
   const catalog = await Promise.all(providers.map(async (provider) => {
     try {
       const models = await ctx.llm.listModels(provider.id)
@@ -145,7 +147,7 @@ export class ModelController extends TypertRemoteService {
   }
 
   /**
-   * Describe every currently routable model for Host-generation selectors.
+   * Describe permitted, currently routable models for Host-generation selectors.
    * @returns the deployment default, routable provider IDs, models and failures by provider,
    * and active auxiliary tasks when the auxiliary model service is available.
    */

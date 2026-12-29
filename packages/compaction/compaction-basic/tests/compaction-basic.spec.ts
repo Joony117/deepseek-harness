@@ -54,6 +54,12 @@ declare module '@deepseek-ai/dsh-llm/types' {
 const SIGNAL = new AbortController().signal
 const MODEL = 'test-model'
 
+/** Exercise historical overflow recovery on unrestricted, in-memory adapters. */
+function enableHistoricalRecovery(): void {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
+  onTestFinished(() => { vi.unstubAllEnvs() })
+}
+
 class ContextAdapter extends LlmAdapter {
   constructor(private readonly contextWindow: number) {
     super()
@@ -2873,6 +2879,7 @@ describe('default checkpoint summarizer', () => {
     const fallback = new ScriptedAdapter([visible])
     ctx.llm.registerAdapter(['other'], fallback)
     const session = await conversation(ctx, 3)
+    enableHistoricalRecovery()
     const owner = agent(session, MODEL, { provider: 'other', model: 'other' })
     const nodes = [...session.surface.nodes]
     await expect(compact.compactRegion(nodes[0]!, nodes.at(-1)!, owner)).rejects.toThrow(/no text summary content|token cap|image output/)
@@ -2904,6 +2911,7 @@ describe('default checkpoint summarizer', () => {
     const fallback = new ScriptedAdapter(succeeds ? [visible] : [tool])
     ctx.llm.registerAdapter(['other'], fallback)
     const session = await conversation(ctx, 3)
+    enableHistoricalRecovery()
     const owner = agent(session, MODEL, { provider: 'other', model: 'other' })
     const result = compact.compactRegion(session.surface.nodes[0]!, session.surface.nodes.at(-1)!, owner)
     if (succeeds) {
@@ -2916,6 +2924,19 @@ describe('default checkpoint summarizer', () => {
     }
     expect(adapter.calls).toHaveLength(2)
     expect(fallback.calls).toHaveLength(1)
+  })
+
+  it('never sends history to the old provider when the selected local summarizer fails', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+    onTestFinished(() => { vi.unstubAllEnvs() })
+    const { adapter, compact, ctx } = await summarizerHarness([visible])
+    onTestFinished(() => ctx.fiber.dispose())
+    const local = new ScriptedAdapter([], { kind: 'error', failure: { code: 'PROVIDER', message: 'local unavailable' } })
+    ctx.llm.registerAdapter(['local'], local)
+    const owner = agent(await conversation(ctx, 1), MODEL, { provider: 'local', model: 'new' })
+    await expect(compact.runSummarize(promptInput('history'), owner, SIGNAL)).rejects.toThrow('local unavailable')
+    expect(local.calls).toHaveLength(1)
+    expect(adapter.calls).toHaveLength(0)
   })
 
   it('honors cancellation before sending a visible-answer retry', async () => {
@@ -2970,6 +2991,7 @@ describe('default checkpoint summarizer', () => {
   })
 
   it.each([204_800, 262_144])('shrinks a text-only prefix before either vision fallback call at %i tokens', async (window) => {
+    enableHistoricalRecovery()
     const failure: FinishReason = { kind: 'error', failure: { code: 'PROVIDER', message: 'offline' } }
     const { ctx, compact, adapter } = await summarizerHarness([], failure, MODEL, {
       auto: false, maxTokens: 49_152, minSummaryTokens: 16_384,
@@ -3243,6 +3265,7 @@ describe('default checkpoint summarizer', () => {
   })
 
   it('summarizes on the route that last answered, with its policy, after a later request got no response', async () => {
+    enableHistoricalRecovery()
     const { ctx, adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }], undefined, MODEL, {
       auto: false,
       maxTokens: 111,
@@ -3268,6 +3291,7 @@ describe('default checkpoint summarizer', () => {
   })
 
   it.each([false, true])('restores the answered route from a JSON checkpoint and folds only the suffix (answer in suffix: %s)', async (answerInSuffix) => {
+    enableHistoricalRecovery()
     const { ctx, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
     ctx.llm.registerAdapter(['later'], new ScriptedAdapter([{ type: 'text', text: 'later summary' }]))
     const session = await conversation(ctx, 1)
@@ -3399,6 +3423,7 @@ describe('default checkpoint summarizer', () => {
     const owner = {
       session: await createUnpublishedSession(ctx, { id: brandString<SessionId>(`incomplete-${String(options.model)}`) }) as SessionInterface,
       options,
+      model: { current: () => undefined },
     } as Agent
     await expect(compact.runSummarize(promptInput('history'), owner))
       .rejects.toThrow(/no provider\/model available for summarization/)
@@ -3508,6 +3533,7 @@ describe('default checkpoint summarizer', () => {
     selected: { provider: string; model: string } | undefined = { provider: 'selected', model: 'selected-model' },
     config: BasicCompactionConfig = {},
   ) {
+    enableHistoricalRecovery()
     const harness = await summarizerHarness([], { kind: 'error', failure }, MODEL, {
       auto: false,
       modelPolicies: [{ provider: 'selected', model: 'selected-model', headroomTokens: 0, maxTokens: 77 }],
@@ -3673,7 +3699,8 @@ describe('summary request reasoning effort', () => {
   })
 })
 
-describe('model-switch pressure', () => {
+describe('model-switch pressure with historical recovery', () => {
+  beforeEach(enableHistoricalRecovery)
 
   /** Propose a step on `config`'s route; resolves to that config once pre-step admits the step. */
   async function request(ctx: Context, session: Session, config: LlmCallConfig, signal = SIGNAL) {

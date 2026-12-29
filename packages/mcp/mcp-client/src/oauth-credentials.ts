@@ -8,6 +8,7 @@ import { refreshAuthorization } from '@modelcontextprotocol/client'
 import type { AuthProvider, FetchLike, StoredOAuthClientInformation } from '@modelcontextprotocol/client'
 import z from 'zod'
 import { McpAuthorizationRequired, McpLocalError, oauthFailure } from './diagnostic.ts'
+import { checkedMcpUrl } from './egress.ts'
 import type { McpOAuthConfig } from './oauth-options.ts'
 import { OAuthSchema } from './oauth-options.ts'
 
@@ -56,7 +57,7 @@ export function safeOAuthError(error: unknown): McpLocalError {
 }
 
 /**
- * Require HTTPS, or HTTP on a loopback host, for an OAuth request or browser page.
+ * Require a permitted host and HTTPS, or the supported loopback HTTP origins, for OAuth and browser pages.
  * @param value - URL the client is about to request or publish.
  * @throws McpLocalError for any other scheme or host.
  */
@@ -65,6 +66,7 @@ export function assertOAuthUrl(value: string | URL): void {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
     throw new McpLocalError('MCP OAuth requires HTTPS except for loopback HTTP', 'MCP_OAUTH_FAILED')
   }
+  checkedMcpUrl(url)
 }
 
 /**
@@ -170,6 +172,7 @@ export class McpOAuthCredentials {
    * @returns the compatible grant.
    */
   async read(serverUrl: string, signal: AbortSignal): Promise<McpOAuthGrant> {
+    checkedMcpUrl(serverUrl)
     const record = await this.store().readRecord(this.key)
     signal.throwIfAborted()
     return this.parse(record, serverUrl)
@@ -240,7 +243,11 @@ export class McpOAuthCredentials {
           const requestSignal = AbortSignal.any([signal, ...init?.signal ? [init.signal] : []])
           const authorization = new Headers(init?.headers).get('authorization')
           if (!authorization?.startsWith('Bearer ')) throw new McpLocalError('MCP OAuth request has no bearer token', 'MCP_OAUTH_FAILED')
-          const response = await send(url, { ...init, signal: requestSignal, redirect: 'error' })
+          // The host exception can be withdrawn during the asynchronous grant lookup.
+          checkedMcpUrl(url)
+          // Only the resource transport follows redirects, after rechecking each destination and grant.
+          const redirect = init?.redirect === 'manual' ? 'manual' : 'error'
+          const response = await send(url, { ...init, signal: requestSignal, redirect })
           requests.set(response, { token: authorization.slice(7), signal: requestSignal })
           return response
         } catch (error) { throw safeOAuthError(error) }

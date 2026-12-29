@@ -1,5 +1,5 @@
 /** The API-key route serves the official /models listing while its catalog is the built-in one. */
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import { liveConfig } from '../../../settings/settings/tests/live-config.ts'
@@ -18,6 +18,7 @@ const requires = (version: string) => ({ client_requirements: { 'deepseek-harnes
 const BUILT_IN = ['deepseek-flash', 'deepseek-v4-pro']
 
 const contexts: Context[] = []
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
   vi.useRealTimers()

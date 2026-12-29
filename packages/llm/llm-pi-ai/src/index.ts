@@ -9,6 +9,7 @@ import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/cordis-plugin-loader'
 
 import type { Context } from '@deepseek-ai/cordis'
+import { isUrlDestinationAllowed } from '@deepseek-ai/dsh-http-proxy'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { normalizeApiKey } from '@deepseek-ai/dsh-credentials'
 import type { ApiKeyRejection } from '@deepseek-ai/dsh-credentials'
@@ -21,6 +22,7 @@ import { authContextFrom, credentialStoreFrom } from './auth.ts'
 import { catalogProvider, catalogProviderIds } from './catalog.ts'
 import { assertServiceable, Config, resolveProfiles } from './config.ts'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
+import { isAllowedEgressUrl } from './egress.ts'
 import { discoverModels } from './discovery.ts'
 import type { StoredModelDiscoveryProfile } from './discovery.ts'
 import { registerPiAiFlows } from './login.ts'
@@ -53,6 +55,13 @@ export const inject = ['llm']
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
+    /**
+     * Read a provider's permitted static models without resolving credentials or fetching a catalog.
+     * @mode bail
+     * @param provider - active route id.
+     * @returns model ids and loopback status, or undefined for a route this adapter does not own.
+     */
+    'llm/automatic-models'(provider: string): readonly { id: string; local: boolean }[] | undefined
     /**
      * Prepare headers for one pi-ai inference call, excluding model discovery.
      * Listeners run synchronously and must call next(); they may edit only the
@@ -161,6 +170,17 @@ export function apply(ctx: Context, config: Config): void {
     return laid.routes
   }
   const profiles = (): ReadonlyMap<string, ResolvedPiAiProviderProfile> => routes().profiles
+  // Headless compositions can mount this adapter without a Settings service.
+  // Model-level endpoints also take precedence over the installed provider URL.
+  ctx.on('llm/automatic-models', (provider) => {
+    const profile = profiles().get(provider)
+    if (profile === undefined) return undefined
+    const models = profile.piProvider?.getModels() ?? []
+    return models.filter(model => isAllowedEgressUrl(model.baseUrl)).map(model => ({
+      id: model.id,
+      local: isUrlDestinationAllowed(model.baseUrl, {}),
+    }))
+  })
   ctx.on('internal/config', (fiber, next) => {
     const raw: unknown = next()
     if (fiber !== ctx.fiber) return raw

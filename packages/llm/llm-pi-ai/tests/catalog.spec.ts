@@ -218,6 +218,7 @@ describe('hand-declared providers', () => {
   })
 
   it('carries a written modality declaration all the way to the seam’s model metadata', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'acme.test vision.test api.anthropic.com')
     // The resolver-level cases above cannot see a break between the settings
     // document and `LlmModelInfo`, so each rung is asserted once more through
     // a written section, the plugin's own registration, and `ctx.llm`.

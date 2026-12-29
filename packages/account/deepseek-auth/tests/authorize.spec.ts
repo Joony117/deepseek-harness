@@ -1,10 +1,12 @@
 /** Reading and releasing the credential of each kind, and choosing the first kind that has one. */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { DeepSeekAuthError } from '@deepseek-ai/dsh-deepseek-auth'
 import { accountStub } from '../../deepseek-account/tests/account-stub.ts'
 import { candidate, disposeMounted, mount, request } from './harness.ts'
 
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+afterEach(() => { vi.unstubAllEnvs() })
 afterEach(disposeMounted)
 
 const SEARCH = 'https://api.deepseek.com/v1/tools/search'
@@ -147,4 +149,45 @@ describe('authorize', () => {
     ctx.provide('credentials', { resolve: () => Promise.reject(failure) } as never)
     await expect(ctx.deepseekAuth.authorize(key)).rejects.toBe(failure)
   })
+})
+
+it('does not read either credential for a blocked destination, even from an existing candidate', async () => {
+  const token = vi.fn(() => 'stale')
+  const ctx = await mount({ account: accountStub({ token }), stored: { DEEPSEEK_API_KEY: 'fixture' } })
+  const entries = ctx.deepseekAuth.candidates(request())
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const read = vi.spyOn(ctx.credentials, 'resolve')
+  const describeKey = vi.spyOn(ctx.credentials, 'describe')
+  for (const entry of entries) {
+    expect(await candidate(entry).configured()).toBe(false)
+    expect(await candidate(entry).resolve()).toBeUndefined()
+  }
+  expect(await ctx.deepseekAuth.authorize(request())).toBeUndefined()
+  expect(read).not.toHaveBeenCalled()
+  expect(describeKey).not.toHaveBeenCalled()
+  expect(token).not.toHaveBeenCalled()
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', '*.deepseek.com:443')
+  expect(await ctx.deepseekAuth.authorize(signIn)).toMatchObject({ kind: 'account' })
+  expect(token).toHaveBeenCalledOnce()
+})
+
+it('checks the effective HTTPS port before looking up an API key', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.example.com:8443')
+  const ctx = await mount({ stored: { DEEPSEEK_API_KEY: 'fixture' } })
+  const read = vi.spyOn(ctx.credentials, 'resolve')
+  const authorize = (baseURL: string) => ctx.deepseekAuth.authorize({ ...key, connections: { 'api-key': { baseURL } } })
+  expect(await authorize('https://api.example.com')).toBeUndefined()
+  expect(read).not.toHaveBeenCalled()
+  expect(await authorize('https://api.example.com:8443')).toMatchObject({ kind: 'api-key' })
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.example.com:443')
+  expect(await authorize('https://api.example.com')).toMatchObject({ kind: 'api-key' })
+})
+
+it('authorizes a loopback deployment by default', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  const ctx = await mount({ stored: { DEEPSEEK_API_KEY: 'fixture' } })
+  const connections = { 'api-key': { baseURL: 'http://127.0.0.2:8082' } }
+  expect(await ctx.deepseekAuth.authorize({ ...key, connections })).toMatchObject({ endpoint: 'http://127.0.0.2:8082/v1/tools/search' })
 })

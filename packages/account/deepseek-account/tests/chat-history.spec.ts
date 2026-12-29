@@ -13,6 +13,7 @@ import { DeepSeekAccount } from '../src/index.ts'
 
 const cleanups: Array<() => Promise<unknown>> = []
 afterEach(async () => {
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
   while (cleanups.length) await cleanups.pop()!()
 })
@@ -251,6 +252,7 @@ it('ends the request when its caller cancels', async () => {
 })
 
 it('rejects a loopback HTTP link unless loopback HTTP is enabled', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'harness.example.test')
   const origin = 'https://account.example.test'
   const f = await mount({ platformOrigin: origin, harnessOrigin: 'https://harness.example.test' })
   await f.grant('test-account-token', origin)

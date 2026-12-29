@@ -47,6 +47,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
 import { preflightPiImageBudget, requestImageTarget, toPiContext } from './context.ts'
+import { isAllowedEgressUrl, isLocalOnlyMode } from './egress.ts'
 import { resolveImageRequestBudget } from './image-policy.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
 import { toPiAssistant } from './replay.ts'
@@ -124,6 +125,16 @@ export interface PiAiAdapterOptions {
    * conversation report them again.
    */
   onThinkingOmitted?: (detail: { provider: string; model: string; count: number }) => void
+}
+
+/** Check both the configured route and the effective URL after pi-ai applies authentication. */
+function assertAllowedEndpoint(model: Model<Api>): void {
+  if (!isAllowedEgressUrl(model.baseUrl)) {
+    throw new LlmError(
+      'Local-only mode blocked this model endpoint. Configure a local endpoint or allow its host in DSH_EGRESS_ALLOW_HOSTS.',
+      'INVALID_CONFIG',
+    )
+  }
 }
 
 /** The two auth injectables a pi-ai collection is built with. */
@@ -404,7 +415,28 @@ export class PiAiAdapter extends LlmAdapter {
     if (this.snapshot?.profiles === profiles) return this.snapshot
     const models: MutableModels = createModels(this.config.auth)
     for (const profile of profiles.values()) {
-      if (profile.piProvider !== undefined) models.setProvider(profile.piProvider)
+      const provider = profile.piProvider
+      if (provider === undefined) continue
+      const oauth = provider.auth.oauth
+      // A token refresh has a separate, SDK-owned destination. Permission for a
+      // model endpoint does not authorize that background request.
+      const auth = oauth === undefined ? provider.auth : {
+        ...provider.auth,
+        oauth: {
+          ...oauth,
+          refresh: async (...args: Parameters<typeof oauth.refresh>) => {
+            if (isLocalOnlyMode()) throw new LlmError('Local-only mode blocked automatic OAuth refresh.', 'AUTH')
+            return oauth.refresh(...args)
+          },
+        },
+      }
+      models.setProvider({
+        ...provider, auth,
+        streamSimple: (model, context, options) => {
+          assertAllowedEndpoint(model)
+          return provider.streamSimple(model, context, options)
+        },
+      })
     }
     this.snapshot = { profiles, models }
     return this.snapshot
@@ -447,13 +479,15 @@ export class PiAiAdapter extends LlmAdapter {
     return Promise.resolve().then(async () => {
       const snapshot = this.current()
       const profile = this.profileOf(snapshot, provider)
+      const models = snapshot.models.getModels(provider).filter(model => isAllowedEgressUrl(model.baseUrl))
+      if (models.length === 0) return []
       try { await this.config.resolveApiKey(provider, profile) }
       catch (error) {
         // A route whose named key does not resolve cannot serve a request, so it offers no models until the key is stored.
         if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') return []
         throw error
       }
-      return snapshot.models.getModels(provider).map(model => ({
+      return models.map(model => ({
         provider,
         id: model.id,
         name: model.name,
@@ -612,6 +646,7 @@ export class PiAiAdapter extends LlmAdapter {
       model,
       options.reasoningEffort ?? profile.reasoning,
     )
+    assertAllowedEndpoint(model)
     const apiKey = await this.config.resolveApiKey(options.provider, profile)
 
     const consumer = new AbortController()

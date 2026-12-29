@@ -7,6 +7,7 @@
  */
 
 import { WebError } from '@deepseek-ai/dsh-web'
+import { dispatchable } from './egress.ts'
 import type {
   WebSearchProvider,
   WebSearchRequest,
@@ -234,8 +235,11 @@ export class DeepSeekSearchProvider implements WebSearchProvider {
     // from the old section to the endpoint named by the new one.
     const options = this.resolveOptions()
     const endpoint = `${options.baseURL}/messages`
+    throwIfSearchAborted(signal)
+    assertDispatchable(endpoint)
     const auth = await this.authHeaders(options, endpoint, signal)
     throwIfSearchAborted(signal)
+    assertDispatchable(endpoint)
     const body: DeepSeekSearchLlmRequest['body'] = {
       model: options.model,
       max_tokens: options.maxTokens,
@@ -252,6 +256,7 @@ export class DeepSeekSearchProvider implements WebSearchProvider {
       body,
     })
     throwIfSearchAborted(signal)
+    assertDispatchable(endpoint)
     let response: Response
     const live = requestSignal(signal, auth.revoked)
     /**
@@ -475,11 +480,10 @@ function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
 }
 
-/** True for a base URL a search can be sent to: it parses and embeds no credentials, which `fetch` refuses to send. */
-function dispatchable(baseURL: string): boolean {
-  if (!URL.canParse(baseURL)) return false
-  const { username, password } = new URL(baseURL)
-  return username === '' && password === ''
+function assertDispatchable(endpoint: string): void {
+  if (!dispatchable(endpoint)) {
+    throw new WebError('DeepSeek search endpoint is invalid or blocked by local-only mode.', 'WEB_PROVIDER_UNAVAILABLE')
+  }
 }
 
 /** True for DeepSeek request limits that can be sent to the Messages API. */

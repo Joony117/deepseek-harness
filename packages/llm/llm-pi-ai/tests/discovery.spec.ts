@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { userAgent } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
@@ -16,6 +16,7 @@ afterEach(async () => {
   // A no-op when the test never stubbed `fetch`; only 'probe key format'
   // below installs one.
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   for (const name of touchedEnv.splice(0)) Reflect.deleteProperty(process.env, name)
   await Promise.all(servers.splice(0).map(server => new Promise(resolve => server.close(resolve))))
 })
@@ -438,6 +439,7 @@ describe('draft-provider model discovery', () => {
   )
 
   it('reports cancellation during the body read as an abort, not a raw reason', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'slow.example')
     const ctx = await harness()
     const controller = new AbortController()
     const bodyRead = Promise.withResolvers<undefined>()
@@ -497,6 +499,8 @@ describe('draft-provider model discovery', () => {
 })
 
 describe('probe key format', () => {
+  beforeEach(() => { vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'acme.test') })
+
   it('reports an illegal probe key as a credential fault, not an unreachable endpoint', async () => {
     await expect(discoverModels({
       baseURL: 'https://acme.test',

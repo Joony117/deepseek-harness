@@ -1,9 +1,11 @@
 /** One server's account follows the MCP manager, runs the page's operations through it, and shows the shared section. */
 import { Context } from '@deepseek-ai/cordis'
 import type { McpOAuthAttemptView } from '@deepseek-ai/dsh-mcp-client/types'
+import McpServerManager from '@deepseek-ai/dsh-mcp-manager'
 import type { McpManagedServerStatus, McpManagedServerView } from '@deepseek-ai/dsh-mcp-manager/types'
 import type { LocalizedText } from '@deepseek-ai/dsh-package-manifest'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { oauthWorld } from '../../mcp-client/tests/oauth-fixture.ts'
 import { present, sectionCopy, ServerAccount, type McpAccountView } from '../src/account.ts'
 import { ATTEMPT, COPY, fakeManager, OPERATION } from './fixture.ts'
 
@@ -79,6 +81,31 @@ it('offers Retry only where restarting the server recovers it', () => {
     expect(shown(server(status)).phase).toBe('unavailable')
   }
   expect(shown(server({ state: 'disabled' }, { id: ATTEMPT, phase: 'failed' })).failure).toBeDefined()
+})
+
+it('keeps a saved cloud account offline on startup, refresh, explicit authorization and retry', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const send = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
+  onTestFinished(() => { send.mockRestore(); vi.unstubAllEnvs() })
+  const { ctx, tokens } = await oauthWorld(false)
+  await ctx.plugin(McpServerManager, { servers: {
+    acme: { transport: 'streamable-http', url: 'https://remote.invalid/mcp', oauth: { credentialKey: 'mcp-client/acme' } },
+  } })
+  await ctx.mcpManager.whenSettled(AbortSignal.timeout(5000))
+  const account = new ServerAccount(ctx, 'acme')
+  account.refresh()
+  const view = account.snapshot()
+  expect(view.account?.status).toMatchObject({ state: 'failed', reason: 'local-only' })
+  expect(view.operation).toBeUndefined()
+  expect(present(view, COPY)).toMatchObject({ phase: 'unavailable', buttons: [] })
+  expect(present(view, COPY)).not.toHaveProperty('connect')
+  await expect(account.start('connect')).rejects.toMatchObject({ code: 'MCP_EGRESS_BLOCKED' })
+  await account.start('retry')
+  expect(account.snapshot().operation).toBeUndefined()
+  expect(account.snapshot().account?.status).toMatchObject({ state: 'failed', reason: 'local-only' })
+  expect(send).not.toHaveBeenCalled()
+  expect(tokens()).toBe(0)
 })
 
 it('fills the section copy with the connector text and the shared line on where authorization completes', () => {

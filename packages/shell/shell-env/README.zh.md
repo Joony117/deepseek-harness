@@ -64,7 +64,7 @@ contributor 必须声明它返回的每个键；返回未声明或非字符串�
 
 ### 可能出什么问题
 
-两个 contributor 声明同一个键，或 contributor 声称拥有保留内置键（`DSH_HOME`、`DSH_SHELL`、`DSH_SESSION_ID`、`DSH_PROFILE`、`DSH_PROFILE_DIR`、`DSH_INSTALL_DIR`、`DSH_NODE_EXECUTABLE`），都会导致插件加载时明确报错。`DSH_*` 键必须全大写并带下划线（例如 `DSH_REGION`），缺少描述也会让注册失败。
+两个贡献方声明同一个键，或贡献方声明使用内置变量（包括两项仅本地设置中的任一项）时，注册会失败。`DSH_*` 键必须全大写并带下划线（例如 `DSH_REGION`），缺少描述也会让注册失败。
 
 -----
 
@@ -78,9 +78,9 @@ contributor 必须声明它返回的每个键；返回未声明或非字符串�
 
 ### 设计理念
 
-- **受信命名空间，每次调用重建。** 环境是归 Harness 所有的 `DSH_*` 命名空间：shell 执行器丢弃继承的 `DSH_*` 值，并为每次执行合并注册表的当前快照，因此嵌套 harness 与并发的父子 agent 无法泄漏陈旧身份，`process.env` 也永不被修改。
+- **受信命名空间，每次调用重建。** 注册表会传递已设置的 `DSH_LOCAL_ONLY` 和 `DSH_EGRESS_ALLOW_HOSTS`，每次执行时重新生成身份信息，且不修改 `process.env`。[子进程提供方](../../subprocess/subprocess/README.zh.md)负责过滤环境中的凭据。
 - **声明所有权，冲突明确报错。** contributor 预先声明键，使重复所有权在第一条命令之前就被发现；resolver 只能返回已声明的键。
-- **内置键留在这里。** `DSH_HOME`、`DSH_SHELL`、`DSH_SESSION_ID`、`DSH_PROFILE`、`DSH_PROFILE_DIR`、`DSH_INSTALL_DIR` 与 `DSH_NODE_EXECUTABLE` 为注册表保留；contributor 不能声称拥有它们。
+- **内置键留在这里。** `DSH_HOME`、`DSH_SHELL`、`DSH_SESSION_ID`、`DSH_PROFILE`、`DSH_PROFILE_DIR`、`DSH_INSTALL_DIR`、`DSH_NODE_EXECUTABLE`、`DSH_LOCAL_ONLY` 和 `DSH_EGRESS_ALLOW_HOSTS` 为注册表保留。
 
 ### 源码地图
 
@@ -127,7 +127,7 @@ contributor 必须声明它返回的每个键；返回未声明或非字符串�
 
 这些限制说明注册表何时不合适或需要小心使用。它们是当前包约束，不是任务积压。
 
-- **`list()` 只枚举插件贡献的变量**——注册表自有的内置键（`DSH_HOME`、`DSH_SHELL`、`DSH_SESSION_ID`、`DSH_PROFILE`、`DSH_PROFILE_DIR`、`DSH_INSTALL_DIR`、`DSH_NODE_EXECUTABLE`）不包含在内，因此诊断、提示词或 UI 代码不得把 `list()` 当作完整的环境目录。
+- **`list()` 只枚举插件贡献的变量**——不包含注册表自有的内置键，因此诊断、提示词或 UI 代码不得把 `list()` 当作完整的环境目录。
 
 <a id="dev-note"></a>
 ### 开发备注

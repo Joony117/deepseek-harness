@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, createSystemMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, resolveRetryPolicy , createMessage } from '@deepseek-ai/dsh-llm'
@@ -561,7 +561,54 @@ class TwoWindowAdapter extends LlmAdapter {
   }
 }
 
+describe('compaction after a switch from a cloud provider to a local model', () => {
+  afterEach(() => { vi.unstubAllEnvs() })
+
+  it.each([undefined, '0'])('uses the pending selection before the first local reply (DSH_LOCAL_ONLY=%s)', async (mode) => {
+    vi.stubEnv('DSH_LOCAL_ONLY', mode)
+    const ctx = new Context()
+    try {
+      await mountAgentLoopTestDependencies(ctx)
+      await ctx.plugin(AgentLoop, {})
+      await ctx.plugin(TokenMeter)
+      const cloud = new TwoWindowAdapter()
+      const local = new TwoWindowAdapter()
+      ctx.llm.registerAdapter(['deepseek-account'], cloud)
+      ctx.llm.registerAdapter(['local'], local)
+      ctx.llm.registerConfigurableProviders([
+        { provider: 'deepseek-account', displayName: 'Account', settingsNs: 'account', settingsPath: [] },
+        { provider: 'local', displayName: 'Local', settingsNs: 'local', settingsPath: [], defaultBaseURL: 'http://127.0.0.1:8082/v1' },
+      ])
+      const compact = new BasicCompactionEngine(ctx, { auto: false, maxTokens: 64, headroomTokens: 0 })
+      const agent = await createTestAgent(ctx, brandString<SessionId>('cloud-to-local'), { provider: 'deepseek-account', model: 'big' })
+      for (let turn = 0; turn < 3; turn++) {
+        agent.followup(createUserMessage({ content: [{ type: 'text', text: 'prior conversation '.repeat(200) }], source: { kind: 'user' } }))
+        await agent.whenIdle()
+      }
+      expect(cloud.requests).toHaveLength(3)
+      const oldStream = vi.spyOn(cloud, 'stream')
+      const oldResolution = vi.spyOn(cloud, 'resolveModel')
+      agent.model.select({ provider: 'local', model: 'qwen4' })
+      expect(agent.session.requestHeader()?.config.provider).toBe('deepseek-account')
+      const checkLocalWindow = vi.spyOn(local, 'resolveModel')
+      expect(await compact.compactIfNeeded(agent, 'pressure', new AbortController().signal)).toBeNull()
+      expect(checkLocalWindow).toHaveBeenCalled()
+      expect(oldResolution).not.toHaveBeenCalled()
+      const result = await compact.compactNow(agent, new AbortController().signal)
+      expect(result?.summary).toEqual([{ type: 'text', text: 'SWITCH CHECKPOINT' }])
+      expect(local.requests).toEqual([{ kind: 'summary', model: 'qwen4', overflow: false }])
+      expect(oldResolution).not.toHaveBeenCalled()
+      expect(oldStream).not.toHaveBeenCalled()
+      expect(agent.session.snapshotEvents().findLast(event => event.type === 'compaction/summary')?.data)
+        .toMatchObject({ provider: 'local', model: 'qwen4' })
+    } finally { await ctx.fiber.dispose() }
+  })
+})
+
 describe('summary route after a switch to a model that undercounts in the estimate', () => {
+  beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+  afterEach(() => { vi.unstubAllEnvs() })
+
   /**
    * Four `big` turns of CJK text: the fixed heuristic prices the history near
    * 2,000 tokens, below the 3,200-token `small` threshold, so the switch check

@@ -10,6 +10,9 @@
       "path": "../../util/brand"
     },
     {
+      "path": "../../util/http-proxy"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {

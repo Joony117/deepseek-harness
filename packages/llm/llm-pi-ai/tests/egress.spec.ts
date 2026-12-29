@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 
 let seen: string[] = []
@@ -53,8 +53,11 @@ async function streamOnce(): Promise<void> {
     vi.unstubAllEnvs()
   }
 }
+afterEach(() => { vi.unstubAllEnvs() })
+
 describe('pi-ai discovery egress', () => {
   it('goes through the proxy', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
     const observed = await observe(() => discoverModels({ baseURL: 'http://pi-probe.invalid/v1', api: 'openai-completions', apiKey: 'probe' }))
     expect(observed.join('|')).toContain('pi-probe.invalid')
   })
@@ -62,6 +65,7 @@ describe('pi-ai discovery egress', () => {
 
 describe('pi-ai provider stream egress', () => {
   it('sends the inference request through the proxy', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
     const observed = await observe(streamOnce)
     expect(observed.join('|')).toContain('pi-stream-probe.invalid')
   })

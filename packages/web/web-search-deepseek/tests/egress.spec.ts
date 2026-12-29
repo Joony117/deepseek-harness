@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 
 let seen: string[] = []
@@ -34,6 +34,8 @@ async function observe(run: () => Promise<unknown>): Promise<string[]> {
 import { DeepSeekSearchProvider } from '../src/provider.ts'
 describe('deepseek search egress', () => {
   it('goes through the proxy', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'dsk-probe.invalid')
+    onTestFinished(() => { vi.unstubAllEnvs() })
     const p = new DeepSeekSearchProvider(() => ({ apiKey: 'probe', baseURL: 'http://dsk-probe.invalid', model: 'm', apiVersion: '2023-06-01', maxTokens: 16, maxUses: 1 }))
     expect(await observe(() => p.search({ query: 'probe' }))).toEqual(['REQ http://dsk-probe.invalid/messages'])
   })

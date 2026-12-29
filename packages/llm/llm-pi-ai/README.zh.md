@@ -35,6 +35,8 @@ kind: "package-reference"
 
 ### 配置提供方路由
 
+默认启用仅本地模式，允许回环主机和 `DSH_EGRESS_ALLOW_HOSTS` 指定的主机。用逗号或空白字符分隔各项。`*.domain` 仅匹配子域名，若条目指定了端口，则只匹配该端口。例如，`api.example.com:8443` 允许访问 `https://api.example.com:8443`，不允许使用 HTTPS 默认端口 `443`。适配器在解析密钥前和 SDK 鉴权后分别检查模型 URL。草稿端点探测拒绝重定向。离线目录元数据仍然可用。设置 `DSH_LOCAL_ONLY=0` 可解除提供方访问限制。
+
 每个 profile 都可以设置 `retryPolicy`；省略时使用 normal mode、最多重试五次。`apiKeyEnv` 是按请求经 harness 凭据 seam 解析的凭据引用，因此配置文件绝不包含密钥；解析为空的引用会让请求以 `MISSING_CREDENTIAL` 失败。省略它会让路由保持已配置但无密钥（configured-but-keyless）状态，对已安装目录路由而言即交由 pi-ai 提供方原生的环境发现。
 
 ```yaml
@@ -131,7 +133,7 @@ Settings 以条目 id 为每个提供方条目提供独立表单；对由 home p
 
 ### 登录提供方
 
-pi-ai 提供登录的提供方可以通过 harness 授权 seam 登录：流程提供 OAuth 或交互式密钥提示（密钥键入 pi-ai 自己的登录提示，而非设置表单），得到的凭据存储在 harness 凭据存储的 `llm-pi-ai/<provider id>` 记录中。存储的登录在其路由的 `apiKeyEnv` 覆盖之下完成认证，并在存储的跨进程锁下自行刷新；退出登录即删除存储记录。落在记录文法之外——小写连字符标识符——的手工声明路由键无法登录，因为对它的记录写入会以 `LlmError('UNSTORABLE_PROVIDER_ID')` 拒绝；这类路由改用 `apiKeyEnv` 或提供方 ambient 设置认证。
+pi-ai 提供登录的提供方可以通过 harness 授权 seam 登录：流程提供 OAuth 或交互式密钥提示（密钥键入 pi-ai 自己的登录提示，而非设置表单），得到的凭据存储在 harness 凭据存储的 `llm-pi-ai/<provider id>` 记录中。存储的登录在其路由的 `apiKeyEnv` 覆盖之下完成认证，仅在关闭仅本地模式时才会在存储的跨进程锁下自行刷新；退出登录即删除存储记录。落在记录文法之外——小写连字符标识符——的手工声明路由键无法登录，因为对它的记录写入会以 `LlmError('UNSTORABLE_PROVIDER_ID')` 拒绝；这类路由改用 `apiKeyEnv` 或提供方 ambient 设置认证。
 
 ### 解析模型目录
 

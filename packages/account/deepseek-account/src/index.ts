@@ -18,6 +18,7 @@ import { profile, readAccountDetail } from './details.ts'
 import { readExport, requestExport } from './chat-history.ts'
 import { readNotificationContent, readNotifications, sendNotificationEvent } from './notifications.ts'
 import { revokeAccount, type LogoutRetryPolicy } from './logout.ts'
+import { isAllowedEgressUrl } from './egress.ts'
 import { ACCOUNT_TOKEN_HEADER, AccountUnauthorizedError, PlatformAuthError, platformHeaders, platformOrigin, browserUrl, requestPlatform, initialization, exchange, loginOrigin } from './protocol.ts'
 
 export type * from './types.ts'
@@ -230,10 +231,11 @@ export class DeepSeekAccount extends TypertRemoteService {
    * A ready result whose stable profile ID first becomes available or changes notifies identity-enabled watch
    * consumers, so they re-read getPlatformSession; repeated IDs stay silent.
    * @param client - identity of the requesting UI for this call.
-   * @returns profile outcome, or null if signed out or the grant changed during the query.
+   * @returns profile outcome, or null when blocked, signed out or the grant changed during the query.
    */
   @Remote
   async getProfile(client: AccountClientMetadata): Promise<AccountDetails['profile'] | null> {
+    if (!isAllowedEgressUrl(this.origin)) return null
     const lifetime = this.detailsLifetime
     const stored = await this.readCurrentGrant(lifetime)
     if (stored === null || lifetime.signal.aborted) return null
@@ -249,20 +251,22 @@ export class DeepSeekAccount extends TypertRemoteService {
   /**
    * Query Platform recharge and bonus wallet balances independently of profile data.
    * @param client - identity of the requesting UI for this call.
-   * @returns balance outcome, or null if signed out or the grant changed during the query.
+   * @returns balance outcome, or null when blocked, signed out or the grant changed during the query.
    */
   @Remote
   getBalance(client: AccountClientMetadata): Promise<AccountDetails['balance'] | null> {
+    if (!isAllowedEgressUrl(this.origin)) return Promise.resolve(null)
     return this.getDetail('balance', this.detailHeaders(client))
   }
 
   /**
    * Query unconsumed account notifications in server order without reading profile data.
    * @param client - identity of the requesting UI for this call; its language selects the server-authored message.
-   * @returns notifications with their next query delay, or null if signed out or the grant changed during the query.
+   * @returns notifications with their next query delay, or null when blocked, signed out or the grant changed during the query.
    */
   @Remote
   async getNotifications(client: AccountClientMetadata): Promise<AccountNotificationBatch | null> {
+    if (!isAllowedEgressUrl(this.harnessOrigin)) return null
     const lifetime = this.detailsLifetime
     const headers = this.detailHeaders(client)
     const stored = await this.readCurrentGrant(lifetime)
@@ -285,11 +289,12 @@ export class DeepSeekAccount extends TypertRemoteService {
    * Query localized content of a notification, including one already consumed.
    * @param id - notification whose content is requested.
    * @param client - identity of the requesting UI; its language selects the localized content.
-   * @returns content without changing consumption, or null if signed out or the grant changed.
+   * @returns content without changing consumption, or null when blocked, signed out or the grant changed.
    */
   @Remote
   async getNotificationContent(id: AccountNotificationId,
     client: AccountClientMetadata): Promise<AccountNotification | null> {
+    if (!isAllowedEgressUrl(this.harnessOrigin)) return null
     const lifetime = this.detailsLifetime
     const headers = this.detailHeaders(client)
     const stored = await this.readCurrentGrant(lifetime)
@@ -313,11 +318,12 @@ export class DeepSeekAccount extends TypertRemoteService {
    * @param id - notification the user interacted with.
    * @param event - displayed frame, non-dismiss action click, or explicit dismissal.
    * @param client - identity of the requesting UI for this call.
-   * @returns true once the server accepts the event; false if signed out or credentials changed during the call.
+   * @returns true once the server accepts the event; false when blocked, signed out or credentials changed during the call.
    */
   @Remote
   async reportNotificationEvent(id: AccountNotificationId,
     event: AccountNotificationEvent, client: AccountClientMetadata): Promise<boolean> {
+    if (!isAllowedEgressUrl(this.harnessOrigin)) return false
     const lifetime = this.detailsLifetime
     const headers = this.detailHeaders(client)
     const stored = await this.readCurrentGrant(lifetime)
@@ -359,6 +365,7 @@ export class DeepSeekAccount extends TypertRemoteService {
    */
   private async chatHistory<T>(lifetime: AbortController, headers: Record<string, string>, signal: AbortSignal,
     request: (origin: string, token: string, signal: AbortSignal, headers: Record<string, string>) => Promise<T>): Promise<T | null> {
+    if (!isAllowedEgressUrl(this.harnessOrigin)) return null
     const stored = await this.readCurrentGrant(lifetime)
     if (stored === null) return null
     try {
@@ -465,9 +472,10 @@ export class DeepSeekAccount extends TypertRemoteService {
   /**
    * Read credentials for the configured embedded-page origin, bound to their account environment, and
    * pair them with the account ID from the last successful profile read; no profile request is made.
-   * @returns a Host-only snapshot, or null while signed out or when the credential changed during the read.
+   * @returns a Host-only snapshot, or null when blocked, signed out or the credential changed during the read.
    */
   async getPlatformSession(): Promise<PlatformSession | null> {
+    if (!isAllowedEgressUrl(this.origin)) return null
     const lifetime = this.detailsLifetime
     const stored = await this.readCurrentGrant(lifetime)
     if (stored === null || lifetime.signal.aborted) return null
@@ -746,7 +754,7 @@ export class DeepSeekAccount extends TypertRemoteService {
   }
 
   private revoke(token: string, headers: Record<string, string>): void {
-    if (this.closed) return
+    if (this.closed || !isAllowedEgressUrl(this.origin)) return
     const revocation = revokeAccount(this.origin, token, this.logoutPolicy,
       this.logoutLifetime.signal, { ...this.requestHeaders, ...headers }).finally(() => { this.revocations.delete(revocation) })
     this.revocations.add(revocation)

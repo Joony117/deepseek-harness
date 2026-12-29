@@ -1,5 +1,5 @@
 /** Model Remote catalog projection and account default-model initialization. */
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { AuxiliaryModel } from '@deepseek-ai/dsh-auxiliary-model'
 import { brandString } from '@deepseek-ai/dsh-brand'
@@ -86,6 +86,8 @@ async function bootConfigured(credentials: object) {
   return { ctx, models: ctx.modelController }
 }
 
+afterEach(() => { vi.unstubAllEnvs() })
+
 describe('models catalog', () => {
   it('lists active auxiliary tasks only while the optional service is available', async () => {
     const { ctx, models } = await boot()
@@ -104,6 +106,7 @@ describe('models catalog', () => {
   it('previews the configured order from the same catalog without retrying failed providers', async () => {
     const { ctx, models } = await boot()
     try {
+      vi.stubEnv('DSH_LOCAL_ONLY', '0')
       const target = { provider: 'custom', model: 'light' }
       await ctx.plugin(AuxiliaryModel, { candidates: [{ provider: 'primary', model: 'first' }, target] })
       expect((await models.catalog()).auxiliaryAutomatic).toBe('primary')
@@ -121,6 +124,7 @@ describe('models catalog', () => {
 
   it('groups successful providers and isolates provider failures', async () => {
     const { ctx, models } = await boot()
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
     ctx.llm.registerAdapter(['deepseek-official'], new CatalogAdapter('DeepSeek', [
       { provider: 'deepseek-official', id: 'deepseek-chat', name: 'DeepSeek Chat' },
       { provider: 'deepseek-official', id: 'deepseek-reasoner', name: 'DeepSeek Reasoner', description: 'Reasoning model' },
@@ -161,6 +165,7 @@ describe('models catalog', () => {
 
   it('preserves optional catalog metadata and string provider failures', async () => {
     const { ctx, models } = await boot()
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
     ctx.llm.registerAdapter(['plain'], new CatalogAdapter('Plain', [
       { provider: 'plain', id: 'plain-model', name: 'Plain Model' },
       { provider: 'plain', id: 'badged-model', name: 'Badged Model', badge: { text: { en: 'New', zh: '新' }, tone: 'info' } },
@@ -201,6 +206,8 @@ describe('models catalog', () => {
 })
 
 describe('models initializeDefaultModel', () => {
+  beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+
   it('checks configured key references even for empty catalogs and skips profiles without keys', async () => {
     const describe = vi.fn(async () => ({ configured: true, writable: true }))
     const { ctx, models } = await boot({
@@ -278,4 +285,44 @@ describe('models initializeDefaultModel', () => {
       code: 'models/provider-models-unavailable', details: { provider: 'deepseek-account' },
     })
   })
+})
+
+it('filters cloud catalogs before initial and repeated list calls, even with a local-looking route id', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  vi.stubEnv('DEEPSEEK_BASE_URL', undefined)
+  const providers = {
+    openai: { baseURL: 'http://127.0.0.1:8082/v1' },
+    anthropic: { baseURL: 'https://api.anthropic.com' },
+    qwen4: { baseURL: 'https://external.example' },
+    m5nano: { baseURL: 'http://models.localhost:8084' },
+  }
+  const { ctx, models } = await boot({ settings: { describe: () => [{ ns: 'profiles', value: { providers } }] } })
+  const ids = ['deepseek-account', 'deepseek-official', 'openai', 'anthropic', 'qwen4', 'm5nano', 'unresolved']
+  const probes: string[] = []
+  try {
+    ctx.llm.registerConfigurableProviders(ids.map(provider => ({
+      provider, displayName: provider, settingsNs: 'profiles', settingsPath: ['providers', provider],
+      ...provider === 'openai' ? { defaultBaseURL: 'https://api.openai.com' } : {},
+      ...provider === 'qwen4' ? { defaultBaseURL: 'http://localhost' } : {},
+    })))
+    for (const provider of ids) {
+      const adapter = new CatalogAdapter(provider, [{ provider, id: 'model', name: 'Model' }])
+      vi.spyOn(adapter, 'listModels').mockImplementation(() => {
+        probes.push(provider)
+        return Promise.resolve([{ provider, id: 'model', name: 'Model' }])
+      })
+      ctx.llm.registerAdapter([provider], adapter)
+    }
+    expect(await models.catalog()).toMatchObject({ routableProviders: ['openai', 'm5nano'], failures: [] })
+    providers.openai.baseURL = 'https://api.openai.com'
+    expect((await models.catalog()).routableProviders).toEqual(['m5nano'])
+    expect(probes.splice(0)).toEqual(['openai', 'm5nano', 'm5nano'])
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com, *.anthropic.com:443')
+    await models.catalog()
+    expect(probes.splice(0)).toEqual(['deepseek-account', 'deepseek-official', 'anthropic', 'm5nano'])
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
+    await models.catalog()
+    expect(probes).toEqual(ids)
+  } finally { await ctx.fiber.dispose() }
 })

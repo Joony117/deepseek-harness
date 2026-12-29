@@ -1,5 +1,8 @@
-import { expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { AccountUnauthorizedError, requestAccount, requestPlatform } from '../src/protocol.ts'
+
+beforeEach(() => { vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'platform.deepseek.com') })
+afterEach(() => { vi.unstubAllEnvs() })
 
 it.each([null, undefined])('recognizes invalid authorization without requiring business data (%s)', async (data) => {
   const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify({ code: 40003, data })))

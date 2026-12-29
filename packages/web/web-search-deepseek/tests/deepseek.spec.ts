@@ -117,7 +117,13 @@ function searchResponse(): AnthropicResponse {
   }
 }
 
+// Exercise the credential and request contracts against explicitly permitted mock destinations.
+beforeEach(() => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.test api.deepseek.com before.test after.test other-deployment.test gateway.test')
+})
+
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
 })
 

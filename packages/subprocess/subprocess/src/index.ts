@@ -51,20 +51,18 @@ export type {
  * deliberately supplied entry survives because explicit env layers merge
  * after the scrub.
  */
-export const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i
+export const SENSITIVE_ENV_PATTERN = new RegExp(
+  'KEY|PASSWORD|SECRET|TOKEN|CREDENTIAL|(?:^|_)(?:AUTH|AUTHORIZATION|BEARER|PASSWD|PASS|PAT)$|_DSN$'
+  + '|^(?:MYSQL_PWD|DATABASE_URL|REDIS_URL|POSTGRES_URL|MONGO_URL|MONGODB_URI|AZURE_STORAGE_CONNECTION_STRING)$',
+  'i',
+)
 
 /**
- * The ambient parent environment minus credential-shaped names and minus all
- * `DSH_*` names — the canonical base every harness child starts from. `PATH`,
- * `HOME`, locale, and proxy variables survive, so child CLIs run normally;
- * harness identity never leaks implicitly (a deliberately forwarded
- * credential or current `DSH_*` fact goes through the spec's explicit `env`,
- * which merges after this scrub). Both scrubs match case-insensitively:
- * Windows environment names are case-insensitive, so a parent `dsh_*` entry
- * would otherwise survive and read back as `$env:DSH_*` in the child;
- * deliberate lowercase `dsh_*` names on POSIX are implausible. Exported as a plain function so spawners
- * that cannot route through the service (node-pty backends, SDK-managed
- * transports) share the one scrub definition.
+ * Child processes inherit ordinary variables and the two local-only policy settings.
+ * The scrub removes credential-shaped names and all other ambient `DSH_*` names
+ * case-insensitively before spawners merge explicit overrides. Read the policy by
+ * its canonical names so a lowercase POSIX variable cannot change a child's policy.
+ * SDK-managed transports use the same base as the subprocess service.
  *
  * When a proxy is active the result also carries the resolved proxy names and the flag a child Node
  * needs to honor them, so a child inherits the same routing as its parent.
@@ -74,6 +72,10 @@ export function scrubbedParentEnv(): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !SENSITIVE_ENV_PATTERN.test(key) && !key.toUpperCase().startsWith(DSH_ENV_PREFIX)) env[key] = value
+  }
+  for (const key of ['DSH_LOCAL_ONLY', 'DSH_EGRESS_ALLOW_HOSTS']) {
+    const value = process.env[key]
+    if (value !== undefined) env[key] = value
   }
   // A child Node ignores the inherited proxy variables unless the flag this adds is set, so an MCP
   // stdio server or subagent CLI would connect directly while its parent proxies. The same overlay

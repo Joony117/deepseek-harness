@@ -831,6 +831,7 @@ describe('provider profile lifecycle', () => {
   })
 
   it('exposes the installed pi-ai model catalog through provider-neutral metadata', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.openai.com')
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(LlmPiAi, { providers: { openai: {} } })
@@ -1490,6 +1491,7 @@ describe('provider profile lifecycle', () => {
   })
 
   it('rejects unsupported or unresolved image input before provider I/O', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.openai.com, api.deepseek.com')
     const adapter = adapterOf({ openai: {}, deepseek: {} })
     const drain = async (options: Parameters<PiAiAdapter['stream']>[0]): Promise<void> => {
       for await (const _chunk of adapter.stream(options)) { /* drain */ }
@@ -1537,6 +1539,7 @@ describe('provider profile lifecycle', () => {
 
 describe('abort wiring', () => {
   it('preserves an unknown pre-dispatch adapter Error exactly', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com')
     const original = new Error('SDK context conversion exploded')
     const message = Object.defineProperty({}, 'content', {
       get() { throw original },
@@ -1554,6 +1557,7 @@ describe('abort wiring', () => {
   })
 
   it('lets a concurrent caller abort classify a pre-dispatch adapter failure', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com')
     const controller = new AbortController()
     const original = new Error('conversion lost its caller')
     const message = Object.defineProperty({}, 'content', {
@@ -1576,6 +1580,7 @@ describe('abort wiring', () => {
   })
 
   it('resolves catalog endpoints without an override before honoring pre-abort', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com')
     const adapter = adapterOf({ deepseek: {} })
     const controller = new AbortController()
     controller.abort('already stopped')
@@ -1629,6 +1634,7 @@ it.each([
   new LlmError('invalid credential', 'INVALID_CREDENTIAL'),
   new Error('credential storage failed'),
 ])('distinguishes missing credentials from catalog failures: $message', async (error) => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
   const adapter = new PiAiAdapter({
     profiles: () => resolveProfiles({ deepseek: { apiKeyEnv: 'PI_TEST_KEY' } }),
     resolveApiKey: () => Promise.reject(error),

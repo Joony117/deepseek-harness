@@ -41,7 +41,32 @@ function execution(sessionId?: string): ToolExecution {
 }
 
 describe('ShellEnvRegistry', () => {
+  it('carries only the two ambient policy settings into the managed shell namespace', () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '1')
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'search.test, mcp.test')
+    vi.stubEnv('DSH_ACCOUNT_TOKEN', 'ambient')
+    vi.stubEnv('DSH_API_KEY', 'ambient')
+    vi.stubEnv('OPENAI_API_KEY', 'ambient')
+    vi.stubEnv('DSH_SESSION_ID', 'stale')
+    const registry = new ShellEnvRegistry(new Context())
+    const values = registry.collect(execution())
+    expect(values).toMatchObject({ DSH_LOCAL_ONLY: '1', DSH_EGRESS_ALLOW_HOSTS: 'search.test, mcp.test' })
+    for (const key of ['DSH_ACCOUNT_TOKEN', 'DSH_API_KEY', 'OPENAI_API_KEY', 'DSH_SESSION_ID']) {
+      expect(values).not.toHaveProperty(key)
+    }
+    for (const key of ['DSH_LOCAL_ONLY', 'DSH_EGRESS_ALLOW_HOSTS']) {
+      expect(() => registry.register({
+        name: key, variables: { [key]: { description: 'Policy override' } }, resolve: () => ({}),
+      })).toThrow('reserved key')
+    }
+    vi.stubEnv('DSH_LOCAL_ONLY', 'off')
+    expect(registry.collect(execution()).DSH_LOCAL_ONLY).toBe('off')
+    expect(values.DSH_LOCAL_ONLY).toBe('1')
+  })
+
   it('collects unconditional shell facts and the current agent session id', () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
     const ctx = new Context()
     const registry = new ShellEnvRegistry(ctx, { dshHome: './test-dsh-home' })
 

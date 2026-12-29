@@ -8,6 +8,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import { credentialRef, credentialRefConfigured, normalizeApiKey, resolveCredentialRef } from '@deepseek-ai/dsh-credentials'
 import type { ApiKeyRejection } from '@deepseek-ai/dsh-credentials'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
+import { isAllowedEgressUrl } from './egress.ts'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import type {
@@ -136,7 +137,7 @@ export class DeepSeekAuth extends Service {
    * has a credential, fails to read, or does not resolve.
    * @param request - the request.
    * @param signal - cancellation for the lookups.
-   * @returns the authorization, or undefined when no candidate has a credential.
+   * @returns the authorization, or undefined when no permitted candidate has a credential.
    * @throws {DeepSeekAuthError} code `UNRESOLVED_CONNECTION` at an unresolved kind, `INVALID_CREDENTIAL` for an
    *   unusable API key; store failures propagate.
    */
@@ -209,9 +210,10 @@ export class DeepSeekAuth extends Service {
     const owner = connection.owner ?? request.consumer
     return {
       kind: 'api-key', endpoint, reference,
-      configured: () => credentialRefConfigured(ctx, reference),
+      configured: async () => isAllowedEgressUrl(endpoint) && await credentialRefConfigured(ctx, reference),
       resolve: async (signal) => {
         signal?.throwIfAborted()
+        if (!isAllowedEgressUrl(endpoint)) return undefined
         const raw = await resolveCredentialRef(ctx, reference)
         if (raw === undefined) return undefined
         const checked = normalizeApiKey(raw)
@@ -230,9 +232,10 @@ export class DeepSeekAuth extends Service {
     const { ctx } = this
     return {
       kind: 'account', endpoint,
-      configured: async () => (await ctx.get('deepseekAccount')?.resolveRequestCredential(endpoint)) !== undefined,
+      configured: async () => isAllowedEgressUrl(endpoint) && (await ctx.get('deepseekAccount')?.resolveRequestCredential(endpoint)) !== undefined,
       resolve: async (signal) => {
         signal?.throwIfAborted()
+        if (!isAllowedEgressUrl(endpoint)) return undefined
         const credential = await ctx.get('deepseekAccount')?.resolveRequestCredential(endpoint)
         if (credential === undefined) return undefined
         const { headers, credentialHeaders, revoked } = credential

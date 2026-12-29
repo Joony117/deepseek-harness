@@ -200,6 +200,73 @@ describe('mcp-manager', () => {
     mockListTools.mockResolvedValue(listing('remote'))
   })
 
+  it('keeps blocked saved and registered servers offline while starting stdio and loopback siblings', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+    onTestFinished(() => { vi.unstubAllEnvs() })
+    const remote = { transport: 'streamable-http', url: 'https://remote.invalid/mcp?hidden=fixture' } as const
+    const { ctx, manager, credentials } = await mountWorld({
+      withCredentials: true,
+      settingsDoc: { mcp: { servers: {
+        saved: { ...remote, oauth: { credentialKey: 'mcp-client/saved' } },
+        dormant: { ...remote, enabled: false },
+        local: stdioEntry(),
+        loopback: { transport: 'streamable-http', url: 'http://127.0.0.2:7531/mcp' },
+      } } },
+    })
+    const remove = manager.register('registered', remote)
+    onTestFinished(() => { remove() })
+    await manager.whenSettled(AbortSignal.timeout(5000))
+    const status = (name: string) => manager.list().find(server => server.name === name)?.status
+    expect(status('saved')).toMatchObject({ state: 'failed', reason: 'local-only' })
+    expect(status('registered')).toMatchObject({ state: 'failed', reason: 'local-only' })
+    expect(status('dormant')).toEqual({ state: 'disabled' })
+    expect(status('local')).toMatchObject({ state: 'connected' })
+    expect(status('loopback')).toMatchObject({ state: 'connected' })
+    expect(JSON.stringify(manager.list())).not.toContain('hidden=fixture')
+    expect(ctx.tools.get('mcp__saved__remote')).toBeUndefined()
+    const read = vi.spyOn(credentials!, 'readRecord')
+    await expect(manager.startAuthorization('saved')).rejects.toMatchObject({ code: 'MCP_EGRESS_BLOCKED' })
+    await expect(manager.probe('saved')).resolves.toMatchObject({ ok: false, stage: 'connect', closeConfirmed: true, message: containing('Local-only') })
+    await expect(manager.probe('dormant')).resolves.toMatchObject({ ok: false, stage: 'connect', closeConfirmed: true, message: containing('Local-only') })
+    expect(read).not.toHaveBeenCalled()
+    await manager.restart('registered')
+    expect(status('registered')).toMatchObject({ state: 'failed', reason: 'local-only' })
+    expect(transportConfigs).toHaveLength(2)
+    expect(mockConnect).toHaveBeenCalledTimes(2)
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'other.test, REMOTE.invalid')
+    await manager.restart('registered')
+    await waitForState(manager, 'registered', 'connected')
+    expect(transportConfigs.at(-1)).toMatchObject({ url: remote.url })
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+    vi.stubEnv('DSH_LOCAL_ONLY', 'off')
+    await expect(manager.probe('dormant')).resolves.toMatchObject({ ok: true, closeConfirmed: true })
+  })
+
+  it('checks a credential-expanded server URL on startup and after credential rotation', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '1')
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+    onTestFinished(() => { vi.unstubAllEnvs() })
+    const { manager, credentials, ctx } = await mountWorld({
+      withCredentials: true,
+      managerConfig: { servers: { dynamic: { transport: 'streamable-http', url: '${credential:MCP_TEST_URL}' } } },
+    })
+    const ref = credentialRef('MCP_TEST_URL')
+    await waitForState(manager, 'dynamic', 'waiting-credentials')
+    await credentials!.set(ref, 'https://private.invalid/first')
+    await waitForState(manager, 'dynamic', 'failed')
+    expect(manager.list()[0]?.status).toMatchObject({ reason: 'local-only' })
+    expect(JSON.stringify(manager.list())).not.toContain('private.invalid')
+    expect(mockConnect).not.toHaveBeenCalled()
+    await credentials!.set(ref, 'http://localhost:8123/mcp')
+    await waitForState(manager, 'dynamic', 'connected')
+    expect(ctx.tools.get('mcp__dynamic__remote')).toBeDefined()
+    await credentials!.set(ref, 'https://private.invalid/second')
+    await waitForState(manager, 'dynamic', 'failed')
+    expect(ctx.tools.get('mcp__dynamic__remote')).toBeUndefined()
+    expect(mockConnect).toHaveBeenCalledOnce()
+  })
+
   it('requires OAuth configuration and a credential provider for explicit operations', async () => {
     const { manager } = await mountWorld({ managerConfig: { servers: {
       off: stdioEntry({ enabled: false }),

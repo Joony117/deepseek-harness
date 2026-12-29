@@ -315,6 +315,8 @@ describe('step pressure on an append-only route', () => {
 
   it.each(['size', 'provider'] as const)('shares one content retry across a %s failure and recovery', async (failure) => {
     const { adapter, owner, original, session, pressure } = await fixture({ appendOnly: true })
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
+    onTestFinished(() => { vi.unstubAllEnvs() })
     const selected = { ...owner, model: { current: () => other } } as Agent
     adapter.replies.push('tool', failure, 'tool')
     await expect(pressure(selected)).rejects.toThrow(/no text summary/)

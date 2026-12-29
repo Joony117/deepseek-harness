@@ -329,7 +329,8 @@ export function startConnection(
         let next: { config: Config; grant?: McpOAuthGrant } | undefined
         try { next = await resolveBinding(lifetime.signal) }
         catch (error) {
-          if (!(error instanceof MissingTemplateValue) && !(error instanceof McpAuthorizationRequired)) throw error
+          if (!(error instanceof MissingTemplateValue) && !(error instanceof McpAuthorizationRequired)
+            && !(error instanceof McpLocalError && error.code === 'MCP_EGRESS_BLOCKED')) throw error
         }
         const nextValue = next === undefined ? {} : { config: next.config, ...next.grant === undefined ? {} : { grantId: next.grant.id } }
         if (disposed || bindingValue !== undefined && deepEqualJson(nextValue, bindingValue)) continue
@@ -464,6 +465,12 @@ export function startConnection(
       const confirmed = await close(record)
       readiness.resolve({ error: binding.redacting ? new Error(diagnostic(error, 'startup')) : error })
       if (disposed || !confirmed) return
+      if (error instanceof McpLocalError && error.code === 'MCP_EGRESS_BLOCKED') {
+        bindingValue = {}
+        clearTools()
+        status.update({ state: 'failed', reason: 'local-only', lastError: error.message })
+        return
+      }
       if (error instanceof MissingTemplateValue) {
         bindingValue = {}
         status.update({ state: 'waiting-credentials', lastError: diagnostic(error, 'credential resolution') })

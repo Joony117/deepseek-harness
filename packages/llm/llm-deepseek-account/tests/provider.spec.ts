@@ -1,7 +1,7 @@
 /** The account route serves its /models listing, gates models, and keeps discovery independent of the API-key route. */
 import { createServer } from 'node:http'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import LlmRuntime, { type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -22,6 +22,7 @@ const requires = (version: string) => ({ client_requirements: { 'deepseek-harnes
 
 const contexts: Context[] = []
 const servers: Server[] = []
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
   await Promise.all(servers.splice(0).map(server => new Promise(resolve => server.close(resolve))))

@@ -47,6 +47,8 @@ The generated [configuration catalog](../../../docs/config-catalog.md#deepseek-a
 
 ### Read and change the default
 
+With a model registry mounted, local-only mode prefers the configured loopback model, then the first known loopback model in registration order. A saved external model requires an entry in `DSH_EGRESS_ALLOW_HOSTS` matching its host and any port the entry specifies. HTTPS defaults to `443`. When no permitted default is known, both fields are empty. These decisions use live settings and static adapter metadata without probing providers or rewriting the saved choice. Set `DSH_LOCAL_ONLY=0` to use the configured selection without filtering.
+
 `currentSelection()` returns a detached `{ provider, model, reasoningEffort? }` for a newly created agent; `saveSelection()` stores the complete selection for later agents.
 
 ```text

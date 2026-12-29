@@ -1,14 +1,16 @@
 /** A request the account route authenticated ends with the sign-out of its credential and ends the route's running tasks. */
 import { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler, LlmRuntime } from '@deepseek-ai/dsh-llm'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { accountStub } from '../../../account/deepseek-account/tests/account-stub.ts'
 import * as Account from '../src/index.ts'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 
 const contexts: Context[] = []
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
 afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose()
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
 

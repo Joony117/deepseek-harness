@@ -1,5 +1,6 @@
 /** Validated platform HTTP messages and restricted browser destinations. */
 import { z } from 'zod'
+import { isAllowedEgressUrl } from './egress.ts'
 import type { AccountNotificationEvent, AccountNotificationId, SignInErrorCode } from './types.ts'
 
 /** Request header carrying the account token on every request the token authenticates. */
@@ -235,6 +236,7 @@ async function platformRequest(url: string, init: RequestInit, signal: AbortSign
  * set, every business code is returned for the caller to interpret.
  */
 async function platformAnswer(url: string, init: RequestInit, signal: AbortSignal, business: boolean): Promise<AccountBusinessAnswer> {
+  if (!isAllowedEgressUrl(url)) throw new PlatformAuthError('network')
   const path = new URL(url).pathname
   let response: Response
   try {

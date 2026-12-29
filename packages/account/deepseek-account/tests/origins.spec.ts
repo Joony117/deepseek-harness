@@ -14,6 +14,7 @@ const cleanups: Array<() => Promise<unknown>> = []
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!()
   vi.restoreAllMocks()
+  vi.unstubAllEnvs()
 })
 
 async function fixture(issuer: string, config: Config = {}) {
@@ -31,6 +32,7 @@ async function fixture(issuer: string, config: Config = {}) {
 }
 
 it('routes only notification APIs to Harness while account APIs and pages stay on Platform', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
   const account = await fixture('https://platform.deepseek.com')
   expect(await account.getState()).toMatchObject({ status: 'credential-stored', links: {
     usageUrl: 'https://platform.deepseek.com/usage', topUpUrl: 'https://platform.deepseek.com/top_up',
@@ -66,6 +68,7 @@ it('routes only notification APIs to Harness while account APIs and pages stay o
 })
 
 it('keeps private grants and embedded pages on Platform while allowing a notification origin override', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'private.example, notifications.example:443')
   const rejected = await fixture('https://platform.deepseek.com', { platformOrigin: 'https://private.example' })
   expect(await rejected.getState()).toMatchObject({ status: 'signed-out' })
   const account = await fixture('https://private.example', {
@@ -90,3 +93,49 @@ it.each(['http://remote.example', 'https://notifications.example/path'])(
     await expect(fixture('https://platform.deepseek.com', { harnessOrigin })).rejects.toThrow('harnessOrigin')
   },
 )
+
+it('leaves a stored grant intact without making startup, repeat, display or sign-out requests', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected account request'))
+  const account = await fixture('https://platform.deepseek.com')
+  const client = { version: 'test', locale: 'en', timezoneOffsetSeconds: 0 }
+  const id = 'f487920c-a8d5-59b6-90f0-b787adc97980' as AccountNotificationId
+  for (let poll = 0; poll < 2; poll++) {
+    expect(await account.getProfile(client)).toBeNull()
+    expect(await account.getBalance(client)).toBeNull()
+    expect(await account.getNotifications(client)).toBeNull()
+    expect(await account.getNotificationContent(id, client)).toBeNull()
+    expect(await account.reportNotificationEvent(id, 'displayed', client)).toBe(false)
+    expect(await account.getPlatformSession()).toBeNull()
+  }
+  expect(await account.getState()).toMatchObject({ status: 'credential-stored' })
+  expect(await account.signOut(client)).toMatchObject({ status: 'signed-out' })
+  expect(fetcher).not.toHaveBeenCalled()
+})
+
+it('only releases the Platform session for the permitted HTTPS port', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.example.com:8443')
+  const origin = 'https://api.example.com'
+  const standard = await fixture(origin, { platformOrigin: origin })
+  const alternate = await fixture(origin + ':8443', { platformOrigin: origin + ':8443' })
+  expect(await standard.getPlatformSession()).toBeNull()
+  expect(await alternate.getPlatformSession()).toMatchObject({ origin: origin + ':8443' })
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.example.com:443')
+  expect(await standard.getPlatformSession()).toMatchObject({ origin })
+  expect(await alternate.getPlatformSession()).toBeNull()
+})
+
+it('authorizes notification and avatar hosts independently of the platform host', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'platform.deepseek.com')
+  const account = await fixture('https://platform.deepseek.com')
+  const client = { version: 'test', locale: 'en', timezoneOffsetSeconds: 0 }
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    code: 0, data: { biz_code: 0, biz_data: { email: '', id_profile: { name: 'User', picture: 'https://cdn.example/avatar' } } },
+  }))
+  expect(await account.getProfile(client)).toMatchObject({ status: 'ready', value: { avatarUrl: null } })
+  expect(await account.getNotifications(client)).toBeNull()
+  expect(fetcher).toHaveBeenCalledOnce()
+})

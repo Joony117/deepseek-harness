@@ -42,7 +42,9 @@ getPlatformSession 仅在已存授权的 issuer 与 platformOrigin 一致时导�
 
 `hasRunningAccountTasks()` 通过模型路由在 `ctx.effect()` 内用 `registerRunningTaskReport()` 注册的报告作答；没有报告时视为没有运行中的工作。`llm-deepseek-account` 路由注册一份报告，并负责在退登后取消其运行中的 Agent。
 
-账号资料投影将 `id_profile.picture` 映射为 `avatarUrl`，没有配置头像时返回 null。
+默认启用仅本地模式。Platform 查询、Harness 通知、展示事件上报、聊天记录请求和头像 URL 分别检查目标主机。主机必须是回环地址或匹配 `DSH_EGRESS_ALLOW_HOSTS`。若条目指定了端口，该端口必须与 URL 的实际端口匹配，HTTPS 的默认端口为 `443`。查询被阻止时返回 `null`，事件上报被阻止时返回 `false`。本地仍可退出登录并删除已存储的授权。远程撤销需要允许访问 Platform 主机。设置 `DSH_LOCAL_ONLY=0` 可允许外部请求。
+
+账号资料将 `id_profile.picture` 映射为 `avatarUrl`，头像缺失或被阻止时返回 `null`。
 
 本地退出登录期间拒绝解析 token。本地授权成功删除后，先发布 `deepseek-account/signed-out`，接着中止为该次登录释放的请求凭据的 `revoked` 信号，再返回已退出的状态快照；token 被拒绝时的退登同样如此。远程撤销独立执行。
 

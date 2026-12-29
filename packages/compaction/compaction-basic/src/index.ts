@@ -9,6 +9,7 @@ import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { z as schema } from 'zod'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { isLocalOnlyEnabled } from '@deepseek-ai/dsh-http-proxy'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
@@ -139,19 +140,23 @@ function reservedCompletionTokens(header: EpochHeader, defaultMaxTokens: number 
   return header.config.maxTokens ?? defaultMaxTokens ?? 0
 }
 
-/**
- * Resolve the route that summarizes the conversation and selects its policy
- * override. The route that last answered already accepted this history; the
- * latest header may name a route whose only request overflowed.
- * @param agent - supplies the latest header and the live fallback options.
- * @param answered - route recorded on the latest assistant message; `null` before the first one.
- * @returns the first complete route among `answered`, the latest header, and the agent options.
- */
+/** A known endpoint always follows the active primary, even in online mode. */
+function followsActiveRoute(ctx: Context, previous: string, selected?: string): boolean {
+  return isLocalOnlyEnabled() || ctx.llm.listConfigurableProviders().some(entry =>
+    entry.provider === previous || entry.provider === selected)
+}
+
+/** The pending selection can already differ from both the last answer and the request header. */
 function conversationTarget(
+  ctx: Context,
   agent: Agent,
   answered: AnsweredRoute,
+  stepTarget?: SummaryRoute,
 ): SummaryRoute | undefined {
-  return completeRoute(answered ?? undefined) ?? routedTarget(agent.session) ?? completeRoute(agent.options)
+  const selected = stepTarget ?? completeRoute(agent.model.current()) ?? routedTarget(agent.session) ?? completeRoute(agent.options)
+  const previous = completeRoute(answered ?? undefined)
+  if (previous === undefined || followsActiveRoute(ctx, previous.provider, selected?.provider)) return selected
+  return previous
 }
 
 /** Price snapshot for the first summary of an opted-in step-pressure transaction. */
@@ -340,7 +345,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       if (switched !== undefined) {
         // The step's route is fixed here, and the claimed input is still
         // recoverable: a failure returns it to the queue instead of losing it
-        // behind `step/start`. The previous route summarizes the history.
+        // behind `step/start`. Keep this selection through any summary retries.
         try {
           const result = await this.compactPressure(agent, switched, signal, true)
           if (result !== null) logResult(result, 'model switch')
@@ -359,7 +364,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       const from = agent.session.seq
       let result: CompactionResult | null
       try {
-        result = await this.compactIfNeeded(agent, 'pressure', signal)
+        result = await this.compactIfNeeded(agent, 'pressure', signal, modelSelection)
       } catch (error: unknown) {
         if (error instanceof LlmError && error.code === 'INVALID_REPLAY_STATE') throw error
         if (error instanceof TargetPressureConfigError) {
@@ -471,16 +476,14 @@ export class BasicCompactionEngine extends CompactionEngine {
    * Summarize with the conversation's system prompt, tools and selected messages.
    * All routes and input revisions share one retry for a visible checkpoint.
    * An expanded request rejected for size or images can retry the region alone.
-   * Without a configured summary target the call goes to the route recorded
-   * on the latest assistant message, then the latest request header, then the
-   * agent options. When that route fails for a reason other than the request's
-   * input or cancellation, the call is repeated once on the model currently
-   * selected for the next request, under that model's policy.
+   * An implicit summary follows the active route and its policy. Online adapters without
+   * configured endpoints can recover from overflow on the last answering model.
    * Override this sole hook for a template or remote summarizer.
    * @param input - replayed conversation prefix (system, tools, and leading messages) to condense.
    * @param agent - supplies the session history, fallback model, and session id.
    * @param signal - optional cancellation forwarded to the adapter.
    * @param pressure - original measurement on the first eligible step-pressure request.
+   * @param stepTarget - fixed destination of an in-progress model switch.
    * @returns safe text summary blocks and the exact auxiliary call envelope and output.
    */
   protected async summarize(
@@ -488,8 +491,9 @@ export class BasicCompactionEngine extends CompactionEngine {
     agent: Agent,
     signal?: AbortSignal,
     pressure?: AppendOnlyPressure,
+    stepTarget?: SummaryRoute,
   ): Promise<SummaryResult> {
-    const target = conversationTarget(agent, (await this.answeredRoute).stateOf(agent.session))
+    const target = conversationTarget(this.ctx, agent, (await this.answeredRoute).stateOf(agent.session), stepTarget)
     const config = target === undefined
       ? this.config
       : resolveTargetPolicy(this.config, target)
@@ -514,7 +518,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       }
       return await summarizeWithLlm(this.ctx, config, input, agent, target, signal)
     } catch (error: unknown) {
-      if (pressure?.replay || cancelled(error, signal) || target === undefined
+      if (isLocalOnlyEnabled() || pressure?.replay || cancelled(error, signal) || target === undefined
         || config.summarizationProvider.length > 0 || isSummaryInputFailure(error)) throw error
       const selected = completeRoute(agent.model.current())
       if (selected === undefined
@@ -529,7 +533,8 @@ export class BasicCompactionEngine extends CompactionEngine {
 
   /**
    * Compact for replayed step-boundary pressure or one provider-confirmed context
-   * overflow. Both triggers price the latest durable routed request envelope;
+   * overflow. A pending pressure switch is priced on its destination. Otherwise
+   * both triggers price the latest durable routed request envelope and
    * overflow bypasses the normal threshold so it can force one useful balanced
    * reduction. Either way the answered history becomes one checkpoint. Pressure
    * leaves tool results no assistant message has followed after the checkpoint;
@@ -537,18 +542,28 @@ export class BasicCompactionEngine extends CompactionEngine {
    * @param agent - agent whose latest durable routed request is measured.
    * @param trigger - normal step-boundary pressure or context-overflow recovery.
    * @param signal - live turn cancellation signal forwarded to summarization.
+   * @param stepSelection - fixed pre-step destination, if called from the step listener.
    * @returns the latest summary compaction result, or `null` when no summary ran.
    */
   override async compactIfNeeded(
     agent: Agent,
     trigger: CompactionTrigger,
     signal: AbortSignal,
+    stepSelection?: Readonly<ModelSelection>,
   ): Promise<CompactionResult | null> {
     const header = agent.session.requestHeader()
     if (header === undefined || routedTarget(agent.session) === undefined) return null
     switch (trigger) {
-      case 'pressure':
+      case 'pressure': {
+        // A direct pressure check can run before pre-step sees a pending selection.
+        // Never query the old provider for capacity during that interval.
+        const selection = stepSelection ?? agent.model.current()
+        if (selection !== undefined && followsActiveRoute(this.ctx, header.config.provider, selection.provider)) {
+          const switched = switchedHeader(header, selection)
+          if (switched !== undefined) return this.compactPressure(agent, switched, signal, true)
+        }
         return this.compactStepPressure(agent, header, signal)
+      }
       case 'context-overflow': {
         signal.throwIfAborted()
         this.ctx.get('toolResultPruner')?.pruneSession(agent.session, 'context-overflow')
@@ -659,7 +674,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       }
     }
     const result = await compactSurfaceRegion(
-      this.regionDependencies(pressure),
+      this.regionDependencies(pressure, target),
       agent.session,
       range.start,
       range.end,
@@ -812,7 +827,7 @@ export class BasicCompactionEngine extends CompactionEngine {
   }
 
   /** Bind the effective token meter and dynamically dispatched summarizer hook. */
-  private regionDependencies(pressure?: AppendOnlyPressure): Parameters<typeof compactSurfaceRegion>[0] {
+  private regionDependencies(pressure?: AppendOnlyPressure, stepTarget?: SummaryRoute): Parameters<typeof compactSurfaceRegion>[0] {
     return {
       meter: this.ctx.tokenMeter,
       fileText: ref => this.ctx.llm.fileRequestText(ref),
@@ -820,7 +835,7 @@ export class BasicCompactionEngine extends CompactionEngine {
         // A rebuilt input belongs to region recovery, even when it has the same message count.
         const first = pressure
         pressure = undefined
-        return this.summarize(input, owner, abort, first)
+        return this.summarize(input, owner, abort, first, stepTarget)
       },
       recover: (error, agent, sourceEventSeqs, signal) => this.ctx.waterfall('compaction/summary-error', {
         session: agent.session,

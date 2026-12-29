@@ -35,6 +35,7 @@ async function boot() {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
 
@@ -55,6 +56,7 @@ async function searchOnce(ctx: Context): Promise<string> {
 
 describe('web-search-deepseek settings section', () => {
   it('serves a stored endpoint to the next search without re-registering the provider', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'search.entry.test,search.stored.test')
     const bench = await boot()
     expect(await searchOnce(bench.ctx)).toContain('https://search.entry.test/v1')
 

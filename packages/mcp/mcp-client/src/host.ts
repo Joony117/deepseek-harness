@@ -13,13 +13,15 @@ import { hasOAuthWithAuthorizationHeader, SERVER_NAME_PATTERN, StdioSchema, Stre
 import type { ConfigInput } from './config.ts'
 import { resolveReconnectPolicy } from './connection.ts'
 import { templatedFields } from './credentials.ts'
+import type { McpLocalError } from './diagnostic.ts'
+import { mcpEgressError } from './egress.ts'
 import { McpOAuthAuthorization } from './oauth.ts'
 import type { McpOAuthConfig } from './oauth-options.ts'
 import { probeServer } from './probe.ts'
 import type { McpProbeOptions } from './probe.ts'
 import { connectionStatusIn } from './status.ts'
 import type { McpConnectionStatusHandle } from './status.ts'
-import { assertTemplateSyntax } from './templates.ts'
+import { assertTemplateSyntax, credentialRefsIn } from './templates.ts'
 import type { McpCloseResult, McpProbeResult } from './types.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -80,6 +82,18 @@ export class McpClientHost extends Service {
     }
     resolveReconnectPolicy(config.reconnect, `${where}.reconnect`)
     return config
+  }
+
+  /**
+   * Check a saved destination without resolving credentials. A templated URL is
+   * checked by the client after substitution, like every other transport URL.
+   * @param config - validated configuration before template expansion.
+   * @returns a local-only denial for a known remote destination, otherwise undefined.
+   */
+  egressError(config: Config): McpLocalError | undefined {
+    if (config.transport === 'stdio' || config.expandTemplates && credentialRefsIn(config.url).length > 0) return undefined
+    const url = URL.parse(config.url)
+    return url === null ? undefined : mcpEgressError(url)
   }
 
   /**

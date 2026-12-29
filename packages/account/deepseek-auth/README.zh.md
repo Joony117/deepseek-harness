@@ -54,6 +54,8 @@ await fetch(authorization.endpoint, {
 })
 ```
 
+默认情况下，查询和提供凭据要求目标为回环地址或匹配 `DSH_EGRESS_ALLOW_HOSTS`。若条目指定了端口，则仅允许在该端口查询凭据。HTTPS 的默认端口为 `443`。候选目标被阻止时，`configured()` 返回 false，解析结果为 `undefined`，不会读取任何凭据。`candidates()` 仍会列出计费顺序。设置 `DSH_LOCAL_ONLY=0` 可允许外部目标。
+
 `accepts` 列出目标 API 接受的种类，不在其中的种类不会被尝试。某个 API 开始接受另一种凭据时，它的消费方把该种类加入 `accepts`，其余不变。`billing` 取 `api-key`、`account` 或 `auto`，`auto` 跟随会话的模型路由：
 
 | `billing` | 会话的模型路由 | 依次尝试的种类 |

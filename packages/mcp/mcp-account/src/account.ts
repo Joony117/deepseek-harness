@@ -203,9 +203,9 @@ export function present(view: McpAccountView, copy: McpAccountCopy): ConnectorAc
     case 'waiting-credentials':
     case 'disabled':
       return unavailable(false, failure)
-    // Only a Host restart recovers incomplete cleanup.
+    // Retry cannot change the Host's network policy or recover incomplete cleanup.
     case 'failed':
-      return unavailable(status.reason !== 'cleanup' && status.reason !== 'unclosed-generation', failure)
+      return unavailable(status.reason !== 'local-only' && status.reason !== 'cleanup' && status.reason !== 'unclosed-generation', failure)
     /* v8 ignore next -- closed managed status union */
     default:
       return assertNever(status)

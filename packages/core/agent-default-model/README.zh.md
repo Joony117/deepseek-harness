@@ -47,6 +47,8 @@ kind: "package-reference"
 
 ### 读取与更改默认值
 
+挂载模型注册表后，仅本地模式优先使用已配置的回环模型，其次按注册顺序选择第一个已知的回环模型。已保存的外部模型的主机必须匹配 `DSH_EGRESS_ALLOW_HOSTS` 中的条目。如果条目指定了端口，模型端点的端口也必须匹配。HTTPS 的默认端口为 `443`。没有已知且获准的默认模型时，两个字段均为空。选择过程使用实时设置和适配器的静态元数据，不会探测提供方或改写已保存的选择。设置 `DSH_LOCAL_ONLY=0` 后直接使用配置中的选择。
+
 `currentSelection()` 为新创建的 agent 返回一份独立的 `{ provider, model, reasoningEffort? }`；`saveSelection()` 为后续 agent 保存完整选择。
 
 ```text

@@ -79,7 +79,9 @@ const DSH_PROFILE_KEY = `${DSH_ENV_PREFIX}PROFILE` as const
 const DSH_PROFILE_DIR_KEY = `${DSH_ENV_PREFIX}PROFILE_DIR` as const
 const DSH_INSTALL_DIR_KEY = `${DSH_ENV_PREFIX}INSTALL_DIR` as const
 const DSH_NODE_EXECUTABLE_KEY = `${DSH_ENV_PREFIX}NODE_EXECUTABLE` as const
+const POLICY_KEYS = ['DSH_LOCAL_ONLY', 'DSH_EGRESS_ALLOW_HOSTS'] as const
 const RESERVED_BASH_ENV_KEYS = new Set<DshEnvironmentKey>([
+  ...POLICY_KEYS,
   DSH_HOME_ENV,
   DSH_SHELL_KEY,
   DSH_SESSION_ID_KEY,
@@ -92,9 +94,8 @@ const BASH_ENV_KEY_SUFFIX = /^[A-Z][A-Z0-9_]*$/
 
 /**
  * Registry (`ctx.shellEnv`) for trusted, per-execution `DSH_*` variables.
- * The namespace is rebuilt for every model shell call: ambient `DSH_*` values
- * are discarded by the executor, then the registry's current snapshot is
- * injected. Built-in shell facts remain owned by the registry itself while
+ * Each model shell receives current identity facts and the launcher's two
+ * local-only settings. Built-in shell facts remain owned by the registry while
  * plugins can register additional, enumerable facts with effect-scoped
  * disposal.
  */
@@ -165,6 +166,10 @@ export class ShellEnvRegistry extends Service {
     const values: Record<DshEnvironmentKey, string> = {
       [DSH_HOME_ENV]: this.dshHome,
       [DSH_SHELL_KEY]: '1',
+    }
+    for (const key of POLICY_KEYS) {
+      const value = process.env[key]
+      if (value !== undefined) values[key] = value
     }
     // A single-executable application runs its embedded entry instead of a script argument. The
     // browser worker image answers no `node:sea`, so the module is looked up at run time.

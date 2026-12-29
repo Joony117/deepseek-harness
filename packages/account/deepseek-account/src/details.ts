@@ -1,5 +1,6 @@
 /** Platform Web profile and wallet queries projected for account UI consumers. */
 import { z } from 'zod'
+import { isAllowedEgressUrl } from './egress.ts'
 import type { AccountDetails, AccountProfile, AccountUserId } from './types.ts'
 import { AccountUnauthorizedError, PlatformAuthError, requestAccount } from './protocol.ts'
 
@@ -29,7 +30,7 @@ function projectProfile(value: z.infer<typeof user>): AccountProfile {
   const { email, mobile, mobile_number: mobileNumber, id_profile: identity } = value
   return {
     id: value.id == null ? null : value.id as AccountUserId,
-    avatarUrl: identity?.picture || null,
+    avatarUrl: identity?.picture && isAllowedEgressUrl(identity.picture) ? identity.picture : null,
     name: identity?.name || null, contact: mobile || mobileNumber || email || null,
   }
 }

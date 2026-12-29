@@ -54,6 +54,8 @@ await fetch(authorization.endpoint, {
 })
 ```
 
+By default, credential lookup and release require a loopback destination or a match in `DSH_EGRESS_ALLOW_HOSTS`. Entries that specify a port permit credential lookup only on that port. HTTPS defaults to `443`. A blocked candidate reports `configured()` as false and resolves to `undefined` without reading either credential. `candidates()` still describes billing order. Set `DSH_LOCAL_ONLY=0` to allow external destinations.
+
 `accepts` lists the kinds the destination API accepts; a kind outside it is never tried. When an API starts to accept another kind, its consumer adds that kind to `accepts`, and nothing else changes. `billing` is `api-key`, `account`, or `auto`, which follows the model route of the conversation:
 
 | `billing` | Conversation's model route | Kinds tried, in order |

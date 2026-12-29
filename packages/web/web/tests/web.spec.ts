@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import WebRuntime, {
   WebError,
@@ -142,6 +142,29 @@ describe('WebRuntime provider listing', () => {
 })
 
 describe('WebRuntime execution resolution', () => {
+  it('never dispatches to a blocked route preference or falls back from a blocked explicit selection', async () => {
+    const blocked = vi.fn(async () => searchResult('blocked'))
+    const local = vi.fn(async () => searchResult('local'))
+    const automatic = await mountWeb()
+    const pinned = await mountWeb({ searchProvider: 'deepseek-official' })
+    try {
+      for (const { web } of [automatic, pinned]) {
+        web.registerSearchProvider(makeSearchProvider('deepseek-official', unavailable, blocked))
+        web.registerSearchProvider(makeSearchProvider('deepseek-search-api', unavailable, blocked))
+        await expect(web.search({ query: 'private', llmProvider: 'deepseek-account' })).rejects.toBeInstanceOf(WebError)
+        web.registerSearchProvider(makeSearchProvider('local', available, local))
+      }
+      await expect(pinned.web.search({ query: 'private' })).rejects.toMatchObject({ code: 'WEB_PROVIDER_CONFIGURED_UNAVAILABLE' })
+      expect(local).not.toHaveBeenCalled()
+      await expect(automatic.web.search({ query: 'test', llmProvider: 'deepseek-account' })).resolves.toMatchObject({ content: 'local' })
+      expect(local).toHaveBeenCalledOnce()
+      expect(blocked).not.toHaveBeenCalled()
+    } finally {
+      await automatic.ctx.fiber.dispose()
+      await pinned.ctx.fiber.dispose()
+    }
+  })
+
   it('throws WEB_PROVIDER_UNAVAILABLE when nothing is registered', async () => {
     const { web } = await mountWeb()
     await expect(web.search({ query: 'q' })).rejects.toThrow(expect.objectContaining({ code: 'WEB_PROVIDER_UNAVAILABLE' }))

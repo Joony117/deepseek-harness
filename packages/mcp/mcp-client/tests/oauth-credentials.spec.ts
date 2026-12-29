@@ -5,6 +5,7 @@ import { credentialRef, parseCredentialKey, type CredentialRecord } from '@deeps
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { McpOAuthCredentials, oauthFetch, oauthRecord } from '../src/oauth-credentials.ts'
 import { probeServer } from '../src/probe.ts'
+import { createTransport } from '../src/transport.ts'
 import { authorize, oauthWorld, phase } from './oauth-fixture.ts'
 
 async function credentials() {
@@ -16,6 +17,26 @@ async function credentials() {
   const replace = (record: CredentialRecord) => world.ctx.credentials.modifyRecord(store.key, async () => record)
   return { ...world, store, signal, grant, replace }
 }
+
+it('rechecks the OAuth grant for each same-origin resource request and keeps redirects manual', async () => {
+  const { store, signal, grant, config } = await credentials()
+  const send = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 307, headers: { location: '/mcp/' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 202 }))
+  const auth = store.transport(grant, signal, send)
+  const transport = createTransport(config, auth.fetch, auth.authProvider)
+  const read = vi.spyOn(store, 'read')
+  try {
+    await transport.start()
+    await transport.send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })
+    expect(send.mock.calls.map(([url]) => url instanceof Request ? url.url : String(url))).toEqual([config.url, config.url + '/'])
+    for (const [, init] of send.mock.calls) {
+      expect(init?.redirect).toBe('manual')
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + grant.tokens.access_token)
+    }
+    expect(read).toHaveBeenCalledTimes(3)
+  } finally { read.mockRestore(); await transport.close() }
+})
 
 it('requires the configured credential provider', async () => {
   const world = await oauthWorld()
@@ -95,6 +116,33 @@ it('preserves refresh token and scope when refresh omits them, and removes stale
   expect(await transport.authProvider.token()).toBe('renewed')
 })
 
+it('rechecks the resource destination when the host exception is removed during grant lookup', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'remote.invalid')
+  onTestFinished(() => { vi.unstubAllEnvs() })
+  const { store, signal, grant } = await credentials()
+  const send = vi.fn<typeof fetch>().mockResolvedValue(new Response())
+  const pending = store.transport(grant, signal, send).fetch('https://remote.invalid/mcp', { headers: { authorization: 'Bearer fixture' } })
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  await expect(pending).rejects.toMatchObject({ code: 'MCP_EGRESS_BLOCKED' })
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('rejects a remote refresh endpoint in a saved loopback grant before sending tokens', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  onTestFinished(() => { vi.unstubAllEnvs() })
+  const { store, signal, grant, replace, tokens } = await credentials()
+  if (grant.metadata === undefined) throw new Error('Expected fixture metadata')
+  const metadata = { ...grant.metadata, token_endpoint: 'https://tokens.invalid/token' }
+  await replace(oauthRecord({ ...grant, metadata, expiresAt: 0 }))
+  const send = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
+  onTestFinished(() => { send.mockRestore() })
+  await expect(store.transport(grant, signal, send).authProvider.token()).rejects.toMatchObject({ code: 'MCP_EGRESS_BLOCKED' })
+  expect(send).not.toHaveBeenCalled()
+  expect(tokens()).toBe(1)
+})
+
 it('persists a received refresh rotation before reporting cancellation', async () => {
   const { store, signal, grant, replace, behavior, config, tokens } = await credentials()
   await replace(oauthRecord({ ...grant, expiresAt: 0 }))
@@ -138,6 +186,8 @@ it.each(['http://example.invalid/mcp', 'http://192.0.2.1/mcp', 'http://localhost
 
 it.each(['https://example.invalid/mcp', 'http://localhost/mcp', 'http://[::1]/mcp'])(
   'accepts HTTPS and loopback resource URLs: %s', async (url) => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'example.invalid')
+    onTestFinished(() => { vi.unstubAllEnvs() })
     const { store, signal, grant } = await credentials()
     const send = vi.fn<typeof fetch>().mockResolvedValue(new Response())
     await store.transport(grant, signal, send).fetch(url, { headers: { authorization: 'Bearer private' } })

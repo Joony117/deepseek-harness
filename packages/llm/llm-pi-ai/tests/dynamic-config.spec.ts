@@ -125,6 +125,7 @@ describe('request-level dynamic profiles', () => {
   })
 
   it('allows removing an obsolete override and deleting a route whose catalog cannot be built', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.anthropic.com')
     const dir = await home()
     const stored = { providers: {
       anthropic: { modelOverrides: { 'removed-model': { maxTokens: 4096 } } },

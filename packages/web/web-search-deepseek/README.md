@@ -27,6 +27,8 @@ With `dsh-web-search-deepseek`, the harness searches the web through DeepSeek's 
 
 Mount the provider in a composition that already loads the web service and [`dsh-deepseek-auth`](../../account/deepseek-auth/README.md), which releases its credentials; it registers as the `deepseek-official` search provider, so `ctx.web.search()` resolves it automatically when it is the only usable search backend, and while no search provider is configured also for a model request on the `deepseek-official` or `deepseek-account` model route ([provider selection](../web/README.md#provider-selection)) — or pin it with `searchProvider: deepseek-official`.
 
+Local-only mode blocks the default `api.deepseek.com` endpoint. Use a loopback endpoint or allow the destination in the [shared `DSH_EGRESS_ALLOW_HOSTS` list](../../util/http-proxy/README.md). For example, `api.deepseek.com:443` permits the default HTTPS port. `DSH_LOCAL_ONLY=0`, `false`, or `off` disables this restriction. A blocked provider reports unavailable and rejects direct calls with `WEB_PROVIDER_UNAVAILABLE` before resolving credentials or sending the query.
+
 ### When to choose it
 
 Choose this backend when a deployment wants DeepSeek's native server-side web search and its users either sign in to a DeepSeek account or hold a `DEEPSEEK_API_KEY` — the provider reuses those credentials as [Authentication](#authentication) describes. One search is heavier than a dedicated retrieval endpoint: DeepSeek runs the search inside a full model turn, so expect one Messages call's latency and generated tokens per search, with up to `maxUses` server-side searches per request. DeepSeek makes no per-search charge for it, so its cost is that model turn's tokens. Avoid it when latency dominates.

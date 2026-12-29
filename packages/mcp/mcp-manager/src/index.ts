@@ -350,6 +350,8 @@ export default class McpServerManager extends TypertRemoteService {
     const record = this.recordFor(name)
     const config = this.clientConfig(name, record.entrySnapshot)
     if (config.transport !== 'streamable-http' || config.oauth === undefined) throw new Error('mcp-manager: OAuth is not configured for this server')
+    const denial = this.host.egressError(config)
+    if (denial !== undefined) throw denial
     return record.oauth ??= this.host.authorization({ ...config, oauth: config.oauth }, () => {
       this.notifyStatus(name, this.currentStatus(name))
     })
@@ -466,10 +468,16 @@ export default class McpServerManager extends TypertRemoteService {
 
   private mount(name: string, entry: ResolvedEntry, existing?: ManagedRecord): void {
     if (this.stopped || !deepEqualJson(this.entries()[name], entry)) return
+    const config = this.clientConfig(name, entry)
+    const denial = this.host.egressError(config)
+    if (denial !== undefined) {
+      this.setStatus(name, { state: 'failed', reason: 'local-only', lastError: denial.message })
+      return
+    }
     const record: ManagedRecord = existing ?? { entrySnapshot: entry, probes: new Map() }
     this.instances.set(name, record)
     this.setStatus(name, { state: 'connecting', attempt: 0 })
-    const instance = record.instance = this.host.mount(this.clientConfig(name, entry))
+    const instance = record.instance = this.host.mount(config)
     void instance.ready.then((cell) => {
       if (record.retired) return
       const publish = (): void => {

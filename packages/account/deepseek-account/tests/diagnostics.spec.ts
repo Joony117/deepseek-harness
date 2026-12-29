@@ -1,8 +1,11 @@
-import { expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { browserUrl, logoutAccount, requestAccount, requestNotificationEvent, requestPlatform, requestNotifications } from '../src/protocol.ts'
 import type { AccountNotificationId } from '@deepseek-ai/dsh-deepseek-account/types'
 import { readAccountDetail } from '../src/details.ts'
 import { readNotifications } from '../src/notifications.ts'
+
+beforeEach(() => { vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'platform.deepseek.com') })
+afterEach(() => { vi.unstubAllEnvs() })
 
 it.each(['/dsh/authorize', '/dsh/authorized'])('maps %s to the configured development origin and preserves query bytes', (path) => {
   const origin = 'http://localhost:8081'

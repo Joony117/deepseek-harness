@@ -13,6 +13,9 @@ import type { ModelSelection } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-config-editor'
+import { permittedModelRoutes } from './routes.ts'
+
+export { permittedModelRoutes } from './routes.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -63,14 +66,26 @@ export class AgentDefaultModelConfig extends Service {
 
   /**
    * Read the current default model selection.
-   * @returns a detached provider, model, and optional reasoning selection.
+   * @returns a detached selection, with empty provider and model when no permitted default exists.
    */
   currentSelection(): ModelSelection {
     const reasoningEffort = this.config.reasoningEffort.get()
-    return selection({
+    const configured = selection({
       provider: this.config.provider.get(), model: this.config.model.get(),
       ...reasoningEffort === undefined ? {} : { reasoningEffort },
     })
+    const routes = permittedModelRoutes(this.ctx)
+    if (routes === undefined) return configured
+    const saved = routes.get(configured.provider)
+    const exact = saved?.models?.find(model => model.id === configured.model)
+    if (exact?.local || (saved?.models === undefined && saved?.local)) return configured
+    for (const [provider, route] of routes) {
+      if (route.local && route.firstModel !== undefined) return { provider, model: route.firstModel }
+    }
+    if (saved !== undefined && (saved.models === undefined || exact !== undefined)) return configured
+    // AgentModel treats an empty pair as no selection. Do not invent a model
+    // ID or persist a replacement when all known destinations are blocked.
+    return { provider: '', model: '' }
   }
 
   /**
