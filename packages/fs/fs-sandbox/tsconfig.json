@@ -25,6 +25,12 @@
     },
     {
       "path": "../../sandbox/sandbox-policy"
+    },
+    {
+      "path": "../../util/bwrap"
+    },
+    {
+      "path": "../../util/http-proxy"
     }
   ]
 }

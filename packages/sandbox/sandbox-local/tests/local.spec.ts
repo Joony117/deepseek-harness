@@ -10,8 +10,8 @@
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { join, resolve } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { LAUNCHER_FAILURE_EXIT } from '@deepseek-ai/node-addon-system/landlock-run'
 import { SANDBOX_UNAVAILABLE, SandboxUnavailableError } from '@deepseek-ai/dsh-sandbox'
@@ -26,9 +26,20 @@ import { landlockProfileArgs, seatbeltProfileArgs } from '../src/profiles.ts'
 const RO: SandboxPolicy = { mode: 'read-only', workspaceRoot: '/ws' }
 const WW: SandboxPolicy = { mode: 'workspace-write', workspaceRoot: '/ws' }
 
+/** Homes that do not exist, so the credential rules do not depend on the developer's own files or links. */
+const account = vi.hoisted(() => ({ home: (): string => '' }))
+vi.mock('node:os', async importOriginal => ({ ...await importOriginal<typeof import('node:os')>(), homedir: () => account.home() }))
+const HOME = resolve('/dsh-test-home')
+const DSH_HOME = resolve('/dsh-test-harness "quoted"')
+beforeEach(() => {
+  account.home = () => HOME
+  vi.stubEnv('DSH_HOME', DSH_HOME)
+})
+
 /** Every temp dir created by this file (fake launchers and runner entries), removed after each test. */
 const tempDirs: string[] = []
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
@@ -70,8 +81,19 @@ function fakeSeatbeltExec(status: number): string {
   return exec
 }
 
-/** The seatbelt read-only profile — every seatbelt profile starts with these forms. */
-const SEATBELT_RO_PROFILE = '(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))'
+/** The write rules every seatbelt profile starts with. */
+const SEATBELT_WRITES = '(version 1) (allow default) (deny file-write*) (allow file-write* (literal "/dev/null"))'
+
+/** The credential rule every seatbelt profile ends with. */
+const SEATBELT_CREDENTIALS = `(deny file-read* ${[
+  join(DSH_HOME, '.env'), join(DSH_HOME, '.credentials.yaml'),
+  join(HOME, '.dsh', '.env'), join(HOME, '.dsh', '.credentials.yaml'),
+  ...['.ssh', '.aws', '.gnupg', '.git-credentials', '.netrc', '_netrc', '.npmrc', '.pypirc'].map(name => join(HOME, name)),
+  join(HOME, '.docker', 'config.json'), join(HOME, '.kube', 'config'),
+].map(path => `(subpath ${JSON.stringify(path)})`).join(' ')})`
+
+/** The complete seatbelt read-only profile. */
+const SEATBELT_RO_PROFILE = `${SEATBELT_WRITES} ${SEATBELT_CREDENTIALS}`
 
 describe('profile dialects', () => {
   it('landlock read-only: readable tree plus a writable /dev/null, nothing else', () => {
@@ -99,8 +121,14 @@ describe('profile dialects', () => {
     expect(seatbeltProfileArgs(policy)).toEqual(['-p', SEATBELT_RO_PROFILE])
   })
 
-  it('seatbelt read-only: allow-default with every file write denied except the /dev/null literal', () => {
+  it('seatbelt read-only: allow-default with file writes denied except the /dev/null literal, and credential reads denied last', () => {
     expect(seatbeltProfileArgs(RO)).toEqual(['-p', SEATBELT_RO_PROFILE])
+  })
+
+  it('seatbelt omits the credential rule for an account without homes, because a rule without a path denies every read', () => {
+    account.home = () => { throw new Error('no password entry') }
+    vi.stubEnv('DSH_HOME', '')
+    expect(seatbeltProfileArgs(RO)).toEqual(['-p', SEATBELT_WRITES])
   })
 
   it('seatbelt workspace-write: one more allow for the canonicalized workspace root, /tmp, and the user temp dir', () => {
@@ -111,7 +139,7 @@ describe('profile dialects', () => {
     // where they resolve to the same directory.
     const roots = [...new Set(['/ws', realpathSync('/tmp'), realpathSync(tmpdir())])]
     const allow = `(allow file-write* ${roots.map(root => `(subpath "${root}")`).join(' ')})`
-    expect(seatbeltProfileArgs(WW)).toEqual(['-p', `${SEATBELT_RO_PROFILE} ${allow}`])
+    expect(seatbeltProfileArgs(WW)).toEqual(['-p', `${SEATBELT_WRITES} ${allow} ${SEATBELT_CREDENTIALS}`])
   })
 
   it('seatbelt workspace-write grants every explicit extra root', () => {
@@ -124,6 +152,12 @@ describe('profile dialects', () => {
       additionalWritableRoots: [extra],
     })[1] as string
     expect(profile).toContain(`(subpath "${realpathSync.native(extra)}")`)
+  })
+
+  it('seatbelt workspace-write keeps credentials denied when the workspace is the home itself', () => {
+    const profile = seatbeltProfileArgs({ mode: 'workspace-write', workspaceRoot: HOME })[1] as string
+    expect(profile).toContain(`(subpath ${JSON.stringify(HOME)})`)
+    expect(profile.endsWith(SEATBELT_CREDENTIALS)).toBe(true)
   })
 
   it('seatbelt workspace-write dedups a workspace root that already IS the temp dir', () => {

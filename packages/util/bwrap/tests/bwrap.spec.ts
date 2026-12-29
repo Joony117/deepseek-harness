@@ -7,7 +7,7 @@
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SandboxInvalidRootError } from '@deepseek-ai/dsh-sandbox'
 import type { SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import {
@@ -17,6 +17,9 @@ import {
   bwrapRunnerArgv,
 } from '@deepseek-ai/dsh-util-bwrap'
 
+const account = vi.hoisted(() => ({ home: '' }))
+vi.mock('node:os', async importOriginal => ({ ...await importOriginal<typeof import('node:os')>(), homedir: () => account.home }))
+
 const RO: SandboxPolicy = { mode: 'read-only', workspaceRoot: '/ws' }
 const WW: SandboxPolicy = { mode: 'workspace-write', workspaceRoot: '/ws' }
 
@@ -24,7 +27,13 @@ const WW: SandboxPolicy = { mode: 'workspace-write', workspaceRoot: '/ws' }
 const BASE = ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-pid', '--proc', '/proc', '--die-with-parent']
 
 const tempDirs: string[] = []
+beforeEach(() => {
+  // A home without credentials, so the exact arguments do not depend on the developer's own files.
+  account.home = tempDir('dsh-bwrap-home-')
+  vi.stubEnv('DSH_HOME', '')
+})
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 

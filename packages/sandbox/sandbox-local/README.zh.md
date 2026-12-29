@@ -54,6 +54,19 @@ kind: "package-reference"
 
 挂载提供方后，命令在你逐调用解析的模式下运行。强制执行是报告的事实，而非承诺：`full` 表示后端管辖模式承诺的每个文件操作，`partial` 表示它只管辖子集——Windows ACL 档（硬链接、读取不受限与 AppContainer ACL 边界）与较旧的 Landlock ABI 是当前的部分强制执行情形，因此需要绝对边界的消费方可以拒绝或向上暴露它们。被拒绝的文件操作通过后端的拒绝方言呈现，执行命令前失败的 runner 会报告结构化的 runner 失败签名。
 
+### 凭据读取
+
+两种受限模式都让主机的大部分内容保持可读。命令能否读取凭据文件（例如 Harness 的 `.credentials.yaml`、`~/.ssh` 与 `~/.aws`）取决于 runner；[`dsh-util-bwrap`](../../util/bwrap/README.zh.md#understand-the-implementation) 列出了所有位置。
+
+| runner | 凭据文件 |
+|---|---|
+| bwrap | 隐藏，工作区或额外可写根目录内的除外 |
+| Seatbelt | 一律拒绝 |
+| Landlock | 可读 |
+| Windows ACL | 可读 |
+
+需要被隐藏凭据的命令（例如通过 SSH 执行 `git push`）会在沙箱中失败，需要获批以 `danger-full-access` 运行。
+
 ### 失败与恢复
 
 不受支持的平台或不可用的 runner 会拒绝执行：`confine()` 以 `SANDBOX_UNAVAILABLE` 拒绝 并列出该平台的 runner 选项，消费方会呈现该错误，而不是让命令不受限制地运行。启动后拒绝自身 profile 的 runner 由其致命 stderr 签名与退出码识别，因此损坏的沙箱不会被误认为被拒绝的命令。`runnerCommand` 覆盖是操作方断言：它跳过功能探测，并假定配置的 runner 诚实实现与 bwrap 兼容的 profile。
@@ -80,17 +93,22 @@ Seatbelt、bwrap 和 Landlock 在 `workspace-write` 下包含策略显式指定�
 
 ### 平台 profile
 
-bwrap profile 来自 [`dsh-util-bwrap`](../../util/bwrap/README.zh.md)：只读宿主根目录、全新 `/dev` 与私有 PID 命名空间中的 `/proc`，在 `workspace-write` 下另加临时的 `/tmp` 与工作区及每个显式额外根目录的可写绑定挂载。
+bwrap profile 来自 [`dsh-util-bwrap`](../../util/bwrap/README.zh.md)：只读宿主根目录、全新 `/dev` 与私有 PID 命名空间中的 `/proc`，以及隐藏凭据文件的挂载，在 `workspace-write` 下另加临时的 `/tmp` 与工作区及每个显式额外根目录的可写绑定挂载。
 
 `@deepseek-ai/node-addon-system/landlock-run` API 提供平台 launcher、功能探测与授权词汇；此提供方只做模式到授权的映射，把路径解析与探测解析保留在带版本的 binary 中。
 
-Seatbelt profile 默认允许，带 `(deny file-write*)` 与来自共享 `writableRoots` 辅助函数的写入 allow-list，因此恰好管辖模式承诺的文件操作；每个根目录都经过规范化，因为 Seatbelt 匹配解析后的路径（`/tmp` 就是 `/private/tmp`）。
+Seatbelt profile 默认允许，带 `(deny file-write*)` 与来自共享 `writableRoots` 辅助函数的写入 allow-list，因此恰好管辖模式承诺的文件操作；每个根目录都经过规范化，因为 Seatbelt 匹配解析后的路径（`/tmp` 就是 `/private/tmp`）。末尾的 `(deny file-read* …)` 覆盖凭据位置；最后一条匹配的规则起决定作用，因此先前的授权不会重新开放它们。
 
 Windows 档为每个工作区保留一个确定性写入 SID 和常驻 ACE，同时为每个活跃的会话/工作区对分配一个随机私有临时目录，以及不同的 SID 和可撤销 ACE——共享工作区的会话共享其预期写权限，却不会继承彼此的临时目录权限。新的提供方总会选择新的临时路径和 SID，因此崩溃残留既无法阻止恢复的会话，也无法向其授权。该档报告 `partial` 强制执行，因为 NTFS 硬链接会把同一文件对象别名为多个路径、读取仍不受限，且被其他 AppContainer 工具以包 SID 标记过的目录树对 Low 完整性子进程不可读。
 
 当内置 Windows runner 与技能注册表同时可用时，此提供方会注册 [ACL 诊断技能](../sandbox-windows-acl/README.zh.md#failures-and-recovery)。自定义 `runnerCommand` 不注册该技能；提供方释放时移除技能及其提取的资源。
 
 构建后的 ACL runner 缺失时，源码启动将 `tsx/esm/api` 加载器和 TypeScript 路径映射固定到本安装目录。命令的工作目录和环境中的 `TSX_TSCONFIG_PATH` 无法选择 runner 的源码依赖。
+
+<a id="landlock-and-credential-reads"></a>
+### Landlock 与凭据读取
+
+Landlock 没有拒绝规则。一条授权覆盖一个目录及其下的全部内容，之后的规则无法再排除其中的路径。profile 授权读取 `/`，因此凭据文件仍可读取。若改为逐一授权每个凭据路径的相邻条目，命令将无法列出 `/` 与主目录，看不到命令启动后新建的条目，并且在其他进程替换某个已授权的文件后失去对它的访问。profile 因此保留完整的读取授权。在 Linux 上，请安装 bubblewrap 以隐藏凭据文件；runner 链会优先尝试它。
 
 ### 拒绝与 runner 失败方言
 
@@ -139,9 +157,10 @@ Windows 档为每个工作区保留一个确定性写入 SID 和常驻 ACE，同
 - **Windows 额外根目录**——额外目录授权仅适用于 Harness 的 `write` 与 `edit` 工具。PowerShell、终端、PTC 及其他受沙箱限制的进程在 `workspace-write` 下保留工作区与私有临时目录访问权限。额外授权不修改其 ACL，也不阻塞其执行。
 - **Windows ACL 只能实现部分强制执行**——NTFS 硬链接会使工作区路径与外部路径指向同一个文件对象，读取仍不受限，且被其他 AppContainer 工具以包 SID 标记过的目录树对 Low 完整性子进程不可读。提供方报告 `enforcement: 'partial'`，而不会把该边界夸大为完整强制执行。
 - **Landlock 可能只实现部分强制执行**——较旧且受支持的内核 ABI 只能限制自身公开的访问类别，因此报告 `enforcement: 'partial'`，不会夸大为完整强制执行。
+- **Landlock 下凭据文件仍可读取**——其规则无法从可读目录树中排除某个路径；见 [Landlock 与凭据读取](#landlock-and-credential-reads)。
 - **Seatbelt 依赖已弃用的 `sandbox-exec`**——macOS 仍会提供它，但若 Apple 移除该私有策略引擎，该提供方无法替换或探测。
 - **runner 选择在提供方生命周期内缓存**——安装、移除或修复 runner 后，必须重载插件才能改变选择。
-- **`runnerCommand` 是操作方断言**——配置的自定义 runner 会跳过功能探测，并假定它诚实实现与 bwrap 兼容的 profile；如果它本身是 Bash 脚本，其解释器启动发生在该脚本施加约束之前。
+- **`runnerCommand` 是操作方断言**——配置的自定义 runner 会跳过功能探测，并假定它诚实实现与 bwrap 兼容的 profile，包括凭据目录所加的 `--remount-ro` 选项；如果它本身是 Bash 脚本，其解释器启动发生在该脚本施加约束之前。
 
 <a id="dev-note"></a>
 ### 开发备注

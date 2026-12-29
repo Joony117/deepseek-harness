@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { inspect } from 'node:util'
 import { credentialRef, isCredentialKeySegment, isCredentialRefName } from '@deepseek-ai/dsh-credentials'
@@ -13,6 +12,7 @@ import {
   parseCredentialsDocumentFailure,
   resetCredentialsDocument,
 } from '../src/document-recovery.ts'
+import { privateTempDir } from './private-temp-dir.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -22,7 +22,7 @@ afterEach(async () => {
 })
 
 async function tempDir(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-credentials-recovery-'))
+  const dir = await privateTempDir('dsh-credentials-recovery-')
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   return dir
 }

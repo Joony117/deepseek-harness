@@ -13,6 +13,9 @@
     },
     {
       "path": "../../sandbox/sandbox"
+    },
+    {
+      "path": "../home-paths"
     }
   ]
 }

@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { chmod, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider } from '../src/index.ts'
+import { privateTempDir } from './private-temp-dir.ts'
 
 const fsHarness = vi.hoisted(() => ({
   nextReadError: undefined as NodeJS.ErrnoException | undefined,
@@ -16,7 +16,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     ...actual,
     readFile: (async (path: unknown, ...rest: never[]) => {
       const error = fsHarness.nextReadError
-      if (error !== undefined) {
+      // Only the document's own read fails; the Windows permission check before it reads another file.
+      if (error !== undefined && String(path).endsWith('.credentials.yaml')) {
         fsHarness.nextReadError = undefined
         throw error
       }
@@ -72,7 +73,7 @@ afterEach(async () => {
 })
 
 async function tempDir(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'dsh-credentials-watch-'))
+  const dir = await privateTempDir('dsh-credentials-watch-')
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   return dir
 }

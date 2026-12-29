@@ -8,6 +8,7 @@
 
 import { posix, win32 } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
+import { isLocalPathWithBaseAllowed } from '@deepseek-ai/dsh-http-proxy'
 import { spawnRipgrep } from '@deepseek-ai/dsh-util-ripgrep'
 export { resolveRgPath } from '@deepseek-ai/dsh-util-ripgrep'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
@@ -262,6 +263,29 @@ export function interpretRipgrep(
 }
 
 /**
+ * Refuse Windows UNC shares and disallowed NT device paths before spawning ripgrep.
+ * @param toolName - tool name for diagnostics (`grep` or `glob`).
+ * @param path - optional caller-supplied target path.
+ * @param workdir - optional search working directory.
+ * @param platform - filesystem platform; defaults to the current host platform.
+ * @throws SearchError with `SEARCH_FAILED` when local-only mode rejects the path.
+ */
+export function assertSearchPathAllowed(
+  toolName: string,
+  path: string | undefined,
+  workdir?: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  const candidate = path ?? workdir
+  if (candidate !== undefined && !isLocalPathWithBaseAllowed(candidate, workdir, process.env, platform)) {
+    throw new SearchError(
+      `${toolName}: local-only mode blocks this Windows share or device path. Use a local path or an allowed UNC host.`,
+      'SEARCH_FAILED',
+    )
+  }
+}
+
+/**
  * Run the packaged ripgrep binary with a plain argv vector and return its
  * complete raw stdout. The working directory is the calling agent's session
  * current directory when available, else
@@ -295,6 +319,7 @@ export function interpretRipgrep(
  * @param rawOutputMaxBytes - cap on the complete raw stdout the tool will parse.
  * @param graceMs - the seam's terminate-escalation grace period.
  * @param stderrMaxBytes - cap on the retained stderr diagnostic tail.
+ * @param searchPath - optional caller-supplied target path checked before spawning ripgrep.
  * @returns the complete stdout, exit status, raw stderr tail, truncation flag, display excerpt and resolved workdir.
  */
 export async function runRipgrep(
@@ -305,11 +330,14 @@ export async function runRipgrep(
   rawOutputMaxBytes: number,
   graceMs: number,
   stderrMaxBytes: number,
+  searchPath?: string,
 ): Promise<RipgrepRun> {
   checkSearchAbort(toolName, exec.signal)
+  assertSearchPathAllowed(toolName, searchPath)
   const workdir = exec.agent === undefined
     ? process.cwd()
     : await ctx.workingDirectory.ensure(exec.agent, exec.signal)
+  assertSearchPathAllowed(toolName, searchPath, workdir)
   let handle: SubprocessHandle
   try {
     handle = await spawnRipgrep(ctx.subprocess, {

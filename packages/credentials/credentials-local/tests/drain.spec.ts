@@ -10,21 +10,19 @@ import { LocalCredentialProvider } from '../src/index.ts'
 // write; gating it makes the dispose-versus-queued-write race fully
 // deterministic. The lock helper passes through so the gated operation still
 // runs inside its real acquire/release cycle.
-vi.mock('@deepseek-ai/dsh-atomic-write', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@deepseek-ai/dsh-atomic-write')>()
-  let gate: Promise<void> = Promise.resolve()
-  return {
-    ...actual,
-    writeFileAtomic: vi.fn(() => gate),
-    __setGate: (next: Promise<void>) => {
-      gate = next
-    },
-  }
-})
+const hold = vi.hoisted(() => ({ gate: Promise.resolve() }))
+vi.mock('@deepseek-ai/dsh-atomic-write', async importOriginal => ({
+  ...await importOriginal<typeof import('@deepseek-ai/dsh-atomic-write')>(),
+  writeFileAtomic: vi.fn(() => hold.gate),
+}))
+// Windows writes the document through its own owner-only replacement.
+vi.mock('../src/windows-acl.ts', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/windows-acl.ts')>(),
+  writePrivateWin32: vi.fn(() => hold.gate),
+}))
 
-async function setGate(next: Promise<void>): Promise<void> {
-  const mocked = await import('@deepseek-ai/dsh-atomic-write') as unknown as { __setGate: (next: Promise<void>) => void }
-  mocked.__setGate(next)
+function setGate(next: Promise<void>): void {
+  hold.gate = next
 }
 
 const KEY = credentialRef('DSH_CRED_DRAIN_A')
@@ -35,7 +33,7 @@ const OTHER_RECORD = credentialKey('llm-drain', 'beta')
 const cleanups: Array<() => Promise<void>> = []
 
 afterEach(async () => {
-  await setGate(Promise.resolve())
+  setGate(Promise.resolve())
   while (cleanups.length > 0) await cleanups.pop()!()
 })
 
@@ -49,7 +47,7 @@ describe('write-drain teardown', () => {
     const service = ctx.credentials
 
     let release!: () => void
-    await setGate(new Promise<void>((resolveGate) => {
+    setGate(new Promise<void>((resolveGate) => {
       release = resolveGate
     }))
     const first = service.set(KEY, 'one')
@@ -80,7 +78,7 @@ describe('write-drain teardown', () => {
     const service = ctx.credentials
 
     let release!: () => void
-    await setGate(new Promise<void>((resolveGate) => {
+    setGate(new Promise<void>((resolveGate) => {
       release = resolveGate
     }))
     const first = service.modifyRecord(RECORD, () => Promise.resolve({ kind: 'grant', payload: { v: 1 } }))

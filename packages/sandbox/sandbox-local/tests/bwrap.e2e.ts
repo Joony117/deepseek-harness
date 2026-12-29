@@ -8,6 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { SandboxPolicy } from '@deepseek-ai/dsh-sandbox'
 import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local'
 import { bwrapProfileArgs } from '@deepseek-ai/dsh-util-bwrap'
+import { checkCredentialReads } from './credential-reads.ts'
 import { checkExtraWrites, checkRedirectedRoot } from './extra-roots.ts'
 
 /**
@@ -54,6 +55,9 @@ async function runConfined(sandbox: LocalSandboxProvider, command: string, polic
 describe.skipIf(!bwrapUsable)('sandbox-local: real bwrap confinement', () => {
   it('grants explicit directories while denying unrelated and read-only writes', async () => {
     await checkExtraWrites(await provider(), tempDir)
+  })
+  it('hides the harness credentials document while its directory stays readable', async () => {
+    await checkCredentialReads(await provider(), tempDir)
   })
   it('rejects a directory grant redirected by a confined command', async () => {
     await checkRedirectedRoot(await provider(), tempDir)

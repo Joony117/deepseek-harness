@@ -86,7 +86,7 @@ Exit 0 returns results and exit 1 is a successful empty search. On exit 2, regex
 
 Otherwise, exit 2 keeps the results found in readable paths and sets `incomplete` to the retained stderr excerpt. An empty excerpt gives `incomplete: ''` and the result still ends with the incomplete-result note. The tools can check only the retained tail of stderr, so truncation can hide earlier errors.
 
-A failed launch, a signal kill or malformed `--json` output also gives `SEARCH_FAILED`. Raw output over the cap gives `SEARCH_RAW_OUTPUT_OVERFLOW`. A cooperative timeout or caller cancellation gives `SEARCH_ABORTED`. A call targeting an execution host fails with `HOST_UNAVAILABLE` when no exec-host service is loaded, and with the service's `EXEC_HOST_*` code when the exec host cannot run the search. Model argument mistakes throw `ToolArgsError` with `INVALID_ARGS`.
+A failed launch, a signal kill or malformed `--json` output also gives `SEARCH_FAILED`. On Windows in local-only mode, disallowed UNC shares and NT device paths are refused with `SEARCH_FAILED` before spawning ripgrep. Raw output over the cap gives `SEARCH_RAW_OUTPUT_OVERFLOW`. A cooperative timeout or caller cancellation gives `SEARCH_ABORTED`. A call targeting an execution host fails with `HOST_UNAVAILABLE` when no exec-host service is loaded, and with the service's `EXEC_HOST_*` code when the exec host cannot run the search. Model argument mistakes throw `ToolArgsError` with `INVALID_ARGS`.
 
 -----
 
@@ -236,6 +236,7 @@ Append-only; newly visible content follows the reusable request prefix and does 
 These limits define when the search tools are a poor fit or need special operational care. They are current package constraints, not a general search comparison or a task backlog.
 
 - **Search and file access have no shared-workspace proof** — returned paths are follow-up-readable only when the workdir and filesystem root denote the same workspace; the package performs no runtime cross-service validation.
+- **Local symlinks are outside the pre-spawn Windows path check** — the local-only guard checks the supplied `path` and resolved `workdir` before starting ripgrep, so a local symlink or junction inside the workspace pointing at a remote Windows share is not resolved in advance.
 - **The packaged binary is fixed at dependency version** — Node deployments use the version selected by `@vscode/ripgrep`; Python single-file runtimes copy that target-native version into the required `-rg` sidecar. An unsupported platform or a corrupted installation fails with `SEARCH_FAILED`, while the Python runtime package rejects a missing sidecar before launch. Virtual filesystems need a co-located workspace or another search consumer.
 - **Directory wildcards retain workspace traversal** — patterns such as `src/**/*.ts` do not narrow the traversal root automatically; supply an explicit `path` to constrain them.
 - **The schemas expose one bounded page** — offset pagination, case-mode switches, alternate output modes, and provider-backed discovery remain outside this package; capped complete output requires a spill backend.

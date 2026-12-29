@@ -31,6 +31,7 @@ import type {
 } from '@deepseek-ai/dsh-credentials'
 import type { LaunchEnvironmentEntry } from '@deepseek-ai/dsh-launch-environment'
 import { invalidCredentialsDocument, type CredentialsDocumentError } from './document-recovery.ts'
+import { assertPrivateWin32, writePrivateWin32 } from './windows-acl.ts'
 
 /** Basename of the credentials document inside the harness home. */
 export const CREDENTIALS_FILENAME = '.credentials.yaml'
@@ -79,11 +80,11 @@ const GROUP_OTHER_BITS = 0o077
 const DOCUMENT_LOCK_WAIT_MS = 30_000
 
 /**
- * Check POSIX permissions before reading credentials, including files created outside this provider.
- * Windows ACLs cannot be checked through mode bits.
+ * Check permissions before reading credentials, including files created outside this provider: POSIX
+ * mode bits, or the Windows access list.
  * @see [Who can read the file](../README.md#who-can-read-the-file)
  * @param filename - absolute path of the document.
- * @throws when the path hierarchy is invalid or the file exists with group or other permission bits set.
+ * @throws when the path hierarchy is invalid, or the file exists and other users can access it.
  */
 async function assertOwnerOnly(filename: string): Promise<void> {
   let mode: number
@@ -95,7 +96,7 @@ async function assertOwnerOnly(filename: string): Promise<void> {
     return
   }
   /* v8 ignore next -- POSIX coverage cannot take the Windows peer; native Windows coverage does. */
-  if (process.platform === 'win32') return
+  if (process.platform === 'win32') return assertPrivateWin32(filename)
   /* v8 ignore start -- Windows has no POSIX mode enforcement; POSIX behavior tests enforce this peer. */
   const offending = mode & GROUP_OTHER_BITS
   if (offending === 0) return
@@ -104,6 +105,14 @@ async function assertOwnerOnly(filename: string): Promise<void> {
     + ` run "chmod 600 ${filename}" before starting again`,
   )
   /* v8 ignore stop */
+}
+
+/** Atomically replace the document so that only its owner can read it, whatever its directory allows. */
+async function writeDocument(filename: string, text: string): Promise<void> {
+  /* v8 ignore next -- POSIX coverage cannot take the Windows peer; native Windows coverage does. */
+  if (process.platform === 'win32') return writePrivateWin32(filename, text)
+  /* v8 ignore next -- Windows ignores mode bits; POSIX behavior tests enforce this peer. */
+  await writeFileAtomic(filename, text, { mode: 0o600, dirMode: 0o700 })
 }
 
 /** Whether a filesystem error means absence; every non-ENOENT failure must surface. */
@@ -814,8 +823,7 @@ export class LocalCredentialProvider extends CredentialProvider {
         if (next.kind === 'grant') assertJsonValue(`record "${key}" payload`, next.payload, new Set())
         else assertStorableApiKey(key, next)
         const nextText = renderRecord(this.text, key, next)
-        // 0600: a document holding secrets is never world-readable.
-        await writeFileAtomic(this.spec.filename, nextText, { mode: 0o600, dirMode: 0o700 })
+        await writeDocument(this.spec.filename, nextText)
         this.text = nextText
         this.records.set(key, next)
         // After the commit, on the same terms as a reference write.
@@ -836,7 +844,7 @@ export class LocalCredentialProvider extends CredentialProvider {
         await this.reconcileFromDisk()
         if (!this.records.has(key)) return
         const nextText = renderRecord(this.text, key, undefined)
-        await writeFileAtomic(this.spec.filename, nextText, { mode: 0o600, dirMode: 0o700 })
+        await writeDocument(this.spec.filename, nextText)
         this.text = nextText
         this.records.delete(key)
         this.notifyRecordUpdated(key)
@@ -878,8 +886,7 @@ export class LocalCredentialProvider extends CredentialProvider {
         const existing = this.values.get(ref)
         if (value === undefined && existing === undefined) return
         const nextText = renderRef(this.text, ref, value)
-        // 0600: a document holding secrets is never world-readable.
-        await writeFileAtomic(this.spec.filename, nextText, { mode: 0o600, dirMode: 0o700 })
+        await writeDocument(this.spec.filename, nextText)
         this.text = nextText
         if (value === undefined) this.values.delete(ref)
         else this.values.set(ref, value)
@@ -935,8 +942,7 @@ export class LocalCredentialProvider extends CredentialProvider {
          through a whole boot (migration.spec drives it best-effort); the
          decision itself is the recognizer's covered versioned-document decline. */
       if (migrated === undefined) return current
-      // 0600: a document holding secrets is never world-readable.
-      await writeFileAtomic(this.spec.filename, migrated, { mode: 0o600, dirMode: 0o700 })
+      await writeDocument(this.spec.filename, migrated)
       this.ctx.logger.info(
         'credentials-local: migrated %s to the version %d layout; values are unchanged',
         this.spec.filename,
@@ -971,7 +977,7 @@ export class LocalCredentialProvider extends CredentialProvider {
    */
   private async reconcileFromDisk(): Promise<void> {
     // Re-checked on every reload and before every write: an external editor or
-    // a restored backup can loosen the mode after boot.
+    // a restored backup can loosen the permissions after boot.
     await assertOwnerOnly(this.spec.filename)
     let text: string | undefined
     try {

@@ -42,6 +42,19 @@ function sameIdentity(left: BigIntStats, right: BigIntStats): boolean {
   return left.dev === right.dev && left.ino === right.ino
 }
 
+/** Walk the path and its ancestors once, comparing each with every root. */
+async function hasIdentityUnder(path: string, roots: readonly BigIntStats[]): Promise<boolean> {
+  if (roots.length === 0) return false
+  let ancestor = path
+  while (true) {
+    const info = await statIfPresent(ancestor)
+    if (info && roots.some(root => sameIdentity(info, root))) return true
+    const parent = dirname(ancestor)
+    if (parent === ancestor) return false
+    ancestor = parent
+  }
+}
+
 /**
  * Determine whether a canonical target is a writable root or lies beneath it.
  * The lexical fast path handles normal canonical spellings. When spellings
@@ -63,14 +76,21 @@ export async function isPathUnder(
   if (isLexicallyUnder(path, root, caseSensitive)) return true
 
   const rootInfo = await statIfPresent(root)
-  if (!rootInfo) return false
+  return rootInfo !== undefined && hasIdentityUnder(path, [rootInfo])
+}
 
-  let ancestor = path
-  while (true) {
-    const ancestorInfo = await statIfPresent(ancestor)
-    if (ancestorInfo && sameIdentity(ancestorInfo, rootInfo)) return true
-    const parent = dirname(ancestor)
-    if (parent === ancestor) return false
-    ancestor = parent
-  }
+/**
+ * Determine whether a path is one of several roots or lies beneath one, by spelling and filesystem
+ * identity as {@link isPathUnder} does. A root that cannot be inspected matches by spelling alone, so one
+ * looping link or unreadable directory among the roots does not fail every check.
+ * @param path - absolute path, which may end in a missing suffix.
+ * @param roots - canonical roots; a missing one is allowed.
+ * @returns whether the path is any of the roots or a descendant of one.
+ * @throws FsError when an ancestor of the path cannot be inspected, coded by the Node errno.
+ */
+export async function isPathUnderAny(path: string, roots: readonly string[]): Promise<boolean> {
+  const caseSensitive = process.platform !== 'win32'
+  if (roots.some(root => isLexicallyUnder(path, root, caseSensitive))) return true
+  const infos = await Promise.all(roots.map(root => stat(root, { bigint: true }).catch(() => undefined)))
+  return hasIdentityUnder(path, infos.filter(info => info !== undefined))
 }

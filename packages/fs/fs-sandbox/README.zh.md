@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-fs-sandbox` 按各会话的沙箱模式限制模型对文件的写入、编辑、打补丁、删除与移动，同时保留本地文件系统的读取行为。`read-only` 拒绝所有变更；`workspace-write` 只允许目标位于会话工作区或平台临时根目录内；`danger-full-access` 不限制变更。当会话需要将文件变更限制在工作区内时，使用它代替 `fs-local`，并加载 `ctx.sandboxPolicy`。被拒绝的操作返回 `FS_SANDBOX_DENIED`，文件系统工具会显示当前模式和同轮次升级提示。
+`dsh-fs-sandbox` 按各会话的沙箱模式限制模型对文件的写入、编辑、打补丁、删除与移动。它保护 Harness 的 `.credentials.yaml` 和 `~/.ssh` 等凭据文件。在 Windows 上，启用仅本地模式后，无论采用哪种沙箱模式，后端都会在访问文件系统前检查 UNC 主机。当会话需要将文件变更限制在工作区内时，使用它代替 `fs-local`，并加载 `ctx.sandboxPolicy`。被拒绝的操作返回 `FS_SANDBOX_DENIED`，文件系统工具会显示当前模式和同轮次升级提示。
 
 ## 目录
 
@@ -27,7 +27,7 @@ kind: "package-reference"
 
 围栏覆盖 `writeText`、`writeBytes`、`editText`、`patchText`、`deleteFile` 和 `moveFile`。移动在任何效果发生前检查源与目标，因此任一路径被拒都会使两端文件保持不变。
 
-当模型的文件写入与编辑必须受会话沙箱模式约束、而读取保持不受约束时，挂载此后端以替代 `fs-local`。围栏按调用生效：工具层把调用会话的模式与工作区根目录解析为与 bash runner 收到的相同策略，因此文件系统与 shell 两个能力族绝不会约束到不同根目录。
+当模型的文件写入与编辑必须受会话沙箱模式约束、且其文件工具不得读取凭据文件时，挂载此后端以替代 `fs-local`。写入围栏按调用生效：工具层把调用会话的模式与工作区根目录解析为与 bash runner 收到的相同策略，因此文件系统与 shell 两个能力族绝不会约束到不同根目录。
 
 ### 最小组合
 
@@ -45,11 +45,24 @@ kind: "package-reference"
 
 ### 围栏行为
 
-有效模式来自调用会话的覆盖值或升级授权，两者都未生效时才回退到部署默认值。`read-only` 以结构化 `FS_SANDBOX_DENIED` 拒绝所有变更。`workspace-write` 只允许目标规范化后位于工作区根目录、显式额外可写根目录或平台临时区域（`/tmp`、`os.tmpdir()`）之下的变更——与 Seatbelt profile 授权的可写集合相同。`danger-full-access` 不加围栏直接委托。
+有效模式来自调用会话的覆盖值或升级授权，两者都未生效时才回退到部署默认值。`read-only` 以结构化 `FS_SANDBOX_DENIED` 拒绝所有变更。`workspace-write` 只允许目标规范化后位于工作区根目录、显式额外可写根目录或平台临时区域（`/tmp`、`os.tmpdir()`）之下的变更——与 Seatbelt profile 授权的可写集合相同。`danger-full-access` 解除工作区限制，默认仍保护 Harness 自身的凭据文件。
+
+在 Windows 上，仅本地模式会在首次查询文件系统前检查 UNC 主机与 NT 设备路径，涵盖元数据查询、监听以及移动操作的源路径和目标路径。即使在 `danger-full-access` 下，`\\host\share`、`//host/share`、`\\?\UNC\host\share` 以及 `\\.\` / `\\?\` 设备命名空间也要接受检查。在 `\\.\` 与 `\\?\` 下，仅放行直接盘符、`Volume{GUID}` 根目录、`nul`、本机命名管道以及目标主机获准的 `UNC` 共享；包含 `..` 路径段或 `GLOBALROOT`、`Global` 等别名的路径均会被拒绝。回环主机、`wsl.localhost`、`wsl$` 以及匹配 `DSH_EGRESS_ALLOW_HOSTS` 中未指定端口条目的主机可通过 UNC 主机检查。UNC 路径不提供端口。被阻止的路径会在 Windows 查询共享目录前抛出 `FS_SANDBOX_DENIED`。设置 `DSH_LOCAL_ONLY=0` 可关闭该检查。获准的路径仍需通过常规凭据和工作区检查。
+
+### 凭据文件
+
+读取、列出或更改凭据文件会以 `FS_SANDBOX_DENIED` 失败：
+
+| 文件 | `read-only` 与 `workspace-write` | `danger-full-access` |
+|---|---|---|
+| `$DSH_HOME` 与 `~/.dsh` 中的 `.env`、`.credentials.yaml` 及其备份，以及其下级目录中的任何 `.credentials.yaml` | 拒绝 | 拒绝，除非 Harness 进程的环境中有 `DSH_ALLOW_CREDENTIAL_FILE_READ=1` |
+| OS 用户主目录中的 `.ssh`、`.aws`、`.gnupg`、`.git-credentials`、`.netrc`、`_netrc`、`.npmrc`、`.pypirc`、`.docker/config.json`、`.kube/config` | 拒绝 | 允许 |
+
+经由符号链接、junction、硬链接、Windows 短文件名或不同大小写指向这些文件时，同样会被拒绝。更改也被拒绝，因为编辑会返回先前的内容，移动会复制内容。元数据与监听不返回内容，因此仍可使用。`DSH_ALLOW_CREDENTIAL_FILE_READ` 在两个受限模式下不起作用。
 
 ### 可观察的成功与失败
 
-读取、列出、元数据操作与只读监听均与 `fs-local` 完全一致；变更围栏不限制观察。被拒绝的变更返回携带有效模式的 `FS_SANDBOX_DENIED` 错误；经工具，模型会看到 `[sandbox: file access denied under <mode> mode]` 及唯一一次获批更宽权限的重试提示，与 bash 的拒绝完全相同。获得批准升级的会话可以在该次调用中以严格更宽的模式重试同一操作。
+对于获准的主机，元数据操作、监听和普通文件读取与 `fs-local` 一致。文件系统工具会将沙箱拒绝显示为 `[sandbox: file access denied under <mode> mode]`，并附上重试提示。单次调用的权限升级可以放宽沙箱模式，但不能授予对被阻止的 UNC 主机的网络访问权限。
 
 -----
 
@@ -63,18 +76,24 @@ kind: "package-reference"
 
 ### 设计理念
 
-围栏是在可信代码中检查模型控制路径的策略，而非内核边界。操作属于 seam 自身（open、rename），只有目标路径不可信，因此「规范化后检查包含关系」就是该接口的完整答案。不可信代码的内核级隔离仍由 `ctx.shell` 负责。
+路径解析本身就可能联系服务器，因此后端先检查 Windows 共享主机名，再解析路径。后端还会在继续使用解析结果前检查目标。本地链接或映射驱动器可能使首次路径检查无法识别网络目标。不可信代码的隔离仍由 `ctx.shell` 负责。
 
 ### 源码地图
 
 | 文件 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | `SandboxedFileSystem`：`writeText`/`writeBytes`/`editText`/`patchText`/`deleteFile`/`moveFile` 上的模式围栏、`sandboxMode` 事实 |
+| [`src/index.ts`](src/index.ts) | `SandboxedFileSystem`：`writeText`/`writeBytes`/`editText`/`patchText`/`deleteFile`/`moveFile` 上的模式围栏，这些操作以及读取与列出上的凭据拒绝，`sandboxMode` 事实 |
+| [`src/unc.ts`](src/unc.ts) | 使用[共享目标策略](../../util/http-proxy/README.zh.md)检查 Windows 路径和工作目录 |
 | [`src/containment.ts`](src/containment.ts) | 祖先包含检查，带词法快速路径与基于身份的兜底 |
+| [`src/credentials.ts`](src/credentials.ts) | 判断路径是否指向凭据文件；列表归 [`dsh-util-bwrap`](../../util/bwrap/README.zh.md) 所有，与进程沙箱共用 |
 
 ### 变更如何被围栏
 
-每次变更先解析按调用策略（`danger-full-access` 原样返回调用方目标；`read-only` 抛出 `FS_SANDBOX_DENIED`），`workspace-write` 则立即重新规范化目标，并要求它位于由唯一的 `writableRoots` 函数派生的某个可写根之下——与 Seatbelt profile 授权的集合相同，因此 fs 围栏与 bash runner 不会漂移。被变更的正是这个新目标，因此工具解析后被替换的符号链接祖先也会被发现。
+每次变更先解析按调用策略（`read-only` 抛出 `FS_SANDBOX_DENIED`），立即重新规范化目标，并拒绝凭据文件。`workspace-write` 随后要求目标位于由唯一的 `writableRoots` 函数派生的某个可写根之下——与 Seatbelt profile 授权的集合相同，因此 fs 围栏与 bash runner 不会漂移。被变更的正是这个新目标，因此工具解析后被替换的符号链接祖先也会被发现。
+
+### 读取如何被围栏
+
+每次读取内容或列出目录时，都会重新规范化目标，并把请求的路径与规范路径都同凭据位置比较，既比较拼写，也比较文件系统身份。实际读取的正是通过检查的规范目标。这些位置在每次调用时重新推导，因此新的备份或变更后的 `DSH_HOME` 会立即生效。无法检查的位置只按拼写匹配。
 
 ### 威胁模型
 
@@ -124,6 +143,9 @@ kind: "package-reference"
 
 - **策略围栏，而非内核边界**：该检查是可信代码处理模型控制的路径，因此解析到系统调用之间残留的 TOCTOU 会被原位重新规范化缩小，但不会消除；对抗性宿主进程不在范围内。不可信代码的内核级隔离仍属于 `ctx.shell`。
 - **围栏与 runner 的一致性由单一所有方派生**：可写集合来自 `writableRoots`，该函数与 Seatbelt profile 共享；在其他位置定义可写集合的 runner profile 会发生漂移。
+- **读取使用部署默认模式**：读取不携带按调用策略。默认值为 `danger-full-access` 时，被收窄的会话仍可读取 OS 用户主目录中的凭据文件；获批的升级也不会开放这些文件。
+- **搜索工具绕过本机凭据围栏**：[`dsh-tool-fs-search`](../tool-fs-search/README.zh.md) 的 `grep` 与 `glob` 直接启动 ripgrep，因此仍可返回本机凭据文件的内容与名称；在 Windows 上，两者会在启动 ripgrep 前执行相同的仅本地 UNC 共享与 NT 设备路径检查。
+- **只识别列出的位置**：存放在别处的凭据、副本，以及以其他名称指向 Harness 主目录下级文档的硬链接，仍然可读。
 - **要求 `ctx.sandboxPolicy`**：工具使用它解析每个会话策略，后端用它处理无 agent（智能体）调用的回退；未组合该服务时，后端不会实施约束。
 
 <a id="dev-note"></a>

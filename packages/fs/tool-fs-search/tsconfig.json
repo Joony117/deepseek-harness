@@ -48,6 +48,9 @@
       "path": "../../util/ripgrep"
     },
     {
+      "path": "../../util/http-proxy"
+    },
+    {
       "path": "../../experimental/exec-host"
     }
   ]

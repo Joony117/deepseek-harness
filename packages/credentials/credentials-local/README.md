@@ -112,7 +112,12 @@ A key's value can be any text, multi-line values included — no quoting tricks 
 
 ### Who can read the file
 
-Only your OS user can read the file: the product creates it with owner-only permissions, and on POSIX it refuses to load a file that any other user can read — the error tells you to run `chmod 600`. Windows has no mode to inspect, so the check is skipped there rather than faked. The agent is not another user: its tool processes run as you, so they can read the file like any other file you own. The product never hands the agent the file's path and never loads the file into the environment, so reaching a value takes a deliberate read of a path the agent was not given. That is discretion, not a boundary: a deployment that must keep provider keys away from its own agent cannot get there with file permissions.
+Only your OS user can read the file: the product creates it with owner-only permissions and refuses to load a file that other users can read.
+
+- **POSIX** — the file has mode `0600`. When any other user can read it, the error tells you to run `chmod 600`.
+- **Windows** — each save grants access to you, SYSTEM, and Administrators only, whatever the directory grants. When Everyone, Authenticated Users, or `BUILTIN\Users` has any access, loading fails with `CREDENTIALS_NOT_PRIVATE`, and the error contains the `icacls` command that removes it. A file saved by an earlier version in a directory open to all users needs that command once.
+
+The agent is not another user: its tool processes run as you, so file permissions do not stop them. The [filesystem tools](../../fs/fs-sandbox/README.md#use-this-package) refuse the file, and the bwrap and Seatbelt [command sandboxes](../../sandbox/sandbox-local/README.md#use-this-package) hide it; commands under the Landlock and Windows sandboxes, and unconfined commands, can still read it. The product never hands the agent the file's path and never loads the file into the environment, so reaching a value takes a deliberate read of a path the agent was not given. Together these make a read harder; they are not a boundary: a deployment that must keep provider keys away from its own agent cannot get there with file permissions.
 
 ### What can go wrong
 
@@ -144,6 +149,7 @@ This section explains the design decisions behind the provider and points at the
 |---|---|
 | [`src/index.ts`](src/index.ts) | Provider: layer resolution, strict document parse, reference and record write paths under the writer lock, watcher lifecycle, permissions check |
 | [`src/document-recovery.ts`](src/document-recovery.ts) | Rejection error and its cross-process form, and the rename that moves a rejected document aside; imports neither Cordis nor the provider |
+| [`src/windows-acl.ts`](src/windows-acl.ts) | Windows access check before each read, and the atomic write that never exposes content to other users |
 
 ### Resolution and write paths
 
@@ -203,7 +209,8 @@ No direct invalidation; stored values never enter a request prefix.
 These limits define when the provider is a poor fit or needs special operational care. They are current package constraints, not a task backlog.
 
 - **Same-reference concurrent writes are last-write-wins** — the writer lock and the read-modify-write keep concurrent writers from dropping each other's entries, but two writers editing one reference still resolve to the later write; there is no revision check.
-- **A same-UID process can read the document** — the file-effect sandbox modes do not deny reads, and an OS-keychain provider is deferred.
+- **A same-UID process can read the document** — values are stored as plain text. Only the filesystem tools and the bwrap and Seatbelt runners deny the read; encryption at rest, such as Windows DPAPI or an OS-keychain provider, is deferred.
+- **The Windows check covers broad groups only** — access granted to one other named account or group passes the check; the next save removes it. A volume without access lists, such as exFAT, cannot hold the document.
 - **Environment changes are invisible** — the snapshot is frozen at launch, so a variable exported after startup reaches neither resolution nor `describe`; changing an environment-sourced credential takes a restart.
 - **Atomic, not crash-durable** — inherited from `dsh-atomic-write`; the store re-reads on boot.
 
