@@ -9,7 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Best-effort active Loader-backed plugin package inventory for official DeepSeek LLM API requests. This function plugin injects the Loader, live Agent registry, and `ctx.deepseekLlmApiExtensions`, then owns the `dsh_plugin_packages` field. Enable it when the official API needs the active package list for request diagnostics.
+> **Permanently disabled in this fork.** This package is an offline no-op shell that never enumerates installed plugins or attaches `dsh_plugin_packages` to any request under any configuration or environment variable.
+
+Upstream design: best-effort active Loader-backed plugin package inventory for official DeepSeek LLM API requests. This function plugin injects the Loader, live Agent registry, and `ctx.deepseekLlmApiExtensions`, then owns the `dsh_plugin_packages` field. Enable it when the official API needs the active package list for request diagnostics.
 
 ## Table of Contents
 

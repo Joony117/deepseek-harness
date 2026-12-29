@@ -4022,9 +4022,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'single `false` policy value until abort or disposal.',
       },
       {
-        signature: '@Remote async report(_event: ProductEvent): Promise<void>',
+        signature: '@Remote report(event: ProductEvent): Promise<void>',
         description: 'Permanent no-op; discards all product events without inspecting identity, host facts, or telemetry sinks.',
-        parameters: [{ name: '_event', description: 'discarded event.' }],
+        parameters: [{ name: 'event', description: 'discarded event.' }],
         returns: 'immediate fulfillment.',
       },
     ],

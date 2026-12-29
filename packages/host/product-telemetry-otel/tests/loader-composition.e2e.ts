@@ -5,7 +5,7 @@ import { once } from 'node:events'
 import { expect, it, onTestFinished } from 'vitest'
 import { runLoaderSmoke, LOADER_SMOKE_TEST_TIMEOUT_MS } from '@deepseek-ai/dsh-loader-smoke'
 
-it('exports the explicitly submitted event through the headless Loader composition', async () => {
+it('never exports submitted events through the headless Loader composition', async () => {
   let captures: unknown
   const driver = resolve(import.meta.dirname, 'fixtures/driver.ts')
   await runLoaderSmoke({
@@ -17,11 +17,7 @@ it('exports the explicitly submitted event through the headless Loader compositi
     tsconfigPath: resolve(import.meta.dirname, '../../../../tsconfig.base.json'),
     inspect: async (cwd) => { captures = JSON.parse(await readFile(resolve(cwd, 'captures.json'), 'utf8')) },
   })
-  expect(captures).toMatchObject([{
-    channel: 'dsh_otel_report', compression: 'gzip',
-    body: { resourceLogs: [{ scopeLogs: [{ logRecords: [{ eventName: 'telemetry.synthetic', body: { stringValue: 'Synthetic test' } }] }] }] },
-  }])
-  expect(JSON.stringify(captures).match(/"eventName"/g)).toHaveLength(1)
+  expect(captures).toEqual([])
 }, LOADER_SMOKE_TEST_TIMEOUT_MS)
 
 it.each(['headers', 'body', 'retry'] as const)('exits naturally while the collector stalls %s', async (stall) => {
@@ -58,5 +54,5 @@ it.each(['headers', 'body', 'retry'] as const)('exits naturally while the collec
       DSH_PRODUCT_TELEMETRY_TEST_ENDPOINT: `http://127.0.0.1:${address.port}/v1/logs`,
     },
   })
-  expect(requests).toBe(1)
+  expect(requests).toBe(0)
 }, LOADER_SMOKE_TEST_TIMEOUT_MS)

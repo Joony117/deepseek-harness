@@ -115,7 +115,8 @@ export class SessionLogDeepSeekService extends Service {
    * @returns effect disposer bound to the owning context.
    */
   registerExclusion(_exclude: SessionLogUploadExclusion): () => Promise<void> {
-    return this.ctx.effect(() => () => {}, 'sessionLogDeepSeek.registerExclusion()')
+    const dispose = this.ctx.effect(() => () => {}, 'sessionLogDeepSeek.registerExclusion()')
+    return async () => { await dispose() }
   }
 }
 

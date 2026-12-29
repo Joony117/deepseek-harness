@@ -50,7 +50,12 @@ export class RemoteConfig extends Service {
    * @returns A no-op disposer.
    */
   subscribe(listener: (snapshot: RemoteConfigSnapshot) => void | Promise<void>): () => void {
-    void Promise.resolve(listener(OFFLINE_SNAPSHOT)).catch(() => undefined)
+    try {
+      void Promise.resolve(listener(OFFLINE_SNAPSHOT)).catch(() => undefined)
+    } catch (error) {
+      // Contain synchronous subscriber failures so callers always receive a disposer.
+      void error
+    }
     return () => {}
   }
 }

@@ -238,3 +238,36 @@ it('splits batches when the environment snapshot changes without losing the wate
   ])
   expect(warnings).toEqual([`session telemetry ignored batch event 1 for session "${String(SESSION_A)}"; it is already covered`])
 })
+
+it('preserves optional batch metadata fields and ignores empty flushes', () => {
+  const { batcher, batches } = harness()
+  batcher.push(item(SESSION_A, 0, {
+    cwd: '/workspace',
+    parentSessionId: SESSION_B,
+    seedLength: 2,
+    createdAt: 1_700_000_000_000,
+    origin: 'subagent',
+    delegationDepth: 1,
+    agentPreset: 'default',
+    modelName: 'local-model',
+    thinkingEffort: 'low',
+    environment: { os_name: 'linux', app_arch: 'x64' },
+  }))
+  batcher.flushSession(SESSION_A)
+  batcher.flushSession(SESSION_A)
+  batcher.shutdown()
+  expect(batches).toHaveLength(1)
+  expect(batches[0]).toMatchObject({
+    sessionId: SESSION_A,
+    cwd: '/workspace',
+    parentSessionId: SESSION_B,
+    seedLength: 2,
+    createdAt: 1_700_000_000_000,
+    origin: 'subagent',
+    delegationDepth: 1,
+    agentPreset: 'default',
+    modelName: 'local-model',
+    thinkingEffort: 'low',
+    environment: { os_name: 'linux', app_arch: 'x64' },
+  })
+})

@@ -9,7 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Desktop and Web report interactions and Session compaction by default, regardless of DeepSeek sign-in. Both include available Host identity and environment fields. Desktop also generates native events.
+> **Permanently disabled in this fork.** Both Host and client entrypoints are offline no-op shells: `enabled()` always returns `false`, `watchPolicy()` yields only `false`, and `report()` discards all events without reading identity, host facts, or emitting telemetry under any configuration.
+
+Upstream design: Desktop and Web report interactions and Session compaction, regardless of DeepSeek sign-in. Both include available Host identity and environment fields. Desktop also generates native events.
 
 ## Table of Contents
 

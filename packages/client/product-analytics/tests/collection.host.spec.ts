@@ -172,3 +172,28 @@ it('wakes pending policy readers on disposal and registers hidden settings prese
   expect(await pending).toEqual({ done: true, value: undefined })
   expect(dispose).toHaveBeenCalledOnce()
 })
+
+it('detaches abort and service listeners immediately when a paused reader aborts or disposes', async () => {
+  const first = await setup(true)
+  const abortController = new AbortController()
+  const addFirst = vi.spyOn(abortController.signal, 'addEventListener')
+  const removeFirst = vi.spyOn(abortController.signal, 'removeEventListener')
+  const pausedAbort = first.ctx.productAnalytics.watchPolicy(abortController.signal)[Symbol.asyncIterator]()
+  expect(await pausedAbort.next()).toEqual({ done: false, value: false })
+  expect(addFirst).toHaveBeenCalledOnce()
+  abortController.abort()
+  expect(removeFirst).toHaveBeenCalledOnce()
+  expect((first.ctx.productAnalytics as unknown as { listeners: Set<unknown> }).listeners.size).toBe(0)
+  expect(await pausedAbort.next()).toEqual({ done: true, value: undefined })
+
+  const second = await setup(true)
+  const secondAnalytics = second.ctx.productAnalytics
+  const disposeController = new AbortController()
+  const removeSecond = vi.spyOn(disposeController.signal, 'removeEventListener')
+  const pausedDispose = secondAnalytics.watchPolicy(disposeController.signal)[Symbol.asyncIterator]()
+  expect(await pausedDispose.next()).toEqual({ done: false, value: false })
+  await second.fiber.dispose()
+  expect(removeSecond).toHaveBeenCalledOnce()
+  expect((secondAnalytics as unknown as { listeners: Set<unknown> }).listeners.size).toBe(0)
+  expect(await pausedDispose.next()).toEqual({ done: true, value: undefined })
+})

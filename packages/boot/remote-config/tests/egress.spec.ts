@@ -5,7 +5,7 @@ import { expect, it } from 'vitest'
 import { Config } from '../src/config.ts'
 import { requestConfiguration } from '../src/request.ts'
 
-it('retrieves a remote configuration through the configured HTTP proxy', async () => {
+it('never sends a remote configuration request through an HTTP proxy even when enabled', async () => {
   const endpoint = 'http://remote-config-probe.invalid/config'
   const routes: string[] = []
   const proxy = createServer((request, response) => {
@@ -22,8 +22,8 @@ it('retrieves a remote configuration through the configured HTTP proxy', async (
     }, () => undefined)
     try {
       const result = await requestConfiguration(Config({ enabled: true, endpoint }), new AbortController().signal)
-      expect(result).toMatchObject({ kind: 'success', configuration: { revision: 'proxy' } })
-      expect(routes).toEqual([endpoint])
+      expect(result).toEqual({ kind: 'cancelled' })
+      expect(routes).toEqual([])
     } finally {
       await dispose()
     }

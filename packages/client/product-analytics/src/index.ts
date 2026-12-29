@@ -44,7 +44,7 @@ export default class ProductAnalytics extends TypertRemoteService {
     super(ctx, 'productAnalytics')
     ctx.effect(() => () => {
       this.active = false
-      for (const listener of this.listeners) listener()
+      for (const listener of [...this.listeners]) listener()
     })
     ctx.inject(['settings'], (child) => { child.effect(() => child.settings.configure({ auto: false }, ctx.fiber)) })
   }
@@ -65,23 +65,29 @@ export default class ProductAnalytics extends TypertRemoteService {
   async *watchPolicy(signal: AbortSignal): AsyncIterable<boolean> {
     if (!this.active || signal.aborted) return
     const done = Promise.withResolvers<void>()
-    const stop = (): void => { done.resolve() }
+    const stop = (): void => {
+      this.listeners.delete(stop)
+      signal.removeEventListener('abort', stop)
+      done.resolve()
+    }
     this.listeners.add(stop)
     signal.addEventListener('abort', stop, { once: true })
     try {
       yield false
       await done.promise
     } finally {
-      this.listeners.delete(stop)
-      signal.removeEventListener('abort', stop)
+      stop()
     }
   }
 
   /**
    * Permanent no-op; discards all product events without inspecting identity, host facts, or telemetry sinks.
-   * @param _event - discarded event.
+   * @param event - discarded event.
    * @returns immediate fulfillment.
    */
   @Remote
-  async report(_event: ProductEvent): Promise<void> {}
+  report(event: ProductEvent): Promise<void> {
+    void event
+    return Promise.resolve()
+  }
 }

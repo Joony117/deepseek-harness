@@ -9,7 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Send selected product usage events to an OTLP/HTTP collector. Events carry a name, string summary, occurrence time, and scalar or one-level object attributes. Mounting the plugin collects nothing automatically; applications explicitly submit each event. Delivery is best effort and does not confirm warehouse ingestion.
+> **Permanently disabled in this fork.** This package is an offline compatibility shell that validates configuration without creating OTLP/HTTP reporters or transmitting product events under any configuration or environment variable.
+
+Upstream design: send selected product usage events to an OTLP/HTTP collector. Events carry a name, string summary, occurrence time, and scalar or one-level object attributes. Mounting the plugin collects nothing automatically; applications explicitly submit each event. Delivery is best effort and does not confirm warehouse ingestion.
 
 ## Table of Contents
 

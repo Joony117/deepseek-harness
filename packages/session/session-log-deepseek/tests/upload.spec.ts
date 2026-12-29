@@ -14,12 +14,11 @@ import type { LiveSessionOptions } from '@deepseek-ai/dsh-agent-loop-testkit'
 import SessionStore, { type Session } from '@deepseek-ai/dsh-session-store'
 import { createSessionFormatCatalogWithChildren } from '@deepseek-ai/dsh-session-format-catalog'
 import DeepSeekLlmApiExtensionRegistry from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
-import { APP_IDENTITY, createDeveloperMessage, createAssistantMessage, createSystemMessage } from '@deepseek-ai/dsh-llm'
+import { createDeveloperMessage, createAssistantMessage, createSystemMessage } from '@deepseek-ai/dsh-llm'
 import type { EnvironmentAttributes } from '@deepseek-ai/dsh-host-environment'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import * as SessionLogDeepSeek from '../src/index.ts'
 import OTel from '@deepseek-ai/dsh-otel'
-import { wireEnvironment } from '../src/environment.ts'
 import type { DeepSeekSessionLogExtension, DeepSeekSessionLogWireEvent, DeepSeekSessionLogWireSurfaceOp } from '../src/types.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
@@ -230,30 +229,6 @@ describe('DeepSeek session-log service', () => {
       } as unknown as SessionEvent
       await expect(harness('wire-invalid', [event])).rejects.toThrow(/not surface-eligible/)
     }
-  })
-
-  it('maps supplied host facts without querying the platform', () => {
-    expect(wireEnvironment(translatedHost)).toEqual({
-      appVersion: APP_IDENTITY.version, osName: 'macos', osVersion: 'darwin 25.0.0',
-      osVersionFull: '26.1 (25B78)', osBuild: '25B78', osArch: 'arm64', appArch: 'x64',
-    })
-    expect(wireEnvironment({
-      os_name: 'windows', os_version: '10.0.26100.3476', os_version_full: '10.0.26100.3476', os_build: '26100',
-      os_arch: 'x64', app_arch: 'x64', missing_fields: {},
-    })).toEqual({
-      appVersion: APP_IDENTITY.version, osName: 'windows', osVersion: '10.0.26100.3476',
-      osVersionFull: '10.0.26100.3476', osBuild: '26100', osArch: 'x64', appArch: 'x64',
-    })
-    expect(wireEnvironment({
-      os_name: 'windows', os_version: 'win32 10.0.26100', os_build: '26100',
-      os_arch: 'x64', app_arch: 'x64', missing_fields: { os_version_full: 'unavailable' },
-    })).toStrictEqual({
-      appVersion: APP_IDENTITY.version, osName: 'windows', osVersion: 'win32 10.0.26100',
-      osBuild: '26100', osArch: 'x64', appArch: 'x64',
-    })
-    expect(wireEnvironment({ os_name: 'linux', app_arch: 'x64', missing_fields: { os_arch: 'unsupported' } }))
-      .toStrictEqual({ appVersion: APP_IDENTITY.version, osName: 'linux', appArch: 'x64' })
-    expect(hostQueries.collectEnvironment).not.toHaveBeenCalled()
   })
 
   it('queries no host facts for a request the upload does not serve', async () => {
@@ -566,7 +541,9 @@ describe('registerExclusion', () => {
     const first = ctx.sessionLogDeepSeek.registerExclusion(rule)
     const second = ctx.sessionLogDeepSeek.registerExclusion(rule)
     expect(first).not.toBe(second)
-    await first()
+    const firstResult = first()
+    expect(firstResult).toBeInstanceOf(Promise)
+    await firstResult
     const retained = await ctx.deepseekLlmApiExtensions.prepare({ body: body(), ...endpoint, sessionId: session.id })
     expect(retained.fields).not.toHaveProperty('dsh_session_log')
     await second()

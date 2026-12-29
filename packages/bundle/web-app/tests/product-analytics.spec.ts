@@ -28,14 +28,13 @@ it.each([
 ] as const)('applies the product policy to %s with opt-out %s (mounted %s, runtime %s, mode %s)', async (
   profile, telemetryDisabledEnv, mounted, runtimeVersion, telemetryModeEnv,
 ) => {
-  const received = Promise.withResolvers<string>()
+  let requests = 0
   const server = createServer((req, res) => {
-    let body = ''
-    req.setEncoding('utf8')
-    req.on('data', (chunk: string) => { body += chunk })
+    requests++
+    req.resume()
     req.once('end', () => {
-      received.resolve(body)
       if (profile === 'web') res.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+      else res.writeHead(200).end()
     })
   })
   vi.stubEnv('OTEL_EXPORTER_OTLP_LOGS_COMPRESSION', 'none')
@@ -73,6 +72,7 @@ it.each([
   if (!mounted) {
     expect(ctx.get('productTelemetry')).toBeUndefined()
     expect(ctx.get('productAnalytics')).toBeUndefined()
+    expect(requests).toBe(0)
     return
   }
   expect(rows[0]!.config).toMatchObject({
@@ -84,49 +84,22 @@ it.each([
   const lifetime = new AbortController()
   onTestFinished(() => { lifetime.abort() })
   const policy = analytics.watchPolicy(lifetime.signal)[Symbol.asyncIterator]()
-  expect(await policy.next()).toEqual({ value: true, done: false })
+  expect(await policy.next()).toEqual({ value: false, done: false })
   const emit = vi.spyOn(ctx.productTelemetry, 'emit')
   for (const enabled of [false, true]) {
-    const changed = policy.next()
     await ctx.loader.root.update(entries.map(row => row.id === 'product-analytics'
       ? { ...row, config: { ...row.config as Record<string, unknown>, enabled } } : row))
     await ctx.loader.await()
-    expect(await changed).toEqual({ value: enabled, done: false })
+    expect(analytics.enabled()).toBe(false)
     expect(ctx.loader.resolve('product-analytics').fiber === analyticsFiber).toBe(true)
     expect(entry.fiber === telemetryFiber).toBe(true)
-    if (!enabled) {
-      await analytics.report({ eventName: 'sidebar_menu_click', timestamp: 123, attributes: { menu_name: 'new_session' } })
-      expect(emit).not.toHaveBeenCalled()
-      expect(identity).not.toHaveBeenCalled()
-    }
-  }
-  await analytics.report({ eventName: 'sidebar_menu_click', timestamp: 123, attributes: { menu_name: 'new_session' } })
-  expect(identity).toHaveBeenCalledOnce()
-  expect(emit).toHaveBeenCalledOnce()
-  const attributes = emit.mock.calls[0]?.[0].attributes
-  expect(attributes?.client_type).toBe(profile)
-  expect(attributes?.app_version).toBe(profile === 'web' ? 'runtime-version' : 'test-version')
-  expect(attributes).not.toHaveProperty('device_id')
-  expect(attributes).not.toHaveProperty('user_id')
-  expect(typeof attributes?.os_name).toBe('string')
-  expect(typeof attributes?.memory_total_bytes).toBe('number')
-  lifetime.abort()
-  await policy.return?.()
-  if (profile === 'web') {
-    await entry.fiber!.dispose()
-    const payload = await received.promise
-    expect(payload).toContain('deepseek-harness-web')
-    expect(payload).toContain('sidebar_menu_click')
-    const fields = JSON.parse(payload) as { resourceLogs: { scopeLogs: { logRecords: { attributes: object[] }[] }[] }[] }
-    expect(fields.resourceLogs[0]!.scopeLogs[0]!.logRecords[0]!.attributes).toEqual(expect.arrayContaining([
-      { key: 'menu_name', value: { stringValue: 'new_session' } },
-      { key: 'client_type', value: { stringValue: 'web' } },
-      { key: 'app_version', value: { stringValue: 'runtime-version' } },
-    ]))
-    return
+    await analytics.report({ eventName: 'sidebar_menu_click', timestamp: 123, attributes: { menu_name: 'new_session' } })
   }
   ctx.productTelemetry.emit({ eventName: 'desktop_upgrade_install_restart_click', body: 'upgrade', timestamp: Date.now() })
-  const disposal = entry.fiber!.dispose()
-  await received.promise
-  await disposal
+  expect(identity).not.toHaveBeenCalled()
+  expect(emit).toHaveBeenCalledOnce()
+  lifetime.abort()
+  await policy.return?.()
+  await entry.fiber!.dispose()
+  expect(requests).toBe(0)
 })

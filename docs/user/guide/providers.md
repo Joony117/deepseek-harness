@@ -58,7 +58,7 @@ An explicit task effort takes priority. If the selected model cannot use it, the
 
 Session titles, Timeline reports and translation with **Selected model** use the auxiliary model by default. This can send content, including conversation history for Timeline, to another provider and incur charges there. Auto review uses the primary model by default. Changing its model changes which model decides whether tools may run with Full access.
 
-**Session log uploads.** A title request can go to DeepSeek even when you chat with a local or third-party model. If **Settings → General → Data management → Upload session log when using the official model API** is on (the default), eligible DeepSeek requests with a live session ID can include pending session events and environment details in addition to the task input. This applies to titles, Timeline reports and Auto review. Model translation sends no session ID. Turning off the switch stops the extra log upload. Each task still sends its own input to its selected provider.
+**Session log uploads.** Session log uploads (`dsh_session_log`), subagent header piggybacking, and host-fact environment probes are permanently disabled in this fork. The **Settings → General → Data management → Upload session log when using the official model API** switch is retained only as a local preference and never attaches session events to model requests. Auxiliary tasks still send only their own task input to their selected provider when external routing is explicitly permitted.
 
 ## Advanced configuration
 

@@ -52,10 +52,10 @@ Permanently disabled product analytics service shell; never reads identity, host
 
 /**
  * Permanent no-op; discards all product events without inspecting identity, host facts, or telemetry sinks.
- * @param _event - discarded event.
+ * @param event - discarded event.
  * @returns immediate fulfillment.
  */
-@Remote async report(_event: ProductEvent): Promise<void>
+@Remote report(event: ProductEvent): Promise<void>
 ```
 
 Source: [`packages/client/product-analytics/src/index.ts`](../../packages/client/product-analytics/src/index.ts)

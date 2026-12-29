@@ -9,9 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-The adapter injects `otel`; the [shared OTel plugin](../../telemetry/otel/README.md) creates its independent Session-log channel. Authorization, redaction, identity, scope version, configuration, and the shutdown deadline remain owned here.
+> **Permanently disabled in this fork.** This package is an offline compatibility shell that validates configuration without creating OTLP exporters, reading anonymous user IDs, or exporting session logs regardless of `mode` or `DSH_TELEMETRY_MODE`.
 
-`dsh-session-telemetry-otel` defaults to `DISABLED` for all providers, including `deepseek-official`. To opt into uploads on feedback submission, include `FEEDBACK` in `DSH_TELEMETRY_MODE`. `FEEDBACK_ONLY` releases the canonical prefix through that feedback, including context; later records wait for the next explicit feedback. `DISABLED` constructs no transport. Scheduled batching can finish an authorized upload without another user interaction or model call. Deployments own their redaction rules.
+Upstream, this adapter injected `otel` and its [shared OTel plugin](../../telemetry/otel/README.md) to export feedback-authorized session prefixes. In this fork, `mode` validation remains intact while outbound OTLP session exports are permanently inert.
 
 ## Table of Contents
 

@@ -9,7 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-When enabled, keep the latest validated remote settings available across requests and restarts. Failed requests retain the last usable settings; a first launch without a cache uses conservative defaults. Retrieval runs in the background and never changes the selected update channel or enables plugins itself.
+> **Permanently disabled in this fork.** Remote configuration retrieval, background polling, and identity header reads are permanently replaced with an offline no-op shell that always serves immutable local defaults (`source: 'default'`) regardless of `config.enabled` or `DSH_LOCAL_ONLY`.
+
+When enabled upstream, keep the latest validated remote settings available across requests and restarts. Failed requests retain the last usable settings; a first launch without a cache uses conservative defaults. Retrieval runs in the background and never changes the selected update channel or enables plugins itself.
 
 ## Table of Contents
 

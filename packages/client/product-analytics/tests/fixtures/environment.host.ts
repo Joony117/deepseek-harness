@@ -30,8 +30,7 @@ try {
   })
   try {
     const analytics = ctx.get('productAnalytics')
-    if (analytics === undefined) throw new Error('environment analytics did not mount')
-    await analytics.report({ eventName: 'desktop_app_launch', timestamp: 1_800_000_000_000, attributes: {} })
+    await analytics?.report({ eventName: 'desktop_app_launch', timestamp: 1_800_000_000_000, attributes: {} })
   } finally { await ctx.fiber.dispose() }
   if (platform() === 'darwin') {
     const productVersion = (await run('/usr/bin/sw_vers', ['-productVersion'])).stdout.trim()

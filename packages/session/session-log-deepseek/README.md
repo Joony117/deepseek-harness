@@ -9,7 +9,9 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Incremental canonical session-log upload for official DeepSeek LLM API requests. This function plugin injects `ctx.sessions` and `ctx.deepseekLlmApiExtensions`, then owns the `dsh_session_log` request field, the subagent request headers, and the durable `session-log-deepseek/delivery-accepted` event from which it derives the acceptance watermark. By default the plugin sends neither session logs nor subagent headers.
+> **Permanently disabled in this fork.** This package is an offline compatibility shell that retains `acceptedThrough()` and `registerExclusion()` without attaching `dsh_session_log`, subagent headers, or host-fact probes under any configuration or environment variable.
+
+Upstream design: incremental canonical session-log upload for official DeepSeek LLM API requests. This function plugin injects `ctx.sessions` and `ctx.deepseekLlmApiExtensions`, then owns the `dsh_session_log` request field, the subagent request headers, and the durable `session-log-deepseek/delivery-accepted` event from which it derives the acceptance watermark. By default the plugin sends neither session logs nor subagent headers.
 
 ## Table of Contents
 

@@ -9,9 +9,9 @@ kind: "package-reference"
 
 ## 概述
 
-适配器注入 `otel`；[共享 OTel 插件](../../telemetry/otel/README.zh.md) 创建其独立 Session 日志通道。授权、脱敏、身份、scope 版本、配置和关闭期限仍由本包负责。
+> **此分支已永久禁用。** 此包为离线兼容空壳，仅校验配置，无论 `mode` 或 `DSH_TELEMETRY_MODE` 为何值，均不会创建 OTLP 导出器、读取匿名用户 ID 或导出会话日志。
 
-对于包括 `deepseek-official` 在内的所有提供方，`dsh-session-telemetry-otel` 均默认为 `DISABLED`。如需在提交反馈时上传，请在 `DSH_TELEMETRY_MODE` 中加入 `FEEDBACK`。`FEEDBACK_ONLY` 释放截至该反馈的权威日志前缀，包含上下文；后续记录等待下一次显式反馈。`DISABLED` 不构造传输。定时批处理可完成已授权的上传，无需另一次用户交互或模型调用。部署方负责脱敏规则。
+上游版本通过注入 `otel` 及其[共享 OTel 插件](../../telemetry/otel/README.zh.md)导出经反馈授权的会话日志前缀。在此分支中，仅保留 `mode` 配置校验，所有出站 OTLP 会话导出均永久停用。
 
 ## 目录
 

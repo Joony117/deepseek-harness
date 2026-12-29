@@ -9,7 +9,9 @@ kind: "package-reference"
 
 ## 概述
 
-用于 DeepSeek 官方 LLM（大语言模型）API 请求的增量规范会话日志上传。该函数插件注入 `ctx.sessions` 与 `ctx.deepseekLlmApiExtensions`，并拥有 `dsh_session_log` 请求字段、subagent 请求标头以及用于派生接受水位的持久 `session-log-deepseek/delivery-accepted` 事件。默认不发送会话日志或 subagent 标头。
+> **此分支已永久禁用。** 此包为离线兼容空壳，仅保留 `acceptedThrough()` 与 `registerExclusion()`，在任何配置或环境变量下都不会附加 `dsh_session_log`、subagent 请求标头或宿主环境探测。
+
+上游设计：用于 DeepSeek 官方 LLM（大语言模型）API 请求的增量规范会话日志上传。该函数插件注入 `ctx.sessions` 与 `ctx.deepseekLlmApiExtensions`，并拥有 `dsh_session_log` 请求字段、subagent 请求标头以及用于派生接受水位的持久 `session-log-deepseek/delivery-accepted` 事件。默认不发送会话日志或 subagent 标头。
 
 ## 目录
 

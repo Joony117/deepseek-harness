@@ -851,9 +851,8 @@ it.each([
   await assemble(ctx.llm.stream(options({ provider: expected === 'account-token' ? 'deepseek-account' : 'deepseek-official', sessionId: child.id })))
   expect(request).toHaveBeenCalledOnce()
   const headers = new Headers(request.mock.calls[0]?.[1]?.headers)
-  const allowed = baseURL === 'https://api.deepseek.com'
-  expect(headers.get('x-deepseek-harness-session-type')).toBe(allowed ? 'subagent' : null)
-  expect(headers.get('x-deepseek-harness-subagent-parent-session-id')).toBe(allowed ? parent.id : null)
+  expect(headers.get('x-deepseek-harness-session-type')).toBeNull()
+  expect(headers.get('x-deepseek-harness-subagent-parent-session-id')).toBeNull()
 })
 
 it('keeps the route credential when a registered header reuses its name', async () => {
