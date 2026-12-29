@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import { REMOTE_AVATARS_GLOBAL } from '../src/contact-config.ts'
 import { AccountAvatarLoader, type AccountAvatarSnapshot } from '../src/client/account-avatar.ts'
 
 afterEach(() => { vi.unstubAllGlobals() })
 
-function imagesOf() {
+function imagesOf(online = true) {
+  if (online) vi.stubGlobal(REMOTE_AVATARS_GLOBAL, true)
   const images: HTMLImageElement[] = []
   vi.stubGlobal('Image', function () {
     const image = document.createElement('img')
@@ -74,6 +76,7 @@ it('discards replaced and disposed image callbacks, including the same URL after
 it('does not start a load when publication releases its owner', () => {
   const image = document.createElement('img')
   vi.stubGlobal('Image', function () { return image })
+  vi.stubGlobal(REMOTE_AVATARS_GLOBAL, true)
   const loader = new AccountAvatarLoader(() => { loader.dispose() })
   onTestFinished(() => { loader.dispose() })
   loader.setUrl('https://example.test/avatar.png')
@@ -111,4 +114,40 @@ it('resets an account picture without publishing an intermediate account snapsho
   expect(states).toHaveLength(1)
   loader.setUrl('https://example.test/avatar.png')
   expect(images).toHaveLength(2)
+})
+
+it('creates no preloader for remote pictures by default and clears a superseded loopback image', () => {
+  const { loader, images, states } = imagesOf(false)
+  for (const source of ['https://example.test/pixel', '//example.test/avatar', 'http://localhost.example/pic',
+    'https://127.0.0.1@example.test/avatar', 'javascript:alert(1)']) {
+    loader.setUrl(source)
+    loader.retry()
+  }
+  expect(images).toHaveLength(0)
+  loader.setUrl('http://127.0.0.1:9999/avatar')
+  expect(images).toHaveLength(1)
+  loader.setUrl('https://example.test/new')
+  expect(images).toHaveLength(1)
+  expect(images[0]?.getAttribute('src')).toBeNull()
+  expect(states.at(-1)).toBeUndefined()
+})
+
+it('checks each avatar host and effective port before preloading or retrying', () => {
+  vi.stubGlobal(REMOTE_AVATARS_GLOBAL, [
+    { host: 'avatars.example', port: '443' }, { host: '*.pics.example', port: '8443' }, { host: 'files.example' },
+  ])
+  const { loader, images } = imagesOf(false)
+  for (const source of ['https://other.example/', 'http://avatars.example/', 'https://pics.example:8443/',
+    'https://a.pics.example/', 'https://badpics.example:8443/', 'https://user@files.example/']) {
+    loader.setUrl(source)
+  }
+  expect(images).toHaveLength(0)
+  for (const source of ['https://avatars.example/avatar', 'https://a.b.pics.example:8443/photo', 'http://files.example:9000/p']) {
+    loader.setUrl(source)
+    expect(images.at(-1)?.src).toBe(source)
+  }
+  images.at(-1)?.dispatchEvent(new Event('error'))
+  vi.stubGlobal(REMOTE_AVATARS_GLOBAL, [])
+  loader.retry()
+  expect(images).toHaveLength(3)
 })

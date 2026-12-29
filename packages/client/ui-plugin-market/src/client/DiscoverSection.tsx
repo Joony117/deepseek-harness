@@ -46,16 +46,6 @@ const FACT_KEYS = {
   directory: 'factDirectory',
 } as const satisfies Record<SourceFact['kind'], string>
 
-function MarketIcon({ src, size }: { readonly src: string | undefined; readonly size: number }): ReactNode {
-  const [failed, setFailed] = useState<string>()
-  return src === undefined || src === failed
-    ? <PluginArtworkDefault size={size} />
-    : (
-      <img className={css.image} src={src} width={size} height={size} alt="" loading="lazy" referrerPolicy="no-referrer"
-        onError={() => { setFailed(src) }} />
-    )
-}
-
 function sourceFailureText(failure: SourceFailure, t: Translate): string {
   switch (failure.kind) {
     case 'invalid': return t('sourceInvalid')
@@ -162,7 +152,7 @@ function EntryCard({ entry, t, face, language, labels, onOpen, onInstall, onUpda
   const date = formatDate(version.publishTimestamp, language, 'medium')
   return (
     <li className={css.card} data-market-entry={entry.name}>
-      <span className={css.icon} aria-hidden="true"><MarketIcon src={entry.icon} size={ICON} /></span>
+      <span className={css.icon} aria-hidden="true"><PluginArtworkDefault src={entry.icon} size={ICON} imageClassName={css.image} /></span>
       <div className={css.main}>
         <div className={css.titleRow}>
           <button type="button" className={css.cardOpen} aria-label={t('openEntry', { name: title })} onClick={onOpen}>{title}</button>
@@ -257,7 +247,7 @@ function EntryDetail({ entry, listing, t, face, hooks, language, onBack, onInsta
         <span>{t('backToList')}</span>
       </button>
       <div className={css.detailHead}>
-        <span className={css.icon} aria-hidden="true"><MarketIcon src={entry.icon} size={ICON} /></span>
+        <span className={css.icon} aria-hidden="true"><PluginArtworkDefault src={entry.icon} size={ICON} imageClassName={css.image} /></span>
         <div className={css.main}>
           <div className={css.titleRow}>
             <h3 className={css.detailTitle}>{title}</h3>
@@ -443,7 +433,7 @@ function ConfirmBody({ choice, t, face, onCancel, onConfirm }: {
       )}>
       <div className={css.dialogBody}>
         <div className={css.confirmHead}>
-          <span className={css.icon} aria-hidden="true"><MarketIcon src={entry.icon} size={ICON} /></span>
+          <span className={css.icon} aria-hidden="true"><PluginArtworkDefault src={entry.icon} size={ICON} imageClassName={css.image} /></span>
           <div className={css.main}>
             <span className={css.strong}>{title}</span>
             <span className={css.meta}>{version.version}</span>

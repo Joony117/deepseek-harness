@@ -24,6 +24,8 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
+Host 默认仅允许回环地址和[共享 `DSH_EGRESS_ALLOW_HOSTS` 列表](../../util/http-proxy/README.zh.md)中的目标。Host 分别检查索引、仓库、备用 SSH 连接、原始文件 API 和各个 npm CDN 的主机与端口。索引被拒绝时，在发出请求前返回 `plugin-market/fetch-failed`。设置 `DSH_LOCAL_ONLY=0` 可允许访问外部主机。
+
 可选的[自定义插件索引组合包](../../experimental/plugin-market-bundle/README.zh.md)把该服务挂载为 `plugin-market` 行；随附的 profile 默认不启用该组合包。与 `plugin-manager` 一样，该行在没有 profile 时被禁用，并等待 `pluginManager`。默认不配置任何索引源，因此在用户添加索引源之前，Host 不发送任何索引请求。
 
 | 配置 | 默认值 | 含义 |

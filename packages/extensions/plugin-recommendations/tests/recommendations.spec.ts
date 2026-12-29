@@ -293,3 +293,16 @@ describe('official recommendations', () => {
     expect(await f.ctx.actionCards.act(f.agent, cardId, 'dismiss')).toMatchObject({ status: 'settled', decision: { phase: 'dismissed' } })
   })
 })
+
+it('describes a proposed plugin from the local catalog without an install or external request', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected network request'))
+  onTestFinished(() => { fetch.mockRestore(); vi.unstubAllEnvs() })
+  const f = await fixture()
+  f.propose()
+  expect(await f.ctx.pluginRecommendations.describe(f.agent, cardId)).toMatchObject({ status: 'available', enabled: false })
+  expect(f.manager.listBundles).toHaveBeenCalledExactlyOnceWith({ names: [bundle.name] })
+  expect(f.manager.installBundle).not.toHaveBeenCalled()
+  expect(fetch).not.toHaveBeenCalled()
+})

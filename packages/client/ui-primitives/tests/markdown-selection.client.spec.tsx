@@ -105,7 +105,7 @@ describe('rangeToMarkdown', () => {
     const dragAllowed = fireEvent.dragStart(anchor)
     expect(dragAllowed).toBe(false)
 
-    const imgLinkView = renderSource('[![badge](https://example.com/b.png)](https://example.com/target)')
+    const imgLinkView = renderSource('[![badge](http://localhost/b.png)](https://example.com/target)')
     const imgLinkAnchor = imgLinkView.source.querySelector('a')!
     const imgInLink = imgLinkAnchor.querySelector('img')!
     expect(imgLinkAnchor.getAttribute('draggable')).toBeNull()

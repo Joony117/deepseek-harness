@@ -9,7 +9,7 @@ import { parseGfm, parseGfmWithMath } from '../src/client/markdown/parse.ts'
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks() })
 const fileDrag = { prepare: vi.fn(async () => ({ start: () => true, release: () => {} })), reportFailure: vi.fn() }
 const labels = { dragFailed: 'Image drag failed', open: 'View full image', dialog: 'Image preview', close: 'Close preview', loading: 'Loading image', failed: 'Image unavailable' }
-const fileImages = { fileDrag, resolve: (path: string) => `https://example.com/api/file?path=${encodeURIComponent('/workspace/' + path)}`, labels }
+const fileImages = { fileDrag, resolve: (path: string) => `http://127.0.0.1/api/file?path=${encodeURIComponent('/workspace/' + path)}`, labels }
 function mount(text: string, streaming = false) {
   const openFile = vi.fn()
   const view = render(<MarkdownDelegateProvider openFile={openFile} fileImages={fileImages}>
@@ -145,11 +145,12 @@ it('keeps an unavailable image link navigable without showing a hover preview', 
   expect(openFile).toHaveBeenCalledWith('relative.png', undefined)
 })
 
-it('emits an unparsable file image URL unchanged', () => {
-  render(<MarkdownDelegateProvider openFile={vi.fn()} fileImages={{ ...fileImages, resolve: () => 'relative.png' }}>
+it.each(['relative.png', '/api/action'])('keeps a relative file resolver result inert: %s', (src) => {
+  render(<MarkdownDelegateProvider openFile={vi.fn()} fileImages={{ ...fileImages, resolve: () => src }}>
     <MarkdownText text="![Compare](image.png)" />
   </MarkdownDelegateProvider>)
-  expect(screen.getByRole('img').getAttribute('src')).toBe('relative.png')
+  expect(screen.queryByRole('img')).toBeNull()
+  expect(screen.getByText('Compare')).toBeTruthy()
 })
 
 it('labels empty-alt image activation and retains a localized failure description', () => {
@@ -168,7 +169,22 @@ it.each([parseGfm, parseGfmWithMath])('uses the shared image categories for bare
   expect(JSON.stringify(parse('![report](/work/test dir/report.pdf)'))).not.toContain('"type":"image"')
 })
 
-it('uses the fallback filename for an external image URL without a path', () => {
-  mount('![Remote](https://example.com/)')
-  expect(screen.getByRole('img').getAttribute('src')).toBe('https://example.com/')
+it('uses the fallback filename for a loopback image URL without a path', () => {
+  render(<MarkdownDelegateProvider openFile={vi.fn()} fileImages={fileImages}>
+    <MarkdownText text="![Local](http://localhost/)" />
+  </MarkdownDelegateProvider>)
+  expect(screen.getByRole('img').getAttribute('src')).toBe('http://localhost/')
+})
+
+it('blocks external file previews on both inline and hover paths', () => {
+  vi.useFakeTimers()
+  const images = { ...fileImages, resolve: () => 'https://evil.example/image.png?secret=1' }
+  const view = render(<MarkdownDelegateProvider openFile={vi.fn()} fileImages={images}>
+    <MarkdownText text="![inline](plot.png) [link](plot.png)" />
+  </MarkdownDelegateProvider>)
+  expect(view.getByText('inline')).toBeTruthy()
+  fireEvent.pointerEnter(view.getByRole('button', { name: 'link' }).parentElement!)
+  act(() => { vi.advanceTimersByTime(500) })
+  expect(document.querySelector('img')).toBeNull()
+  expect(document.body.innerHTML).not.toContain('secret=1')
 })

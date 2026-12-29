@@ -69,8 +69,8 @@ export interface DetailDocumentLabels {
  * A section showing a long Markdown description, without a heading of its own: three skeleton lines while it loads, the
  * document once found, or a neutral notice with a retry button. Nothing renders for `none`. A document taller than
  * the section's height limit scrolls inside it, and the scroll region, named by `labels.title`, takes keyboard focus.
- * Raw HTML is omitted, relative links stay text, and only images the owner's `images` resolver accepts, or absolute
- * HTTP(S) images, load.
+ * Raw HTML is omitted and relative links stay text. Markdown checks authored sources and the
+ * document resolver's image URLs before loading a preview.
  * @param props.state - the read to show.
  * @param props.labels - localized region name, placeholder name, retry text, and Markdown chrome; keep `markdown` reference-stable.
  * @param props.images - resolves the document's relative image destinations to displayable URLs.

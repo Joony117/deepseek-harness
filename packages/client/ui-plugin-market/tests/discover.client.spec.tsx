@@ -203,8 +203,17 @@ describe('DiscoverSection', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('falls back to the default artwork when an icon fails to load', () => {
+  it('uses the default artwork for external icons in the listing and the install dialog', () => {
     renderTab()
+    expect(document.querySelector('[data-market-entry="dsh-a"] img')).toBeNull()
+    fireEvent.click(card('dsh-a').getByRole('button', { name: 'Install Alpha' }))
+    expect(screen.getByRole('dialog').querySelector('img')).toBeNull()
+  })
+
+  it('falls back to the default artwork when a local icon fails to load', () => {
+    const { answer } = renderTab()
+    expect(document.querySelector('[data-market-entry="dsh-a"] img')).toBeNull()
+    answer(INITIAL_QUERY, { entries: [entry('dsh-a', { icon: 'http://localhost:8081/icon.png' })] })
     const image = document.querySelector('[data-market-entry="dsh-a"] img') as HTMLImageElement
     expect(image.getAttribute('loading')).toBe('lazy')
     fireEvent.error(image)

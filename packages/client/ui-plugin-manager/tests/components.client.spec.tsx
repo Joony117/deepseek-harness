@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url":"https://dsh.example/"}
 import { contextMenuHook, responsiveHooks, themeSnapshot } from '@deepseek-ai/dsh-client-test-runtime'
 import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/client/document-portal.tsx'
 import type { ConfigPageForm } from '../src/client/slot-contract.ts'
@@ -112,7 +113,7 @@ const NO_CONFIG: ConfigLedger = { items: [], itemControls: new Set(), bundles: n
 function renderTab(
   state: Partial<PluginManagerState> = {}, config: Partial<ConfigLedger> = {},
   bodies: SlotBodies = {}, forms: Record<string, ConfigPageForm> = {}, tabs: readonly PluginTab[] = [],
-  sections: readonly ContributedSection[] = [],
+  sections: readonly ContributedSection[] = [], online = true,
 ) {
   const ctx = new Context()
   onTestFinished(async () => { await ctx.fiber.dispose() })
@@ -205,6 +206,7 @@ function renderTab(
     usePluginTabs: bindSnapshotSelector(tabLedger),
     useSections: bindSnapshotSelector(sectionLedger),
     useBundleDetails: bindSnapshotSelector(bundleDetails),
+    useRemoteLookupsEnabled: bindSnapshotSelector(createSnapshotStore<boolean | undefined>(online)),
     useLocale: bindSnapshotSelector(createSnapshotStore<LocaleSnapshot>({ active: 'en', locales: [], revision: 0 })),
     useConfigurations: bindSnapshotSelector(createSnapshotStore<SettingsMirrorSnapshot>({
       status: 'ready', error: null,
@@ -3953,6 +3955,23 @@ describe('My Plugins workspace layout, tabs, mobile navigation, and batch update
       globalThis.ResizeObserver = OriginalResizeObserver
       rectSpy.mockRestore()
     }
+  })
+
+  it('opens Plugins and installed details offline without pending registry checks or CDN previews', () => {
+    const installed = pkg({ update: 'registry' })
+    const other = pkg({ name: 'dsh-two', update: 'registry' })
+    const missing = pkg({ name: 'dsh-missing', installed: false, official: true, availability: 'missing', enabled: false })
+    const b = renderTab({ packages: [installed, other, missing] }, {}, {}, {}, [], [], false)
+    act(() => { b.navigation.actions.setView({ kind: 'package', name: installed.name }) })
+    expect(b.actions.loadDetail).toHaveBeenCalledWith(installed.name, installed.version, 'en', false)
+    expect(b.actions.ensureVersions).not.toHaveBeenCalled()
+    expect(screen.queryByText(en.versionsChecking)).toBeNull()
+    expect(screen.queryByText(en.versionsRecheck)).toBeNull()
+    b.actions.loadDetail.mockClear()
+    act(() => { b.navigation.actions.setView({ kind: 'package', name: missing.name }) })
+    expect(b.actions.loadDetail).not.toHaveBeenCalled()
+    expect(b.actions.detailImage).not.toHaveBeenCalled()
+    expect(b.actions.ensureVersions).not.toHaveBeenCalled()
   })
 
   it('triggers ensureVersions for unselected installed registry plugins and renders pending-update dot when >= 1 updatable', () => {

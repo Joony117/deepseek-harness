@@ -20,6 +20,7 @@ import { useMarkdownDelegate } from './MarkdownDelegate.tsx'
 import { HoverCard } from '../HoverCard.tsx'
 import { DraggableImage } from '../DraggableImage.tsx'
 import { ImageLightbox } from '../ImageLightbox.tsx'
+import { imageSourceKind } from '../image-source.ts'
 import { ImagePreview } from '../ImagePreview.tsx'
 import type { PositionedBlock } from './incremental.ts'
 import {
@@ -65,51 +66,19 @@ function sanitizeUrl(url: string): string {
   }
 }
 
-function remoteImageUrl(url: string): string | undefined {
-  try {
-    const protocol = new URL(url).protocol
-    return protocol === 'http:' || protocol === 'https:' ? url : undefined
-  } catch {
-    // Same single failure mode as above: not an absolute URL.
-    return undefined
+/** Only a file or document resolver may select an authenticated Host media route. */
+const MEDIA_ROUTES = ['api/file?', 'api/plugin-market/detail-file?', 'api/plugin-manager/detail-file?']
+
+function resolvedImage(url: string | undefined, load: number): string | undefined {
+  if (url === undefined) return undefined
+  const kind = imageSourceKind(url)
+  if (kind === 'local') return freshImageUrl(url, load)
+  if (MEDIA_ROUTES.some(route => url.startsWith(`dsh-app://app/${route}`))) return freshImageUrl(url, load)
+  if (kind === 'external' && typeof document !== 'undefined' && new URL(url).origin === document.location.origin
+    && MEDIA_ROUTES.some(route => url.startsWith(new URL(route, document.baseURI).href))) {
+    return freshImageUrl(url, load)
   }
-}
-
-/** Authenticated Host media routes as the Desktop application addresses them. */
-const DESKTOP_MEDIA_ROUTES = [
-  'dsh-app://app/api/file?', 'dsh-app://app/api/plugin-market/detail-file?', 'dsh-app://app/api/plugin-manager/detail-file?',
-]
-
-/** Rewritten images may use Web media protocols or the Desktop application's media routes. */
-function vocabularyImageUrl(url: string): string | undefined {
-  try {
-    const protocol = new URL(url).protocol
-    return protocol === 'http:' || protocol === 'https:' || protocol === 'blob:' || protocol === 'data:'
-      || DESKTOP_MEDIA_ROUTES.some(route => url.startsWith(route))
-      ? url
-      : undefined
-  } catch {
-    // A vocabulary result must be an absolute URL; anything else stays a miss.
-    return undefined
-  }
-}
-
-/**
- * The displayable source for one image destination: absolute HTTP(S) as
- * authored, otherwise the context's local-path vocabulary when it vouches for
- * the destination. Either miss leaves the authored fallback (alt text) to the
- * caller.
- * @param url - The authored markdown destination.
- * @param pathImages - Rewriting vocabulary, when the render pass has one.
- * @param load - The mounted image's load number for rewritten URLs.
- * @returns The displayable image URL, or undefined.
- */
-function imageSource(url: string, pathImages: MarkdownPathImages | undefined, load: number): string | undefined {
-  const remote = remoteImageUrl(sanitizeUrl(normalizeUri(url)))
-  if (remote !== undefined) return remote
-  const rewritten = pathImages?.resolve(url)
-  const allowed = rewritten === undefined ? undefined : vocabularyImageUrl(rewritten)
-  return allowed === undefined ? undefined : freshImageUrl(allowed, load)
+  return undefined
 }
 
 // A module counter, not useId: useId derives from tree position, so images at
@@ -126,9 +95,7 @@ const nextImageLoad = (): number => ++imageLoads
  * @returns The URL with a `load` query parameter, or the unchanged URL.
  */
 function freshImageUrl(url: string, load: number): string {
-  let fresh: URL
-  try { fresh = new URL(url) }
-  catch { return url } // Only an unparsable owner-supplied URL throws; it is emitted as before.
+  const fresh = new URL(url)
   if (!fresh.pathname.endsWith('/api/file')) return url
   // Appending preserves the resolver's existing query encoding.
   fresh.search = `${fresh.search === '' ? '?' : `${fresh.search}&`}load=${load}`
@@ -174,12 +141,8 @@ export function collectReferenceTargets(
 }
 
 /**
- * Local-path image vocabulary for image destinations: the owner maps an
- * authored destination that fails the remote-URL allowlist (an absolute local
- * file path, for example) to a displayable URL it can vouch for. Absent
- * wherever no such vocabulary exists, authored local destinations keep their
- * documented fallback (the image's alt text). Rewritten destinations must be
- * absolute; the renderer re-checks their protocol before emitting them.
+ * Rewrite local file paths to absolute image URLs. A resolver miss keeps the
+ * authored alt text. The same external-image policy applies to the result.
  */
 export interface MarkdownPathImages {
   /**
@@ -757,7 +720,7 @@ function MarkdownFileLink({ file, destination, glyph, textInteractionSource, chi
   // Pure-image anchors already contain their preview and keep one navigation target.
   const preview = glyph && classifyLinkPath(file.path) === 'image' ? fileImages : undefined
   const resolved = preview?.resolve(file.path)
-  const src = resolved === undefined ? undefined : freshImageUrl(resolved, load)
+  const src = resolvedImage(resolved, load)
   const anchor = (
     <button
       ref={linkRef}
@@ -814,10 +777,21 @@ function MarkdownImage({ destination, alt, pathImages, streaming, inLink }: {
   const [load] = useState(nextImageLoad)
   const imageMeta = useMemo((): MarkdownNodeMeta => ({ kind: 'image', alt, url: destination }), [alt, destination])
   const fallbackRef = useMarkdownNodeRef(imageMeta)
-  const file = streaming ? undefined : parseFileLink(destination)
-  const resolved = file === undefined ? undefined : fileImages?.resolve(file.path)
-  const src = resolved === undefined ? imageSource(destination, pathImages, load) : freshImageUrl(resolved, load)
-  if (src === undefined) return <span ref={fallbackRef} className={css.imageAlt}>{alt}</span>
+  const kind = imageSourceKind(destination)
+  let src: string | undefined
+  if (kind === 'local') {
+    // Authored network URLs must explicitly name one of the Web shell's loopback sources.
+    if (/^(?:data:|blob:|http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:[/?#]|$))/iu.test(destination)) src = destination
+  } else if (!streaming && kind !== 'external') {
+    const file = parseFileLink(destination)
+    const resolved = file === undefined ? undefined : fileImages?.resolve(file.path)
+    src = resolvedImage(resolved ?? pathImages?.resolve(destination), load)
+  }
+  if (src === undefined) {
+    // A link with no authored label takes its accessible name from the link target.
+    const label = !alt && !inLink && kind === 'external' ? new URL(destination).hostname : alt
+    return <span ref={fallbackRef} className={css.imageAlt}>{label}</span>
+  }
   return <LoadedMarkdownImage key={src} src={src} alt={alt} destination={destination} preview={inLink ? undefined : fileImages} />
 }
 

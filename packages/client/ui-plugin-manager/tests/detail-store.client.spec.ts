@@ -1,3 +1,4 @@
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { Context } from '@deepseek-ai/cordis'
 import { RemoteError, TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import type { BundleDetail } from '@deepseek-ai/dsh-api-remotes/client'
@@ -9,7 +10,7 @@ const ok = <T>(value: T): Promise<Answer<T>> => Promise.resolve({ ok: true, valu
 const FOUND: BundleDetail = { status: 'found', origin: 'readme', path: 'README.md', markdown: '# A' }
 const flush = () => new Promise((resolve) => { setTimeout(resolve, 0) })
 
-function setup() {
+function setup(online = false) {
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
   const manager = {
@@ -17,10 +18,11 @@ function setup() {
   }
   const probe = { fastest: vi.fn((): Promise<Answer<string | null>> => ok('https://registry.npmmirror.com/')) }
   new TestRemote(ctx, { pluginManager: manager, pluginRegistryProbe: probe })
-  const controller = new BundleDetailController(ctx, () => 'https://dsh.example/prefix/')
+  const permission = createSnapshotStore(online)
+  const controller = new BundleDetailController(ctx, () => 'https://dsh.example/prefix/', permission)
   const state = (name: string, version: string | undefined, language: string) =>
     controller.store.getSnapshot()[bundleDetailKey(name, version, language)]
-  return { controller, manager, probe, state }
+  return { controller, manager, probe, state, permission }
 }
 
 it('reads each bundle version once per language and publishes the result', async () => {
@@ -85,8 +87,30 @@ it('invalidates reads on reset, drops superseded answers, and stops publishing a
   expect(state('a', '1.0.0', 'en')).toEqual({ status: 'ready', detail: { status: 'none' } })
 })
 
-it('asks the registry comparison only for bundles read from npm, and reads them and their images from npmmirror first where it won', async () => {
+it('omits unavailable documents and images offline but still reads installed files', async () => {
   const { controller, manager, probe, state } = setup()
+  controller.load('offered', '1.0.0', 'en', true)
+  controller.retry('offered', '1.0.0', 'en', true)
+  expect(state('offered', '1.0.0', 'en')).toBeUndefined()
+  expect(controller.image('offered', 'README.md', 'hero.png', true)).toBeUndefined()
+  controller.load('installed', '1.0.0', 'en', false)
+  await vi.waitFor(() => { expect(state('installed', '1.0.0', 'en')).toEqual({ status: 'ready', detail: FOUND }) })
+  expect(probe.fastest).not.toHaveBeenCalled()
+  expect(manager.readBundleDetail).toHaveBeenCalledExactlyOnceWith('installed', 'en', { npmFileSources: [] })
+  expect(controller.image('installed', 'README.md', 'hero.png', false)).toContain('detail-file?bundle=installed')
+})
+
+it('does not continue to the CDN when permission ends during a comparison', async () => {
+  const { controller, manager, permission, state } = setup(true)
+  controller.load('offered', '1.0.0', 'en', true)
+  permission.set(false)
+  await flush()
+  expect(manager.readBundleDetail).not.toHaveBeenCalled()
+  expect(state('offered', '1.0.0', 'en')).toEqual({ status: 'ready', detail: { status: 'none' } })
+})
+
+it('asks the registry comparison only for bundles read from npm, and reads them and their images from npmmirror first where it won', async () => {
+  const { controller, manager, probe, state } = setup(true)
   controller.load('installed', '1.0.0', 'en', false)
   await vi.waitFor(() => { expect(state('installed', '1.0.0', 'en')?.status).toBe('ready') })
   expect(probe.fastest).not.toHaveBeenCalled()
@@ -102,7 +126,7 @@ it('asks the registry comparison only for bundles read from npm, and reads them 
 })
 
 it('drops a read whose registry comparison settles after a reset or disposal, without asking the Host', async () => {
-  const { controller, manager, probe, state } = setup()
+  const { controller, manager, probe, state } = setup(true)
   let settle: (value: Answer<string | null>) => void = () => {}
   probe.fastest.mockImplementation(() => new Promise((resolve) => { settle = resolve }))
   controller.load('offered', '1.0.0', 'en', true)

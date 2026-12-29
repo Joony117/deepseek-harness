@@ -236,10 +236,11 @@ function VersionList({ list, checkedAt, t, busy, onUpdate }: {
 }
 
 /**
- * Version information heading and optional registry update panel. Registry bundles check once when the page opens
+ * Version information heading and optional registry update panel. Online registry bundles check once when the page opens
  * and fold newer versions behind a summary row.
  */
-export function VersionSection({ pkg, check, t, busy, onEnsure, onCheck, onUpdate }: {
+export function VersionSection({ pkg, check, t, busy, onEnsure, onCheck, onUpdate, remoteLookupsEnabled }: {
+  readonly remoteLookupsEnabled: boolean
   readonly pkg: PackageView
   readonly check: VersionCheck | undefined
   readonly t: Translate
@@ -251,7 +252,7 @@ export function VersionSection({ pkg, check, t, busy, onEnsure, onCheck, onUpdat
 }): ReactNode {
   const [open, setOpen] = useState(false)
   const { name } = pkg
-  const listsVersions = pkg.update === 'registry'
+  const listsVersions = remoteLookupsEnabled && pkg.update === 'registry'
   useEffect(() => { if (listsVersions) onEnsure(name) }, [name, listsVersions, onEnsure])
   const done = check?.phase === 'done' ? check : undefined
   const summary = summaryOf(check, t)

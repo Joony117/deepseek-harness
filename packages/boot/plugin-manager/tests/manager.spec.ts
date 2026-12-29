@@ -44,7 +44,10 @@ async function memoryFixtureContext(): Promise<Context> {
 
 // These cases install through real Git and pnpm, so the host's command-line configuration group must not reach their children.
 let restoreGitCommandLineConfig: () => void
-beforeAll(() => { restoreGitCommandLineConfig = isolateGitCommandLineConfig() })
+beforeAll(() => {
+  restoreGitCommandLineConfig = isolateGitCommandLineConfig()
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
+})
 afterAll(() => { restoreGitCommandLineConfig() })
 
 async function fixture(reload: 'live' | 'startup' = 'live', overlay = false, prepare?: (ctx: Context) => void, config: Config = {}, packageManager?: ProfileContext['packageManager'], prepareFiles?: (dir: string) => void, sourceInstallation = false) {
@@ -884,6 +887,8 @@ it('retains approved policy and reports it as changed when the registry fails be
 })
 
 it('runs a real pnpm dependency script only after approval and retry', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  onTestFinished(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
   const { manager, dir, profile } = await fixture('startup')
   const addon = join(profile.cwd, 'addon')
   mkdirSync(addon)
@@ -908,6 +913,8 @@ it('runs a real pnpm dependency script only after approval and retry', async () 
 })
 
 it('offers approval for a real git-hosted package pnpm refused to prepare', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  onTestFinished(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
   // Both the fixture's Git and the manager's pnpm child read only this empty configuration.
   const env = { GIT_CONFIG_GLOBAL: '', GIT_CONFIG_NOSYSTEM: '1' }
   const pnpm = fileURLToPath(new URL('../../../../apps/desktop/node_modules/pnpm/bin/pnpm.mjs', import.meta.url))
@@ -2806,4 +2813,49 @@ it('expands a cited installed bundle into model context before the step', async 
     profileDir: dir,
     patchPath: join(dir, 'cordis.patch.yml'),
   })
+})
+
+it('refuses remote installs, updates and registry inspection before probes or build approvals by default', async () => {
+  const { manager, dir, connection, gitConnection } = await fixture()
+  const policy = join(dir, 'pnpm-workspace.yaml')
+  const before = readFileSync(policy, 'utf8')
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const view = vi.spyOn(operations, 'viewProfilePackage')
+  const transport = vi.spyOn(gitTransport, 'chooseGitTransport')
+  const pnpm = vi.spyOn(operations, 'runProfilePnpm')
+  onTestFinished(() => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
+    view.mockRestore()
+    pnpm.mockRestore()
+    transport.mockRestore()
+  })
+  for (const spec of ['unlisted', 'github:acme/project', 'git+https://git.example/team/repo.git', 'https://host.example/plugin.tgz']) {
+    const inspected = await manager.inspect(spec)
+    expect(inspected.status).toBe('refused')
+    expect(inspected).toHaveProperty('reason', expect.stringContaining('DSH_EGRESS_ALLOW_HOSTS'))
+    const install = await manager.installBundle(spec, { approvedBuilds: ['some-dependency'] })
+    expect(install).toMatchObject({ changed: false, application: 'failed' })
+    expect(install).toHaveProperty('error.diagnostic', expect.stringContaining('DSH_LOCAL_ONLY'))
+  }
+  const versions = await manager.listVersions('extra')
+  expect(versions).toMatchObject({ status: 'refused', attempts: [] })
+  expect(versions).toHaveProperty('reason', expect.stringContaining('DSH_LOCAL_ONLY'))
+  expect(await manager.updateBundle('extra', '1.2.0')).toMatchObject({ step: 'check', result: { changed: false } })
+  expect(readFileSync(policy, 'utf8')).toBe(before)
+  for (const probe of [view, transport, connection, gitConnection, pnpm]) expect(probe).not.toHaveBeenCalled()
+})
+
+it('permits a loopback registry and filters every disallowed fallback before pnpm view', async () => {
+  const { manager } = await fixture(undefined, false, undefined, {
+    registry: 'http://127.0.0.1:8080/', fallbackRegistries: ['https://blocked.example/', 'https://mirror.example/'],
+  })
+  vi.stubEnv('DSH_LOCAL_ONLY', 'true')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'MIRROR.example')
+  const view = vi.spyOn(operations, 'viewProfilePackage').mockResolvedValue({
+    exitCode: 1, stdout: '', stderr: 'ERR_PNPM_FETCH_404', timedOut: false,
+  })
+  onTestFinished(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0'); vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined); view.mockRestore() })
+  await manager.inspect('not-listed')
+  expect(view.mock.calls.map(call => call[2].registry)).toEqual(['http://127.0.0.1:8080/', 'https://mirror.example/'])
 })

@@ -118,8 +118,9 @@ export const inject = [
  * opens, and keep it current on the Host's change events, while the current
  * Peer may list the installed bundles.
  * @param ctx - the browser plugin context.
+ * @param config - Host permission for external lookups. An absent permission keeps the page offline.
  */
-export function apply(ctx: ClientContext): void {
+export function apply(ctx: ClientContext, config?: { remoteLookupsEnabled?: HostObservable<boolean | undefined> }): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-plugin-manager: dictionaries')
   ctx.effect(() => ctx.slots.registerFactory({
     name: 'plugins.detail.shell', scope: 'root', locale: NS,
@@ -132,7 +133,7 @@ export function apply(ctx: ClientContext): void {
   }, BundleFeaturePreview), 'ui-plugin-manager: detail preview')
   const t = ctx.locale.bind(NS)
   installPluginReference(ctx, t)
-  const controller = new PluginManagerController(ctx)
+  const controller = new PluginManagerController(ctx, config?.remoteLookupsEnabled)
   ctx.effect(() => () => { controller.dispose() }, 'ui-plugin-manager: controller')
   ctx.provide('pluginChanges', { bundle: packageName => controller.observeChanges(packageName) })
   const sectionLedger = createSectionLedger()

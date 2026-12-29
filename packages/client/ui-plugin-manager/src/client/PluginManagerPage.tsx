@@ -670,11 +670,12 @@ function PackageMoreMenu({ t, busy, onUninstall }: {
 function PackageDetail({
   pkg, t, resolveText, busy, rowBusy, configured, configure, sections, renderSlot, renderFactory, versions, document,
   section, onSection, returnCrumb, onBack, onSetEnabled, onUninstall, onUpdate, onSetRowEnabled, onEnsureVersions,
-  onCheckVersions, onUpdateVersion,
+  onCheckVersions, onUpdateVersion, remoteLookupsEnabled,
 }: {
   readonly pkg: PackageView
   /** The package's version check, when one started. */
   readonly versions: VersionCheck | undefined
+  readonly remoteLookupsEnabled: boolean
   /** The bundle's detail document props used for hero preview extraction and Overview rendering. */
   readonly document: BundleDetailSectionProps
   readonly section: 'overview' | 'settings'
@@ -713,10 +714,11 @@ function PackageDetail({
   const subject: PluginsSubject = { kind: 'bundle', pkg: packageRef(pkg) }
   const tabsId = useId()
   const documentKey = bundleDetailKey(document.name, document.version, document.language)
+  const canReadDetail = !document.fromNpm || remoteLookupsEnabled
   useEffect(() => {
-    document.load(document.name, document.version, document.language, document.fromNpm)
-  }, [documentKey, document.details])
-  const canUseOfficialPreview = pkg.official || CONNECTOR_BUNDLES.some(bundle => bundle === pkg.name)
+    if (canReadDetail) document.load(document.name, document.version, document.language, document.fromNpm)
+  }, [documentKey, document.details, canReadDetail])
+  const canUseOfficialPreview = canReadDetail && (pkg.official || CONNECTOR_BUNDLES.some(bundle => bundle === pkg.name))
   const officialPreview = canUseOfficialPreview ? officialPreviewFile(pkg.name, document.language) : undefined
   const officialPreviewSrc = officialPreview === undefined
     ? undefined
@@ -725,7 +727,7 @@ function PackageDetail({
   const preview: BundleDocumentImage | undefined = officialPreviewSrc === undefined
     ? undefined
     : { src: officialPreviewSrc, alt: docImage?.alt ?? '' }
-  const hasOverview = bundleDocumentHasOverview(document, preview !== undefined)
+  const hasOverview = canReadDetail && bundleDocumentHasOverview(document, preview !== undefined)
   const hasFiles = pkg.availability !== 'missing'
   const hasMain = hasFiles || hasOverview
   const visibleSection: 'overview' | 'settings' = hasOverview && (section === 'overview' || !hasFiles) ? 'overview' : 'settings'
@@ -908,7 +910,8 @@ function PackageDetail({
         >
           <section className={`${css.detailSection} ${css.versionInformation}`} data-plugin-versions>
             <VersionSection
-              pkg={pkg} check={versions} t={t} busy={busy} onEnsure={onEnsureVersions} onCheck={onCheckVersions} onUpdate={onUpdateVersion}
+              pkg={pkg} check={versions} t={t} busy={busy} remoteLookupsEnabled={remoteLookupsEnabled}
+              onEnsure={onEnsureVersions} onCheck={onCheckVersions} onUpdate={onUpdateVersion}
             />
             <PackageFacts pkg={pkg} t={t} />
           </section>
@@ -1689,6 +1692,7 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
   const tabs = props.usePluginTabs(snapshot => snapshot)
   const sections = props.useSections(snapshot => snapshot)
   const bundleDetails = props.useBundleDetails(snapshot => snapshot)
+  const remoteLookupsEnabled = props.useRemoteLookupsEnabled(value => value === true)
   const language = props.useLocale(snapshot => snapshot.active)
   const colorScheme = props.useTheme(snapshot => snapshot.active.colorScheme)
   const selectedTab = props.useStore(storeState => storeState.tab)
@@ -1820,13 +1824,13 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
 
   // Trigger initial version checks for unselected installed registry plugins so pending-update dots appear promptly.
   useEffect(() => {
-    if (!loaded || state.status !== 'ready' || state.install.open) return
+    if (!remoteLookupsEnabled || !loaded || state.status !== 'ready' || state.install.open) return
     for (const pkg of mine) {
       if (pkg.name !== openPkg?.name && pkg.installed && pkg.update === 'registry' && state.versions[pkg.name] === undefined) {
         props.ensureVersions(pkg.name)
       }
     }
-  }, [loaded, state.status, state.install.open, state.versions, mine, openPkg?.name, props.ensureVersions])
+  }, [remoteLookupsEnabled, loaded, state.status, state.install.open, state.versions, mine, openPkg?.name, props.ensureVersions])
 
   const contributedTab = onInstalled ? undefined : tabs.find(item => item.id === tab)
   const tabPage = view.kind === 'tabPage' && view.tab === tab ? view.page : undefined
@@ -2114,6 +2118,7 @@ export function PluginManagerPage(props: PluginManagerPageProps): ReactNode {
         onUpdate={onOpenPkgUpdate}
         onSetRowEnabled={setRowEnabled}
         versions={state.versions[openPkg.name]}
+        remoteLookupsEnabled={remoteLookupsEnabled}
         onEnsureVersions={props.ensureVersions}
         onCheckVersions={onOpenPkgCheckVersions}
         onUpdateVersion={onOpenPkgUpdateVersion}

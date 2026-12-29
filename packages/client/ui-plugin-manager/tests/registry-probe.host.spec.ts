@@ -3,12 +3,13 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { NPMMIRROR_REGISTRY, OFFICIAL_NPM_REGISTRY } from '@deepseek-ai/dsh-plugin-manager/registry'
 import PluginRegistryProbe, { type Config } from '../src/index.ts'
 
-afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
+afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.useRealTimers() })
 
 async function mount(config: Partial<Config> = {}) {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
-  await ctx.plugin(PluginRegistryProbe, PluginRegistryProbe.Config(config))
+  await ctx.plugin(PluginRegistryProbe, config)
   return { ctx, probe: ctx.pluginRegistryProbe }
 }
 
@@ -31,6 +32,59 @@ function transport() {
   }
   return { fetch, request }
 }
+
+it.each([undefined, 'true', '1', 'unexpected'])('keeps the Host and browser offline with DSH_LOCAL_ONLY=%s', async (mode) => {
+  vi.stubEnv('DSH_LOCAL_ONLY', mode)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const { fetch } = transport()
+  const config = { remoteLookupsEnabled: true, registryProbeEnabled: true }
+  expect(PluginRegistryProbe.Config(config).remoteLookupsEnabled.get()).toBe(false)
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  await ctx.plugin(PluginRegistryProbe, config)
+  expect(await ctx.pluginRegistryProbe.fastest()).toBeNull()
+  expect(fetch).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['registry.npmjs.org:443', OFFICIAL_NPM_REGISTRY],
+  ['*.npmmirror.com', NPMMIRROR_REGISTRY],
+] as const)('probes only the destination permitted by %s', async (rule, registry) => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', rule)
+  const { fetch, request } = transport()
+  const ctx = new Context()
+  onTestFinished(() => ctx.fiber.dispose())
+  expect(PluginRegistryProbe.Config({}).remoteLookupsEnabled.get()).toBe(true)
+  expect(PluginRegistryProbe.Config({ remoteLookupsEnabled: false }).remoteLookupsEnabled.get()).toBe(false)
+  await ctx.plugin(PluginRegistryProbe, {})
+  const result = ctx.pluginRegistryProbe.fastest()
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(`${registry}-/ping`, expect.objectContaining({ redirect: 'error' }))
+  request(registry).resolve(new Response(null, { status: 204 }))
+  expect(await result).toBe(registry)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'other.example')
+  expect(await ctx.pluginRegistryProbe.fastest()).toBeNull()
+  expect(fetch).toHaveBeenCalledOnce()
+})
+
+it.each(['', 'registry.npmjs.org:8443', 'registry.npmmirror.com:80', 'private.example:443', 'cdn.jsdelivr.net'])(
+  'does not ping either public registry for %j', async (rule) => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '1')
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', rule)
+    const { fetch } = transport()
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(PluginRegistryProbe, {})
+    expect(await ctx.pluginRegistryProbe.fastest()).toBeNull()
+    expect(fetch).not.toHaveBeenCalled()
+  },
+)
+
+it.each(['0', 'false', 'off'])('syncs registry access on an online Host with DSH_LOCAL_ONLY=%s', (mode) => {
+  vi.stubEnv('DSH_LOCAL_ONLY', mode)
+  expect(PluginRegistryProbe.Config({}).remoteLookupsEnabled.get()).toBe(true)
+  expect(PluginRegistryProbe.Config({ remoteLookupsEnabled: false }).remoteLookupsEnabled.get()).toBe(false)
+})
 
 it.each([OFFICIAL_NPM_REGISTRY, NPMMIRROR_REGISTRY])('shares concurrent probes and caches the first successful response from %s', async (winner) => {
   vi.useFakeTimers()

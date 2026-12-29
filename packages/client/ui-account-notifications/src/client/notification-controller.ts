@@ -17,7 +17,7 @@ export interface NotificationControllerOptions {
   readonly pollIntervalMs: () => number
   /** UI language in effect when the controller starts. */
   readonly locale: string
-  /** Read the signed-in account's unconsumed notifications. @returns the batch, or null when no account is signed in. */
+  /** Read the signed-in account's unconsumed notifications. @returns the batch, or null when the Host cannot poll this account. */
   read: (locale: string) => Promise<AccountNotificationBatch | null>
   /**
    * Query localized content for an existing card without changing consumption.
@@ -152,8 +152,12 @@ export function createNotificationController(options: NotificationControllerOpti
   async function runRead(pollAtRead: NotificationPoll): Promise<void> {
     const requestedLocale = locale
     let batch: AccountNotificationBatch | null
-    try { batch = await options.read(requestedLocale) }
-    catch (_error) {
+    try {
+      batch = await options.read(requestedLocale)
+      // The Host returns null for local-only denial, sign-out or a replaced grant.
+      // Resume only on a fresh account lifecycle or an explicit refresh.
+      if (batch === null) return
+    } catch (_error) {
       if (poll !== pollAtRead) return
       console.error('[deepseek-account] notification read failed; retaining cards and retrying on the next poll')
       batch = null

@@ -1,6 +1,7 @@
 /** Bundle detail reads: the long description of each bundle the page opens, read from the Host by name and language. */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { createSnapshotStore, type SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { BundleDetail, RemoteFailure } from '@deepseek-ai/dsh-api-remotes/client'
 import { NPMMIRROR_REGISTRY } from '@deepseek-ai/dsh-plugin-manager/registry'
 
@@ -48,8 +49,13 @@ export class BundleDetailController {
   /**
    * @param ctx - the page plugin's context, whose `remote:pluginManager` namespace answers.
    * @param base - the application base URL that Host routes resolve against.
+   * @param remoteLookupsEnabled - Host permission to fetch missing bundles and their images.
    */
-  constructor(private readonly ctx: ClientContext, private readonly base: () => string) {}
+  constructor(
+    private readonly ctx: ClientContext,
+    private readonly base: () => string,
+    private readonly remoteLookupsEnabled?: HostObservable<boolean | undefined>,
+  ) {}
 
   /**
    * Read a bundle's document unless the read already ran or runs.
@@ -82,6 +88,7 @@ export class BundleDetailController {
    * @returns the authenticated Host URL, or undefined for an absolute, protocol-relative, or fragment destination.
    */
   image(name: string, document: string, destination: string, fromNpm: boolean): string | undefined {
+    if (fromNpm && !this.remoteLookupsEnabled?.getSnapshot()) return undefined
     if (/^(?:[a-z][a-z\d+.-]*:|\/\/|#)/iu.test(destination)) return undefined
     const sources = fromNpm ? this.npmFileSources : []
     const query = new URLSearchParams({ bundle: name, document, path: destination, ...sources.length > 0 ? { sources: sources.join(',') } : {} })
@@ -100,6 +107,7 @@ export class BundleDetailController {
   }
 
   private async read(name: string, version: string | undefined, language: string, fromNpm: boolean): Promise<void> {
+    if (fromNpm && !this.remoteLookupsEnabled?.getSnapshot()) return
     const key = bundleDetailKey(name, version, language)
     const read = ++this.sequence
     this.reads.set(key, read)
@@ -116,6 +124,11 @@ export class BundleDetailController {
       const fastest = await remote.pluginRegistryProbe.fastest()
       // A retry or reset started while the comparison ran settles the key instead.
       if (!current()) return
+      if (!this.remoteLookupsEnabled?.getSnapshot()) {
+        this.reads.delete(key)
+        this.publish(key, { status: 'ready', detail: { status: 'none' } })
+        return
+      }
       this.npmFileSources = fastest.ok && fastest.value === NPMMIRROR_REGISTRY ? ['npmmirror'] : []
     }
     const answer = await remote.pluginManager.readBundleDetail(name, language, { npmFileSources: fromNpm ? this.npmFileSources : [] })

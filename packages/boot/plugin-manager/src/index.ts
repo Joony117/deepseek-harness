@@ -29,7 +29,10 @@ import { OPTIONAL_BUNDLES, OFFICIAL_ON_DEMAND_CATALOG, PROTECTED_PLUGINS } from 
 import type {} from '@deepseek-ai/dsh-hmr'
 import type { ProfileContext, ProfileManifest, RuntimeResolution } from '@deepseek-ai/dsh-app-boot'
 import type { PluginLocalizedMeta } from '@deepseek-ai/dsh-package-manifest'
-import { bundleManifest, readProfileRegistry, registryArguments, runProfilePnpm, saveManifest, viewProfilePackage } from './operations.ts'
+import {
+  anchorPathSpec, bundleManifest, readProfileRegistry, registryArguments, runProfilePnpm, saveManifest, viewProfilePackage,
+} from './operations.ts'
+import { allowedPackageSource, allowedRegistry, isLocalOnlyMode, LOCAL_ONLY_REASON } from './egress.ts'
 import { classifyInstallFailure } from './install-failure.ts'
 import { officialBundleInstallTarget } from './official-install-target.ts'
 import { dependencySpec, InvalidInstallSpecError, parseInstallSpec, pinnedGitOrigin, type ParsedInstallSpec } from './install-spec.ts'
@@ -51,6 +54,7 @@ import type {
   PluginOperation, PluginOperationId,
 } from './types.ts'
 export type * from './types.ts'
+export { allowedNpmFileSource, isAllowedEgressHost, isLocalOnlyMode, LOCAL_ONLY_REASON } from './egress.ts'
 export { classifyInstallFailure, type InstallFailureFacts } from './install-failure.ts'
 export { PluginManagerError, type PluginManagerErrorCode } from './error.ts'
 export { InvalidInstallSpecError, parseInstallSpec, pinnedGitOrigin, type ParsedInstallSpec } from './install-spec.ts'
@@ -655,6 +659,14 @@ export class PluginManager extends TypertRemoteService {
     return bundles
   }
 
+  /** Pin pnpm's implicit registry before filtering, including for subsequent version lookups. */
+  private async registryPlan(requested?: Registry): Promise<Registry[]> {
+    const configured = await this.registries()
+    const plan = registryPlan(requested, configured)
+    if (!isLocalOnlyMode()) return plan
+    return plan.map(registry => registry ?? configured.resolved).filter(allowedRegistry)
+  }
+
   /** Read the registries this manager asks: the configured first one, its fallbacks in order, and what pnpm's own configuration names.
    * @returns The registries in pnpm's comparison form; null is the one pnpm's own configuration names, `resolved` as pnpm reads it now.
    */
@@ -684,13 +696,14 @@ export class PluginManager extends TypertRemoteService {
       if (!(error instanceof InvalidInstallSpecError)) throw error
       return refused('invalid-spec', error.reason)
     }
+    if (!allowedPackageSource(parsed)) return refused('network', LOCAL_ONLY_REASON)
     const manifest = readProfileManifest('dsh', this.profile.dir)
     const installation = JSON.parse(readFileSync(this.profile.installAnchor, 'utf8')) as InstallationManifest
     const known = new Set([
       ...bundleSelection(manifest), ...Object.keys(manifest.dependencies ?? {}), ...Object.keys(installation.dependencies ?? {}),
     ])
-    const plan = registryPlan(options?.registry, await this.registries())
-    const registry = plan[0] as Registry
+    const plan = await this.registryPlan(options?.registry)
+    const registry = plan[0] ?? null
     switch (parsed.kind) {
       case 'git': return { status: 'accepted', kind: 'git', bundle: null, registry, host: parsed.host }
       case 'tarball':
@@ -739,7 +752,7 @@ export class PluginManager extends TypertRemoteService {
     const target = updateRefusal(this.listing(new Set([name])).find(bundle => bundle.name === name), name)
     if (typeof target === 'string') return { status: 'refused', problem: 'not-updatable', reason: target, attempts: [] }
     if (target.kind === 'git') return { status: 'refused', problem: 'not-updatable', reason: `${name} is installed from Git, which lists no versions`, attempts: [] }
-    const plan = registryPlan(this.registryFor(name, options?.registry), await this.registries())
+    const plan = await this.registryPlan(this.registryFor(name, options?.registry))
     const listing = await this.askRegistries(name, VERSION_LIST_FIELDS, plan, target.parsed, signal)
     if (listing.status === 'refused') return listing
     let newer
@@ -894,6 +907,7 @@ export class PluginManager extends TypertRemoteService {
     if (pinned !== origin) {
       return { code: 'invalid-spec', diagnostic: `${spec} is not in the repository directory ${name} is installed from, ${origin}` }
     }
+    if (!allowedPackageSource(parseInstallSpec(spec))) return { code: 'operation-error', diagnostic: LOCAL_ONLY_REASON }
     return { spec, registry: this.registryFor(name, options?.registry), saveExact: false }
   }
 
@@ -933,7 +947,7 @@ export class PluginManager extends TypertRemoteService {
   ): Promise<UpdatePlan | ManagementError> {
     const spec = `${name}@${version}`
     if (options?.spec !== undefined) return { code: 'invalid-spec', diagnostic: `${name} is installed from a registry and updates only to ${spec}` }
-    const plan = registryPlan(this.registryFor(name, options?.registry), await this.registries())
+    const plan = await this.registryPlan(this.registryFor(name, options?.registry))
     const checked = await this.askRegistries(spec, VERSION_FIELDS, plan, { kind: 'registry', spec, name })
     if (checked.status === 'refused') return { code: 'operation-error', diagnostic: checked.reason }
     const facts = versionFacts(checked.answer, name, version)
@@ -968,6 +982,9 @@ export class PluginManager extends TypertRemoteService {
   private async askRegistries(
     spec: string, fields: readonly string[], plan: readonly Registry[], parsed: ParsedInstallSpec, signal?: AbortSignal,
   ): Promise<RegistryAnswer> {
+    if (plan.length === 0 || !allowedPackageSource(parsed)) {
+      return { status: 'refused', problem: 'network', reason: LOCAL_ONLY_REASON, attempts: [] }
+    }
     const attempts: RegistryAttempt[] = []
     for (const [index, registry] of plan.entries()) {
       const view = await viewProfilePackage(this.profile.dir, spec, {
@@ -1056,12 +1073,22 @@ export class PluginManager extends TypertRemoteService {
     const result = this.change(async (result) => {
       if (spec.trim() === '' || spec.startsWith('-')) throw new ManagementFailure('invalid-spec')
       if (stopped()) throw new InstallCancelledError()
+      const parsed = isLocalOnlyMode() ? parseInstallSpec(anchorPathSpec(spec, this.profile.cwd)) : parsedForRegistry(spec)
+      if (!allowedPackageSource(parsed)) throw new PluginManagerError(LOCAL_ONLY_REASON, 'PLUGIN_MANAGER_UNAVAILABLE')
       const before = readProfileManifest('dsh', this.profile.dir).dependencies ?? {}
       // With HMR, an installed package is removed before another version is installed, so its plugins stop first.
       const known = specPackageName(spec, before, this.profile.dir)
       if (this.ownerContext.get('hmr') !== undefined && known !== undefined && Object.hasOwn(before, known)) {
         throw new ManagementFailure('already-installed')
       }
+      result.registries = []
+      const plan = await this.registryPlan(options?.registry)
+      if (plan.length === 0) {
+        if (parsed.kind === 'registry') throw new PluginManagerError(LOCAL_ONLY_REASON, 'PLUGIN_MANAGER_UNAVAILABLE')
+        // Local files and permitted Git hosts can install from the offline store.
+        plan.push(null)
+      }
+      if (stopped()) throw new InstallCancelledError()
       if (options?.approvedBuilds !== undefined) {
         await approveBuilds(this.profile.dir, options.approvedBuilds)
         result.approvedBuilds = options.approvedBuilds
@@ -1070,8 +1097,6 @@ export class PluginManager extends TypertRemoteService {
       let name: string
       let version: string | undefined
       try {
-        result.registries = []
-        const parsed = parsedForRegistry(spec)
         const signal = AbortSignal.any([this.abort.signal, control.abort.signal])
         const env = this.profile.packageManager?.env === undefined ? {} : { env: this.profile.packageManager.env }
         const connection = checkGithubConnection(parsed, this.profile.dir, {
@@ -1104,7 +1129,6 @@ export class PluginManager extends TypertRemoteService {
         finally { this.packageOperations.delete(transport) }
         if (stopped()) throw new InstallCancelledError()
         // The last run is the result's; the registries asked stay listed whatever the outcome.
-        const plan = registryPlan(options?.registry, await this.registries())
         let run: PackageResult | undefined
         let used: Registry = null
         for (const [index, registry] of plan.entries()) {

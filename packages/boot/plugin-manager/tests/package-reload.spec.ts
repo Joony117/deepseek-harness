@@ -13,9 +13,13 @@ import {
 } from '@deepseek-ai/dsh-app-boot'
 import Hmr from '@deepseek-ai/dsh-hmr'
 import type { ChokidarOptions } from 'chokidar'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
 import PluginManager, { type PluginInstallRequestId } from '../src/index.ts'
 import * as operations from '../src/operations.ts'
+
+// Existing transport fixtures exercise the explicit online mode.
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+afterEach(() => { vi.unstubAllEnvs() })
 
 // Changes in these cases come only from GUI operations, never from file notifications.
 vi.mock('chokidar', async (original) => {

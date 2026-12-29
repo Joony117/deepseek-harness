@@ -437,6 +437,8 @@ export interface PluginManagerFace {
   /** Resolve a configuration form by the Host entry id. */
   configForm: ConfigForms['get']
   hooks: {
+    /** Effective Host permission for registry checks and npm-hosted details. */
+    remoteLookupsEnabled: HostObservable<boolean | undefined>
     /** Shared accepted configuration values. */
     configurations: SettingsDescribeFace
     /** Tab snapshot bound by the renderer as usePluginManager. */
@@ -713,11 +715,13 @@ export class PluginManagerController {
 
   /**
    * @param ctx - the tab plugin's context, whose `remote:pluginManager` and `remote:pluginInventory` namespaces answer.
+   * @param remoteLookupsEnabled - Host-synced permission, defaulting to offline until explicitly enabled.
    */
   constructor(
     private readonly ctx: ClientContext,
+    private readonly remoteLookupsEnabled: HostObservable<boolean | undefined> = createSnapshotStore(false),
   ) {
-    this.details = new BundleDetailController(ctx, () => document.baseURI)
+    this.details = new BundleDetailController(ctx, () => document.baseURI, remoteLookupsEnabled)
     this.store = createSnapshotStore<PluginManagerState>({
       status: 'idle', refreshStatus: 'idle', refreshProgress: null, packages: [], busy: [], notice: null,
       install: IDLE_INSTALL, confirm: null, highlight: null, versions: {}, update: null,
@@ -771,6 +775,7 @@ export class PluginManagerController {
     return {
       resolveText,
       hooks: {
+        remoteLookupsEnabled: this.remoteLookupsEnabled,
         pluginManager: this.store, configLedger, pluginTabs, configurations: this.ctx.configForms.describe(),
         bundleDetails: details.store, locale: this.ctx.locale,
       },
@@ -947,6 +952,7 @@ export class PluginManagerController {
    * @returns settlement of this check, or of the one already in flight for the package.
    */
   private checkVersions(packageName: string): Promise<void> {
+    if (!this.remoteLookupsEnabled.getSnapshot()) return Promise.resolve()
     const inFlight = this.versionChecks.get(packageName)
     if (inFlight !== undefined) return inFlight
     const { update } = this.getSnapshot()
@@ -968,6 +974,7 @@ export class PluginManagerController {
    * @param report - called with the 1-based position and the count before each package's check.
    */
   private async checkAllVersions(report: (current: number, total: number) => void): Promise<void> {
+    if (!this.remoteLookupsEnabled.getSnapshot()) return
     const registry = this.getSnapshot().packages.filter(item => item.update === 'registry')
     for (const [index, pkg] of registry.entries()) {
       report(index + 1, registry.length)
@@ -1056,6 +1063,7 @@ export class PluginManagerController {
 
   /** Read the registries the Host offers, for the dialog just opened; a refused read leaves pnpm's own and a typed one. */
   private async readRegistries(read: RegistryRead): Promise<void> {
+    if (!this.remoteLookupsEnabled.getSnapshot()) return
     const answer = await this.ctx.remote.pluginManager.registries()
     const install = this.getSnapshot().install
     if (!this.currentRegistryRead(read) || !install.open || !answer.ok) return
@@ -1064,7 +1072,7 @@ export class PluginManagerController {
     if (untouched) read.choice = reconciled(remembered, answer.value)
     this.patchInstall({ registries: answer.value, ...untouched ? { registry: read.choice } : {} })
     const mirror = eligibleMirror(answer.value)
-    if (!untouched || remembered !== null || mirror === undefined) return
+    if (!this.remoteLookupsEnabled.getSnapshot() || !untouched || remembered !== null || mirror === undefined) return
     const fastest = await this.ctx.remote.pluginRegistryProbe.fastest()
     const current = this.getSnapshot().install
     if (!this.currentRegistryRead(read) || !current.open || !this.canSelectRegistry(current.phase)

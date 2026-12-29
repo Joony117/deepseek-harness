@@ -28,7 +28,9 @@ function batch(id: string, displayUntil: string | null = '2099-01-01T00:00:00Z')
 }
 
 function setup() {
-  const read = vi.fn(async (): Promise<AccountNotificationBatch | null> => null)
+  const read = vi.fn(async (): Promise<AccountNotificationBatch | null> => ({
+    notifications: [], nextPollAfterSeconds: TIMING.pollIntervalMs / 1_000,
+  }))
   const readContent = vi.fn(async (): Promise<AccountNotice | null> => null)
   const displayed = vi.fn(async (_id: AccountNotificationId): Promise<boolean> => true)
   const dismissed = vi.fn(async (_id: AccountNotificationId): Promise<boolean> => true)
@@ -63,7 +65,7 @@ it('reads immediately and starts the next delay only after the current request s
   expect(read).toHaveBeenCalledTimes(1)
   await vi.advanceTimersByTimeAsync(TIMING.pollIntervalMs * 3)
   expect(read).toHaveBeenCalledTimes(1)
-  finish(null)
+  finish({ notifications: [], nextPollAfterSeconds: TIMING.pollIntervalMs / 1_000 })
   await vi.advanceTimersByTimeAsync(0)
   await vi.advanceTimersByTimeAsync(TIMING.pollIntervalMs - 1)
   expect(read).toHaveBeenCalledTimes(1)
@@ -72,9 +74,24 @@ it('reads immediately and starts the next delay only after the current request s
   controller.end()
 })
 
-it('reads the initial delay when scheduling each read until the server provides one', async () => {
+it('pauses on a Host refusal until an explicit refresh and resumes with a valid batch', async () => {
   vi.useFakeTimers()
   const { controller, read } = setup()
+  read.mockResolvedValueOnce(null)
+  controller.begin()
+  await vi.advanceTimersByTimeAsync(TIMING.pollIntervalMs * 3)
+  expect(read).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+  await controller.refresh()
+  await vi.advanceTimersByTimeAsync(TIMING.pollIntervalMs)
+  expect(read).toHaveBeenCalledTimes(3)
+})
+
+it('reads the initial delay when scheduling each read until the server provides one', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  const { controller, read } = setup()
+  read.mockRejectedValue(new Error('temporarily unavailable'))
   controller.begin()
   await vi.advanceTimersByTimeAsync(0)
   // A new initial delay applies from the next scheduled read, not to the read already waiting.

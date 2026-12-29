@@ -19,11 +19,13 @@ const COMMIT = 'b'.repeat(40)
 let home: string
 
 beforeEach(() => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
   home = mkdtempSync(join(tmpdir(), 'dsh-plugin-market-detail-remote-'))
   // Every repository of these tests is public; no test runs Git against a network host.
   vi.spyOn(RepositoryCache.prototype, 'isPublic').mockResolvedValue(true)
 })
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   rmSync(home, { recursive: true, force: true })
@@ -181,4 +183,37 @@ it('serves images beside a read document and maps failures to statuses', async (
   } finally {
     image.mockRestore()
   }
+})
+
+it('allowlisting an index does not grant its Git, repository or npm detail sources', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'market.example')
+  const visibility = vi.spyOn(RepositoryCache.prototype, 'isPublic')
+  const fetch = serve({ [INDEX]: index })
+  const { market } = await mount()
+  expect(await market.readEntryDetail(INDEX, 'bare', '1.0.0', 'en')).toEqual({ status: 'none' })
+  for (const name of ['from-git', 'from-npm']) {
+    expect(await failureOf(market.readEntryDetail(INDEX, name, '1.0.0', 'en'))).toMatchObject({
+      code: 'plugin-market/detail-unavailable', details: { reason: 'denied' },
+    })
+  }
+  expect(fetch.mock.calls.map(call => call[0])).toEqual([INDEX])
+  expect(visibility).not.toHaveBeenCalled()
+})
+
+it('rechecks CDN permissions for images in previously opened documents', async () => {
+  const fetch = serve({
+    [INDEX]: index,
+    'https://cdn.jsdelivr.net/npm/from-npm@2.0.0/README.md': '# npm ![image](a.png)',
+  })
+  const { market, routes } = await mount({ connection: true })
+  const detail = await market.readEntryDetail(INDEX, 'from-npm', '2.0.0', 'en')
+  if (detail.status !== 'found') throw new Error('expected a document')
+  const route = routes.get('/api/plugin-market/detail-file')!
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  fetch.mockClear()
+  const image = await route(new Request(`http://dsh.local/api/plugin-market/detail-file?document=${detail.document}&path=a.png`))
+  expect(image.status).toBe(403)
+  expect(fetch).not.toHaveBeenCalled()
 })

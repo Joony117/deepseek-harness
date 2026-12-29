@@ -85,6 +85,13 @@ it('asks for install-script permission in the words the Plugins page uses in eve
   }
 })
 
+it.each(['https://cdn.example/pixel.png?secret=1', '//cdn.example/i.png'])('keeps remote artwork inert for %s', async (icon) => {
+  const { container } = await shown(props(undefined, { ...available, icon }))
+  expect(container.querySelector('img')).toBeNull()
+  expect(container.innerHTML).not.toContain(icon)
+  expect(container.querySelector('svg')).toBeTruthy()
+})
+
 it('shows decorative artwork inside the details target and falls back if the image fails', async () => {
   const icon = 'data:image/svg+xml,%3Csvg/%3E'
   await shown(props(undefined, { ...available, icon }))

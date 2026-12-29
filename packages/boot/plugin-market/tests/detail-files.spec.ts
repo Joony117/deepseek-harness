@@ -1,5 +1,5 @@
 /** Repository files through GitHub and GitLab single-file APIs, with the clone fallback. */
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DetailFailure } from '@deepseek-ai/dsh-plugin-detail'
 import { repositoryFiles, type RepositoryFileOptions } from '../src/detail-files.ts'
 
@@ -8,7 +8,9 @@ const lifetime = new AbortController().signal
 const options = { timeoutMs: 5000, lifetime }
 const text = (bytes: Uint8Array | undefined): string | undefined => bytes === undefined ? undefined : new TextDecoder().decode(bytes)
 
-afterEach(() => { vi.unstubAllGlobals() })
+// Existing transport fixtures exercise the explicit online mode.
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
 
 /** Answer requests by URL with a fresh response each time; any other URL fails the test. */
 function serve(routes: Record<string, Error | (() => Response)>) {
@@ -104,4 +106,27 @@ it('reports a failed anonymous check as the read\'s failure', async () => {
   await expect(files.read('a.md', 100, signal)).rejects.toMatchObject({ reason: 'network' })
   await expect(files.read('a.md', 100, signal)).rejects.toMatchObject({ reason: 'network' })
   expect(calls).toEqual(['public https://github.com/o/r.git', 'public https://github.com/o/r.git'])
+})
+
+it('checks the raw API and the Git fallback independently on every read', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const fetch = serve({ 'https://raw.githubusercontent.com/o/r/HEAD/a.png': () => new Response('no', { status: 404 }) })
+  const { calls, settings } = clones({ read: 'from local mirror' })
+  for (const repo of [GITHUB, GITLAB, OTHER]) {
+    const files = repositoryFiles(repo, undefined, settings)
+    await expect(files.read('a.png', 100, signal)).rejects.toMatchObject({ reason: 'denied' })
+    await expect(files.readme('', 100, signal)).rejects.toMatchObject({ reason: 'denied' })
+  }
+  expect(fetch).not.toHaveBeenCalled()
+  expect(calls).toEqual([])
+  const files = repositoryFiles(GITHUB, undefined, settings)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'raw.githubusercontent.com')
+  expect(await files.read('a.png', 100, signal)).toBeUndefined()
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(calls).toEqual([])
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'github.com')
+  expect(text(await files.read('a.png', 100, signal))).toBe('from local mirror')
+  expect(fetch).toHaveBeenCalledOnce()
+  expect(calls).toEqual(['read https://github.com/o/r.git undefined a.png'])
 })

@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import { expect, it, vi } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { boot, initProfile, readProfilePatches, type ProfileContext } from '@deepseek-ai/dsh-app-boot'
 import ConfigEditor from '@deepseek-ai/dsh-config-editor'
 import Settings from '@deepseek-ai/dsh-settings'
@@ -72,6 +72,8 @@ class RecordingConnection extends Service {
 
 it('reads a market entry detail document and serves its images through the composed profile', async () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'dsh-plugin-market-detail-')))
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'first.example raw.githubusercontent.com')
+  onTestFinished(() => { vi.unstubAllEnvs() })
   const commit = 'c'.repeat(40)
   const raw = `https://raw.githubusercontent.com/o/r/${commit}/pkg`
   const files: Record<string, string> = {

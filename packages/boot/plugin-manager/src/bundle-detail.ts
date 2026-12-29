@@ -11,6 +11,7 @@ import {
   type DetailFiles, type NpmFileSource,
 } from '@deepseek-ai/dsh-plugin-detail'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
+import { allowedNpmFileSource } from './egress.ts'
 import type { BundleDetail, BundleInfo } from './types.ts'
 
 /** Limits and sources of bundle detail reads. */
@@ -46,7 +47,8 @@ function filesOf(bundle: BundleInfo, preferred: readonly string[], options: Bund
   }
   const version = bundle.installTarget?.version
   if (version === undefined || semver.valid(version) !== version) return undefined
-  const sources = npmFileSourceOrder(options.npmFileSources, preferred)
+  const sources = npmFileSourceOrder(options.npmFileSources, preferred).filter(allowedNpmFileSource)
+  if (sources.length === 0) return undefined
   return npmFiles(bundle.name, version, sources, { timeoutMs: options.timeoutMs, lifetime: options.lifetime })
 }
 

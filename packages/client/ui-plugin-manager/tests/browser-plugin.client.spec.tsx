@@ -90,17 +90,20 @@ async function bench(allows: ((action: string) => boolean) | 'switchable' = () =
     ok: true as const,
     value: { step: 'install' as const, result: { application: 'applied' as const, bundle: 'dsh-navigation-test', version: '2.0.0' } },
   }))
+  const fastest = vi.fn(async () => ({ ok: true as const, value: null }))
+  const registries = vi.fn(() => Promise.resolve({ ok: true as const, value: { registry: null, fallbackRegistries: [], resolved: null } }))
+  const readBundleDetail = vi.fn(() => Promise.resolve({ ok: true as const, value: { status: 'none' as const } }))
   const remote = new TestRemote(ctx, {
     settings: { describe: vi.fn(async () => ({ ok: true as const, value: { writable: true, hasDocument: true, namespaces: [] } })) },
     pluginInventory: { list: vi.fn(() => Promise.resolve({ ok: true as const, value: { entries: [], managementAvailable: true } })) },
-    pluginRegistryProbe: { fastest: vi.fn(async () => ({ ok: true as const, value: null })) },
+    pluginRegistryProbe: { fastest },
     pluginManager: {
       listBundles,
       listPlugins: vi.fn(() => Promise.resolve({ ok: true as const, value: [] })),
       listVersions,
       updateBundle,
-      registries: vi.fn(() => Promise.resolve({ ok: true as const, value: { registry: null, fallbackRegistries: [], resolved: null } })),
-      readBundleDetail: vi.fn(() => Promise.resolve({ ok: true as const, value: { status: 'none' as const } })),
+      registries,
+      readBundleDetail,
     },
   })
   const panelInfo = createSnapshotStore<PanelInfo>({ activePanelId: null })
@@ -111,7 +114,10 @@ async function bench(allows: ((action: string) => boolean) | 'switchable' = () =
   ctx.provide('layout', { panelInfo, selectPanel, beginNavigation: () => new AbortController().signal,
     toggleSidebar: vi.fn(), openRightbar: vi.fn(), closeRightbar: vi.fn() })
   await ctx.plugin(settings).await()
-  return { ctx, slots: ctx.get('slots') as SlotRegistry, locale, listBundles, listVersions, updateBundle, remote, selectPanel, panelInfo, access, clientSync, retryClient }
+  return {
+    ctx, slots: ctx.get('slots') as SlotRegistry, locale, listBundles, listVersions, updateBundle, remote, selectPanel, panelInfo, access,
+    clientSync, retryClient, fastest, registries, readBundleDetail,
+  }
 }
 
 function declare(slots: SlotRegistry): () => void {
@@ -158,6 +164,29 @@ describe('ui-plugin-manager browser plugin', () => {
     expect(navigation.getSnapshot().view).toEqual({ kind: 'tabPage', tab: 'discover', page: 'detail' })
   })
 
+  it('keeps the real browser plugin offline until the Host supplies a lookup permission', async () => {
+    const b = await bench()
+    declare(b.slots)
+    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    const injected: object = b.slots.entries('main')[0]!.inject!()
+    const face = injected as PluginManagerFace
+    b.ctx.pluginNavigation.openList()
+    face.ensure()
+    await vi.waitFor(() => { expect(face.hooks.pluginManager.getSnapshot().status).toBe('ready') })
+    expect(b.listBundles).toHaveBeenCalledOnce()
+    expect(face.hooks.remoteLookupsEnabled.getSnapshot()).toBe(false)
+    b.ctx.pluginNavigation.openBundle('dsh-offered')
+    face.ensureVersions('dsh-offered')
+    face.loadDetail('dsh-offered', '1.0.0', 'en', true)
+    face.openInstall()
+    expect(face.hooks.pluginManager.getSnapshot().install.open).toBe(true)
+    expect(face.hooks.bundleDetails.getSnapshot()).toEqual({})
+    expect(b.fastest).not.toHaveBeenCalled()
+    expect(b.listVersions).not.toHaveBeenCalled()
+    expect(b.registries).not.toHaveBeenCalled()
+    expect(b.readBundleDetail).not.toHaveBeenCalled()
+  })
+
   it('keeps and focuses the upgraded package when mid-update removal events arrive before upgrade completion', async () => {
     const b = await bench()
     declare(b.slots)
@@ -175,7 +204,7 @@ describe('ui-plugin-manager browser plugin', () => {
       currentBundles = [{ ...pkg, version: '2.0.0' }]
       return { ok: true as const, value: { step: 'install' as const, result: { application: 'applied' as const, bundle: pkg.name, version: '2.0.0' } } }
     })
-    await b.ctx.plugin({ inject: [...inject], apply }).await()
+    await b.ctx.plugin({ inject: [...inject], apply }, { remoteLookupsEnabled: createSnapshotStore(true) }).await()
     const entry = b.slots.entries('main')[0]!
     assert(entry.store && 'create' in entry.store)
     const navigation = entry.store.create() as ReturnType<ReturnType<typeof createNavigationStore>['create']>

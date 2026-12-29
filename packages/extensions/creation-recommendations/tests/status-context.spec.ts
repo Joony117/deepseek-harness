@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { agentEvents, type Agent, type PreStepDecision } from '@deepseek-ai/dsh-agent'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -123,4 +123,18 @@ it('keeps accepted work and its retry available across later user messages', asy
   expect(f.current()?.phase).toBe('cancelled')
   expect(await f.act('create')).toEqual({ status: 'accepted' })
   await vi.waitFor(() => { expect(f.startActivation).toHaveBeenCalledTimes(2) })
+})
+
+it('keeps a proposed creation and its dismissal local without installing anything', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected network request'))
+  onTestFinished(() => { fetch.mockRestore(); vi.unstubAllEnvs() })
+  const f = await fixture()
+  await f.propose()
+  expect(await prepare(f)).toEqual({ kind: 'enter', messages: [] })
+  await f.act('dismiss')
+  expect(f.current()?.phase).toBe('dismissed')
+  expect(f.manager.installBundle).not.toHaveBeenCalled()
+  expect(fetch).not.toHaveBeenCalled()
 })

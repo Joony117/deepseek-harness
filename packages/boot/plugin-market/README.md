@@ -24,6 +24,8 @@ English | [中文](README.zh.md)
 <a id="use-this-package"></a>
 ## Use this package
 
+By default, the Host accepts loopback and destinations in the [shared `DSH_EGRESS_ALLOW_HOSTS` list](../../util/http-proxy/README.md). It checks the host and port separately for each index, repository, SSH fallback, raw file API and npm CDN. A denied index returns `plugin-market/fetch-failed` before any request. Set `DSH_LOCAL_ONLY=0` to permit external hosts.
+
 The optional [custom plugin indexes bundle](../../experimental/plugin-market-bundle/README.md) mounts the service as the `plugin-market` row; shipped profiles leave the bundle off. Like `plugin-manager`, the row is disabled without a profile, and it waits for `pluginManager`. No index source is configured by default, so the Host sends no index request until a user adds one.
 
 | Config | Default | Meaning |

@@ -4,9 +4,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { PassThrough } from 'node:stream'
-import { expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
 import { getDshRuntimeVersion, initProfile, readProfileManifest } from '@deepseek-ai/dsh-app-boot'
 import { anchorPathSpec, readProfileRegistry, runPluginCommand, runProfilePnpm, viewProfilePackage } from '../src/operations.ts'
+
+// Existing transport fixtures exercise the explicit online mode.
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+afterEach(() => { vi.unstubAllEnvs() })
 
 /** The manifest fields an inspection prints. */
 const VIEW_FIELDS = ['name', 'version', 'description', 'dsh'] as const
@@ -1110,4 +1114,26 @@ it('uses application-owned executable arguments and environment for package oper
   expect(command.run).toHaveBeenLastCalledWith(runtime.command,
     [...runtime.args, 'view', 'example', 'name', 'version', 'description', 'dsh', '--json', '--config.fetch-retries=0'],
     expect.objectContaining({ env: expect.objectContaining(runtime.env) as unknown }))
+})
+
+it('checks all direct sources before pnpm preflight and forces local installs and repairs offline', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const { context, dir } = fixture()
+  const options = { execution: 'service' as const, outputBytes: 8192 }
+  const registry = 'http://localhost:4873/'
+  for (const args of [['view', 'plugin'], ['info', 'pkg', '--registry=https://registry.example'],
+    ['add', 'plugin'], ['add', 'pkg', 'github:org/repo', '--registry=' + registry],
+    ['add', 'name@https://remote.example/pkg.tgz', '--registry=' + registry], ['add', 'https://remote.example/pkg.tgz']]) {
+    const result = await runProfilePnpm(context, args, options)
+    expect(result.exitCode).toBe(1)
+    expect(result.output).toContain('DSH_LOCAL_ONLY')
+  }
+  const view = await viewProfilePackage(dir, 'pkg', { fields: VIEW_FIELDS, timeoutMs: 500, registry: 'https://remote.example' })
+  expect(view.exitCode).toBe(1)
+  expect(view.stderr).toContain('DSH_LOCAL_ONLY')
+  expect(command.run).not.toHaveBeenCalled()
+  await runProfilePnpm(context, ['add', './local'], options)
+  expect(command.run).toHaveBeenCalledExactlyOnceWith('pnpm', expect.anything(), expect.anything())
+  expect(command.run.mock.calls[0]?.[2]).toMatchObject({ env: { pnpm_config_offline: 'true', npm_config_offline: 'true' } })
 })

@@ -16,7 +16,7 @@ import { ChatSettingsSchema as ChatConfig } from '../../ui-chat/src/chat-setting
 import { DeveloperToolsSettingsSchema as SettingsConfig } from '../../ui-settings/src/developer-tools-settings.ts'
 import type { DesktopOnboardingInjected } from '../src/client/DesktopOnboardingEntry.tsx'
 import type { AccountSectionInjected } from '../src/client/AccountSection.tsx'
-import { CONTACT_CONFIG_GLOBAL } from '../src/contact-config.ts'
+import { CONTACT_CONFIG_GLOBAL, REMOTE_AVATARS_GLOBAL } from '../src/contact-config.ts'
 import { AccountPlatformHost } from '../src/client/AccountPlatformHost.tsx'
 import type { AccountPlatformHostInjected } from '../src/client/AccountPlatformHost.tsx'
 import { AccountQuotaNotice } from '../src/client/AccountQuotaNotice.tsx'
@@ -123,7 +123,7 @@ it('claims account balance notices from the frame-wide quota chain and declines 
   expect(select({ ...notice, code: 'QUOTA' })).toBeNull()
 }, 60_000)
 
-it('shares account actions across seats, publishes dialog ownership, and opens contextual support', async ({ start }) => {
+it('shares account actions across seats, publishes dialog ownership, and opens support without linking the signed-in account', async ({ start }) => {
   vi.stubGlobal(CONTACT_CONFIG_GLOBAL, { contactFormUrl: 'https://example.test/form/?prefill_device_model=old&hide_device_model=1', contactSource: 'harness' })
   const open = vi.spyOn(window, 'open').mockReturnValue(null)
   vi.stubGlobal('dshDesktop', {})
@@ -145,8 +145,7 @@ it('shares account actions across seats, publishes dialog ownership, and opens c
   expect(listener).toHaveBeenCalledTimes(2)
   actions.contactUs()
   const signedOut = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(signedOut.searchParams.has('prefill_uid')).toBe(false)
-  expect(signedOut.searchParams.get('hide_uid')).toBe('1')
+  expect(signedOut.href).toBe('https://example.test/form/')
   c.mock.remote.account.getProfile.mockResolvedValue(ok(profile))
   c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().details?.profile).toEqual(profile) })
@@ -155,66 +154,46 @@ it('shares account actions across seats, publishes dialog ownership, and opens c
   expect(resolveSlotLabel(entry.options.label)).toBe('Account')
   actions.contactUs()
   const support = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(support.searchParams.get('prefill_uid')).toBe('account-user')
-  expect(support.searchParams.get('hide_uid')).toBe('1')
-  expect(support.searchParams.get('hide_harness_version')).toBe('1')
-  expect(support.searchParams.get('prefill_harness_version')).toBe('0.0.0-test')
-  expect(support.searchParams.get('hide_device_info')).toBe('1')
-  expect(support.searchParams.get('prefill_device_info')).toBe(`${navigator.userAgent}; screen_resolution=3024x1964`)
-  expect(support.searchParams.has('prefill_device_model')).toBe(false)
-  expect(support.searchParams.has('hide_device_model')).toBe(false)
-  for (const field of ['os_version', 'device_brand', 'app_locale', 'screen_resolution']) {
-    expect(support.searchParams.has(`prefill_${field}`)).toBe(false)
-    expect(support.searchParams.has(`hide_${field}`)).toBe(false)
-  }
-  expect(support.searchParams.has('prefill_app_version')).toBe(false)
+  expect(support.href).toBe(signedOut.href)
+  expect(open).toHaveBeenLastCalledWith(signedOut.href, '_blank', 'noopener,noreferrer')
   c.mock.streams.push('account/watch', { type: 'snapshot', state: view })
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().view).toEqual(view) })
   actions.contactUs()
   const signedOutAgain = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(signedOutAgain.searchParams.has('prefill_uid')).toBe(false)
-  expect(signedOutAgain.searchParams.get('hide_uid')).toBe('1')
+  expect(signedOutAgain.href).toBe(signedOut.href)
   await c.unload(SELF)
   expect(c.ctx.slots.entries('settings.launcher')).toHaveLength(0)
 }, 60_000)
 
-it('prefills the native device description from the Desktop bridge on every click', async ({ start }) => {
+it('opens feedback directly on each click without reading native hardware or screen metadata', async ({ start }) => {
   const open = vi.spyOn(window, 'open').mockReturnValue(null)
   const deviceInfo = vi.fn(async () => 'platform=darwin; os=15.0; app_arch=arm64; cpu=Apple M3; memory_gib=16.0')
   vi.stubGlobal('dshDesktop', { deviceInfo })
-  const c = await start()
-  const actions = operations(c)
+  const actions = operations(await start())
   actions.contactUs()
-  await vi.waitFor(() => { expect(open).toHaveBeenCalledOnce() })
-  const first = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(first.searchParams.get('prefill_device_info'))
-    .toBe('platform=darwin; os=15.0; app_arch=arm64; cpu=Apple M3; memory_gib=16.0; screen_resolution=3024x1964')
-  expect(first.searchParams.get('hide_device_info')).toBe('1')
-  deviceInfo.mockResolvedValue('platform=win32; os=10.0; app_arch=x64; memory_gib=32.0')
   vi.stubGlobal('screen', { width: 1920, height: 1080 })
   vi.stubGlobal('devicePixelRatio', 1)
   actions.contactUs()
-  await vi.waitFor(() => { expect(open).toHaveBeenCalledTimes(2) })
-  expect(new URL(String(open.mock.calls.at(-1)![0])).searchParams.get('prefill_device_info'))
-    .toBe('platform=win32; os=10.0; app_arch=x64; memory_gib=32.0; screen_resolution=1920x1080')
-  expect(deviceInfo).toHaveBeenCalledTimes(2)
+  expect(open).toHaveBeenCalledTimes(2)
+  expect(deviceInfo).not.toHaveBeenCalled()
+  for (const [href] of open.mock.calls) {
+    expect(new URL(String(href)).search).toBe('')
+    expect(String(href)).not.toContain(navigator.userAgent)
+  }
 }, 60_000)
 
-it('opens the questionnaire with screen resolution when the native read fails', async ({ start }) => {
+it('opens feedback without reading a failing native bridge or waiting for a reply', async ({ start }) => {
   const open = vi.spyOn(window, 'open').mockReturnValue(null)
   const deviceInfo = vi.fn(async (): Promise<string> => { throw new Error('platform ipc unavailable') })
   vi.stubGlobal('dshDesktop', { deviceInfo })
   const c = await start()
   operations(c).contactUs()
-  await vi.waitFor(() => { expect(open).toHaveBeenCalledOnce() })
-  const url = new URL(String(open.mock.calls.at(-1)![0]))
-  expect(url.searchParams.get('prefill_device_info')).toBe('screen_resolution=3024x1964')
-  expect(url.searchParams.get('hide_device_info')).toBe('1')
-  expect(url.searchParams.has('prefill_app_locale')).toBe(false)
-  expect(deviceInfo).toHaveBeenCalledOnce()
+  expect(open).toHaveBeenCalledOnce()
+  expect(new URL(String(open.mock.calls[0]![0])).search).toBe('')
+  expect(deviceInfo).not.toHaveBeenCalled()
 }, 60_000)
 
-it('reports the account sampled by the click when a native read outlasts a sign-out', async ({ start }) => {
+it('cannot report an earlier account when a pending native read outlasts a sign-out', async ({ start }) => {
   const open = vi.spyOn(window, 'open').mockReturnValue(null)
   const device = Promise.withResolvers<string>()
   vi.stubGlobal('dshDesktop', { deviceInfo: vi.fn(() => device.promise) })
@@ -228,10 +207,11 @@ it('reports the account sampled by the click when a native read outlasts a sign-
   await vi.waitFor(() => { expect(actions.hooks.account.getSnapshot().view).toEqual(view) })
   device.resolve('platform=darwin; os=15.0; app_arch=arm64; memory_gib=16.0')
   await vi.waitFor(() => { expect(open).toHaveBeenCalledOnce() })
-  expect(new URL(String(open.mock.calls.at(-1)![0])).searchParams.get('prefill_uid')).toBe('account-user')
+  expect(new URL(String(open.mock.calls.at(-1)![0])).search).toBe('')
 }, 60_000)
 
 it('publishes one avatar load and retries it through the shared Settings refresh action', async ({ start }) => {
+  vi.stubGlobal(REMOTE_AVATARS_GLOBAL, true)
   const images: HTMLImageElement[] = []
   vi.stubGlobal('Image', function () {
     const image = document.createElement('img')
@@ -460,6 +440,8 @@ it('re-reads profile and balance but no bonus for the onboarding recharge return
   vi.stubGlobal('dshPlatform', { open: vi.fn(), setBounds: vi.fn(), close: vi.fn() })
   await c.reload(SELF)
   const actions = operations(c)
+  // The privacy-first roster can omit analytics. Exercise the optional integration explicitly.
+  if (!c.ctx.get('productAnalytics')) c.ctx.provide('productAnalytics', { track: vi.fn() } as never)
   const track = vi.spyOn(c.ctx.productAnalytics, 'track')
   expect(actions).not.toHaveProperty('track')
   const onboarding = injectedOf(c.ctx.slots.entries('shell.overlay')

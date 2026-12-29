@@ -15,6 +15,7 @@ import type { AccountNotificationsOwnerProps } from '../src/client/account-ui.ts
 import type {} from '../src/client/index.ts'
 import { en, zh, type AccountKey } from '../src/client/locales.ts'
 import css from '../src/client/AccountSection.module.css'
+import { REMOTE_AVATARS_GLOBAL } from '../src/contact-config.ts'
 import type { AccountAvatarSnapshot } from '../src/client/account-avatar.ts'
 import { createDocumentPortal } from '@deepseek-ai/dsh-client-ui-renderer/src/client/document-portal.tsx'
 
@@ -435,10 +436,28 @@ it.each([
   expect(screen.getByRole('button', { name: en.menu }).textContent).toBe(expected)
 })
 
+it('keeps an already-ready remote avatar inert without the host opt-in', async () => {
+  const { AccountAvatar } = await import('../src/client/AccountAvatar.tsx')
+  const view = render(<AccountAvatar avatar={{ status: 'ready', url: 'https://example.test/avatar.png' }} avatarFailed={vi.fn()} />)
+  expect(view.container.querySelector('img')).toBeNull()
+  expect(view.container.querySelector('svg')).not.toBeNull()
+})
+
+it('uses the Host avatar exceptions for a ready picture only at its allowed destination', async () => {
+  const { AccountAvatar } = await import('../src/client/AccountAvatar.tsx')
+  vi.stubGlobal(REMOTE_AVATARS_GLOBAL, [{ host: '*.pictures.test', port: '443' }])
+  const avatarFailed = vi.fn()
+  const url = 'https://cdn.pictures.test/avatar.png'
+  const view = render(<AccountAvatar avatar={{ status: 'ready', url }} avatarFailed={avatarFailed} />)
+  expect(view.container.querySelector('img')?.src).toBe(url)
+  view.rerender(<AccountAvatar avatar={{ status: 'ready', url: 'https://cdn.pictures.test:8443/' }} avatarFailed={avatarFailed} />)
+  expect(view.container.querySelector('img')).toBeNull()
+})
+
 it('shows the same shared picture outcome in settings and the sidebar', async () => {
-  const avatar: AccountAvatarSnapshot = { status: 'ready', url: 'https://example.test/avatar.png' }
+  const avatar: AccountAvatarSnapshot = { status: 'ready', url: 'http://localhost:8100/avatar.png' }
   const operations = mount({ status: 'credential-stored', attempt: null }, en, {
-    profile: { status: 'ready', value: { id: null, name: 'User', contact: null, avatarUrl: 'https://example.test/avatar.png' } },
+    profile: { status: 'ready', value: { id: null, name: 'User', contact: null, avatarUrl: 'http://localhost:8100/avatar.png' } },
   }, undefined, avatar)
   const { AccountMenu } = await import('../src/client/AccountMenu.tsx')
   render(<AccountMenu {...({} as GlobalStandardProps)} {...operations} settingsOpen={false}
@@ -447,7 +466,7 @@ it('shows the same shared picture outcome in settings and the sidebar', async ()
     wide openSettings={() => {}} openOnboarding={() => {}} t={key => en[key as AccountKey]} />)
   const images = document.querySelectorAll('img')
   expect(images).toHaveLength(2)
-  for (const image of images) expect(image.getAttribute('src')).toBe('https://example.test/avatar.png')
+  for (const image of images) expect(image.getAttribute('src')).toBe('http://localhost:8100/avatar.png')
   for (const image of images) fireEvent.error(image)
   expect(operations.avatarFailed).toHaveBeenCalledTimes(2)
   expect(operations.avatarFailed).toHaveBeenCalledWith(avatar)
@@ -459,11 +478,11 @@ it.each(['loading', 'failed'] as const)('shows fallback until the shared avatar 
   const view = render(<AccountAvatar avatar={undefined} avatarFailed={avatarFailed} />)
   expect(view.container.querySelector('img')).toBeNull()
   expect(view.container.querySelector('svg')).not.toBeNull()
-  view.rerender(<AccountAvatar avatar={{ url: 'https://example.test/avatar.png', status }} avatarFailed={avatarFailed} />)
+  view.rerender(<AccountAvatar avatar={{ url: 'http://localhost:8100/avatar.png', status }} avatarFailed={avatarFailed} />)
   expect(view.container.querySelector('img')).toBeNull()
   expect(view.container.querySelector('svg')).not.toBeNull()
-  view.rerender(<AccountAvatar avatar={{ url: 'https://example.test/avatar.png', status: 'ready' }} avatarFailed={avatarFailed} />)
-  expect(view.container.querySelector('img')!.getAttribute('src')).toBe('https://example.test/avatar.png')
+  view.rerender(<AccountAvatar avatar={{ url: 'http://localhost:8100/avatar.png', status: 'ready' }} avatarFailed={avatarFailed} />)
+  expect(view.container.querySelector('img')!.getAttribute('src')).toBe('http://localhost:8100/avatar.png')
   view.rerender(<AccountAvatar avatar={undefined} avatarFailed={avatarFailed} />)
   expect(view.container.querySelector('img')).toBeNull()
 })

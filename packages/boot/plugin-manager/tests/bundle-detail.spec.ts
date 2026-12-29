@@ -7,11 +7,13 @@ import { Service, type Context } from '@deepseek-ai/cordis'
 import { boot, getDshRuntimeVersion, initProfile, loadProfileDirectory, readProfileManifest, readProfilePatches, type ProfileContext } from '@deepseek-ai/dsh-app-boot'
 import { OFFICIAL_ON_DEMAND_CATALOG } from '@deepseek-ai/dsh-official-bundles'
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
-import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
 import PluginManager, { type Config } from '../src/index.ts'
 import * as operations from '../src/operations.ts'
 
-afterEach(() => { vi.unstubAllGlobals() })
+// Existing transport fixtures exercise the explicit online mode.
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
 
 /** The `connection` Fetch route registry, recording the routes the manager registers. */
 class RecordingConnection extends Service {
@@ -184,4 +186,20 @@ it('reports a listed bundle whose directory is gone, and keeps failures other th
   await expect(manager.readBundleDetail('documented', 'en')).rejects.toThrow('bug')
   vi.restoreAllMocks()
   expect((await image('bundle=documented&document=guide%2FDETAIL.md&path=img%2Fshot.svg')).status).toBe(200)
+})
+
+it('skips every remote document and image CDN by default and permits just the selected host', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const fetch = vi.fn((_url: string) => Promise.resolve(new Response('missing', { status: 404 })))
+  vi.stubGlobal('fetch', fetch)
+  const { manager, image } = await fixture()
+  const name = OFFICIAL_ON_DEMAND_CATALOG[0]!.packageName
+  expect(await manager.readBundleDetail(name, 'en')).toEqual({ status: 'none' })
+  const query = `bundle=${encodeURIComponent(name)}&document=README.md&path=a.png&sources=npmmirror`
+  expect((await image(query)).status).toBe(404)
+  expect(fetch).not.toHaveBeenCalled()
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'unpkg.com')
+  expect((await image(query)).status).toBe(404)
+  expect(fetch.mock.calls.map(call => new URL(call[0]).hostname)).toEqual(['unpkg.com'])
 })

@@ -24,6 +24,7 @@ const signal = new AbortController().signal
 const text = (bytes: Uint8Array | undefined): string => new TextDecoder().decode(bytes)
 
 beforeEach(() => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
   // Git quotes fixture paths in the refusals the cache classifies, and the cache reads a network failure word such as
   // `SSL` or `TLS` anywhere in that output (#9255). The random part of the root is hexadecimal, which spells none of
   // these words; the letters `mkdtemp` draws can.
@@ -42,13 +43,17 @@ afterEach(async () => {
 })
 
 function git(cwd: string, ...args: string[]): string {
+  return runGit(cwd, args)
+}
+
+function runGit(cwd: string, args: string[], input?: string): string {
   // Fixture Git ignores inherited overrides and user configuration. Background maintenance stays disabled.
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')))
   return execFileSync('git', [
     '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false',
     '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args,
   ], {
-    cwd, encoding: 'utf8',
+    cwd, input, encoding: 'utf8',
     env: { ...env, HOME: join(root, 'home'), XDG_CONFIG_HOME: join(root, 'home'), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
   }).trim()
 }
@@ -65,14 +70,19 @@ function dirSize(dir: string): number {
     .reduce((sum, entry) => sum + (entry.isFile() ? entry.size : 0), 0)
 }
 
-/** A repository with `files` committed on its default branch, served as a `file:` URL. */
-function repository(name: string, files: Record<string, string | Uint8Array>): { url: string; commit: string; dir: string } {
+function initRepository(name: string): string {
   const dir = join(root, 'sources', name)
   mkdirSync(dir, { recursive: true })
   git(dir, 'init', '--quiet', '--initial-branch=main')
   // A partial fetch from a local repository needs the server side to accept object filters.
   git(dir, 'config', 'uploadpack.allowFilter', 'true')
   git(dir, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+  return dir
+}
+
+/** A repository with `files` committed on its default branch, served as a `file:` URL. */
+function repository(name: string, files: Record<string, string | Uint8Array>): { url: string; commit: string; dir: string } {
+  const dir = initRepository(name)
   for (const [path, contents] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     writeFileSync(join(dir, path), contents)
@@ -247,6 +257,20 @@ it('reports a repository Git cannot fetch as denied', async () => {
   await expect(repositories.read(source.url, source.commit, 'README.md', 100, signal)).resolves.toBeDefined()
 })
 
+it('does not switch a detail clone to SSH when only the HTTPS port is permitted', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'git.example:8443')
+  const source = repository('only-https', { 'README.md': 'over ssh', 'icon.png': 'image' })
+  writeFileSync(join(root, 'home', '.gitconfig'), `[url "${source.url}"]\n insteadOf = ssh://git@git.example/team/plugin.git\n`)
+  const url = 'https://git.example:8443/team/plugin.git'
+  const repositories = cache()
+  await expectRejection(repositories.read(url, undefined, 'README.md', 100, signal), { reason: 'denied' }, 'DSH_EGRESS_ALLOW_HOSTS')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'git.example:8443 git.example:22')
+  expect(text(await repositories.read(url, undefined, 'README.md', 100, signal))).toBe('over ssh')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'git.example:8443')
+  await expectRejection(repositories.read(url, source.commit, 'icon.png', 100, signal), { reason: 'denied' }, 'DSH_EGRESS_ALLOW_HOSTS')
+})
+
 it('fetches over SSH when Git refuses the https URL, and reports the https refusal when SSH also fails', async () => {
   const source = repository('ssh', { 'README.md': 'over ssh', 'a.png': 'png' })
   // The cache allows no https transport, so Git refuses every https URL; the SSH form, without the https port, reaches the source.
@@ -302,8 +326,17 @@ it('stops a fetch once the repository grows past its limit, and deletes the repo
 })
 
 it('refuses a repository that a completed fetch left past its limit', async () => {
-  // Distinct files make distinct trees, so the fetch adds one tree object per directory.
-  const source = repository('e2', Object.fromEntries(Array.from({ length: 1000 }, (_value, index) => [`dir${String(index)}/f.txt`, String(index)])))
+  // Import the same distinct trees without creating 1,000 working directories on disk.
+  const dir = initRepository('e2')
+  const files = Array.from({ length: 1000 }, (_value, index) => `dir${String(index)}/f.txt`)
+  const entries = files.map((file, index) => {
+    const content = String(index)
+    return `M 100644 inline ${file}\ndata ${String(content.length)}\n${content}\n`
+  })
+  runGit(dir, ['fast-import', '--quiet'], `commit refs/heads/main\ncommitter t <t@example.com> 1 +0000\ndata 4\ninit\n${entries.join('')}\ndone\n`)
+  const source = { url: pathToFileURL(dir).href, commit: git(dir, 'rev-parse', 'HEAD') }
+  expect(git(dir, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n')).toEqual(files.toSorted())
+  expect(new Set(git(dir, 'ls-tree', '--format=%(objectname)', 'HEAD').split('\n')).size).toBe(1000)
   const repositories = cache({ maxRepositoryBytes: 4096, sizePollMs: 3_600_000 })
   await expect(repositories.read(source.url, source.commit, 'dir0/f.txt', 100, signal)).rejects.toMatchObject({ reason: 'too-large' })
   expect(readdirSync(join(root, 'cache'))).toEqual([])
@@ -489,4 +522,17 @@ it('fetches a cached default-branch commit again after eviction, and reports a c
   rmSync(join(root, 'cache', clone as string, 'objects', 'pack'), { recursive: true, force: true })
   rmSync(first.dir, { recursive: true, force: true })
   await expectRejection(repositories.read(first.url, undefined, 'README.md', 100, signal), { reason: 'denied' }, 'git fetch')
+})
+
+it('refuses public checks and repository reads without a request or clone by default', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const fetch = vi.fn()
+  vi.stubGlobal('fetch', fetch)
+  const repositories = cache()
+  const remote = 'https://git.example/team/private.git'
+  await expectRejection(repositories.isPublic(remote), { reason: 'denied' }, 'DSH_LOCAL_ONLY')
+  await expectRejection(repositories.read(remote, undefined, 'README.md', 100, signal), { reason: 'denied' }, 'DSH_LOCAL_ONLY')
+  expect(fetch).not.toHaveBeenCalled()
+  expect(existsSync(join(root, 'cache'))).toBe(false)
 })

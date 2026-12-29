@@ -1,5 +1,36 @@
 /** One account picture load shared by the sidebar and Settings for this plugin lifetime. */
 
+import { REMOTE_AVATARS_GLOBAL } from '../contact-config.ts'
+
+/**
+ * Check the profile image before starting a browser load.
+ * @param url - The URL supplied by the account profile.
+ * @returns Whether both the preloader and the rendered picture may use the source.
+ */
+export function allowedAvatar(url: string): boolean {
+  if (!URL.canParse(url)) return false
+  const target = new URL(url)
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') return false
+  if (target.username || target.password) return false
+  const host = target.hostname.replace(/\.$/u, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host === '[::1]'
+    || /^127(?:\.\d+){3}$/u.test(host) || /^\[::ffff:7f[\da-f]{2}:[\da-f]{1,4}\]$/u.test(host)) return true
+  const page = globalThis as Partial<Record<typeof REMOTE_AVATARS_GLOBAL, unknown>>
+  const permission = page[REMOTE_AVATARS_GLOBAL]
+  if (permission === true) return true
+  if (!Array.isArray(permission)) return false
+  const port = target.port || (target.protocol === 'https:' ? '443' : '80')
+  const hostname = host.replace(/^\[(.*)\]$/u, '$1')
+  return permission.some((entry: unknown) => {
+    if (!entry || typeof entry !== 'object' || !('host' in entry) || typeof entry.host !== 'string') return false
+    if ('port' in entry && entry.port !== port) return false
+    if (!entry.host.startsWith('*.')) return hostname === entry.host
+    const suffix = entry.host.slice(1)
+    return suffix.length > 1 && hostname.length > suffix.length && hostname.endsWith(suffix)
+      && !hostname.startsWith('.') && !/^\d+(?:\.\d+){3}$/u.test(hostname)
+  })
+}
+
 /** Browser image outcome for the latest profile picture URL. */
 export interface AccountAvatarSnapshot {
   /** Profile picture whose browser load produced this state. */
@@ -18,12 +49,12 @@ export class AccountAvatarLoader {
   constructor(private readonly publish: (snapshot: AccountAvatarSnapshot | undefined) => void) {}
 
   /**
-   * Load a changed URL once; an absent or empty URL clears the picture.
+   * Load a changed URL once. An absent or denied URL clears the picture.
    * @param url - latest successful profile's picture, absent when no picture is available.
    */
   setUrl(url: string | null | undefined): void {
     if (this.disposed) return
-    const source = url || undefined
+    const source = url && allowedAvatar(url) ? url : undefined
     if (this.snapshot?.url === source) return
     if (source === undefined) {
       this.detach()
@@ -34,7 +65,7 @@ export class AccountAvatarLoader {
 
   /** Retry a failed picture once; successful and pending loads remain shared. */
   retry(): void {
-    if (!this.disposed && this.snapshot?.status === 'failed') this.load(this.snapshot.url)
+    if (!this.disposed && this.snapshot?.status === 'failed' && allowedAvatar(this.snapshot.url)) this.load(this.snapshot.url)
   }
 
   /**

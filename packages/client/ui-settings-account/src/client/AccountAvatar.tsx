@@ -1,6 +1,6 @@
 /** Shared account picture with an icon fallback for missing or unavailable images. */
 import { IconUserOutlineMedium } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { AccountAvatarSnapshot } from './account-avatar.ts'
+import { allowedAvatar, type AccountAvatarSnapshot } from './account-avatar.ts'
 import css from './AccountAvatar.module.css'
 
 /**
@@ -12,7 +12,7 @@ export function AccountAvatar({ avatar, avatarFailed }: {
   avatar: AccountAvatarSnapshot | undefined
   avatarFailed: (snapshot: AccountAvatarSnapshot) => void
 }) {
-  return avatar?.status === 'ready'
+  return avatar?.status === 'ready' && allowedAvatar(avatar.url)
     ? <img className={css.image} src={avatar.url} alt="" referrerPolicy="no-referrer"
       onError={() => { avatarFailed(avatar) }} />
     : <IconUserOutlineMedium size={16} />

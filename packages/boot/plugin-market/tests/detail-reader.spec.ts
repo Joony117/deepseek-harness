@@ -1,5 +1,5 @@
 /** Market entry detail documents: package document, repository README, caching, and images beside a read document. */
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { DetailFailure, readmeName, type DetailFiles } from '@deepseek-ai/dsh-plugin-detail'
 import { DetailReader, manifestRepository, repositoryOf, type DetailLocation } from '../src/detail.ts'
 import type { RepositoryFileOptions } from '../src/detail-files.ts'
@@ -34,7 +34,10 @@ function memory(key: string, contents: Record<string, string>): DetailFiles & { 
 
 const lifetime = new AbortController().signal
 
+// Existing transport fixtures exercise the explicit online mode.
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })

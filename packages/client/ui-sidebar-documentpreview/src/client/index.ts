@@ -130,7 +130,7 @@ export function apply(ctx: ClientContext, config: SyncedConfig<DocumentPreviewCo
   )), 'ui-sidebar-documentpreview: text title')
   registerText(ctx)
   registerMarkdown(ctx)
-  registerHtml(ctx)
+  registerHtml(ctx, config.allowInteractiveHtmlPreview)
   registerImage(ctx)
   registerPdf(ctx)
   registerOffice(ctx, config.office.get() ?? OFFICE_DEFAULTS)

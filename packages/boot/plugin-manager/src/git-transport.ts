@@ -1,7 +1,10 @@
 /** The Git transport an installation of a self-hosted repository uses, chosen by probing access before pnpm starts. */
 import { execa } from 'execa'
+import { isUrlDestinationAllowed } from '@deepseek-ai/dsh-http-proxy'
 import hostedGitInfo from 'hosted-git-info'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
+import { allowedPackageSource, isLocalOnlyMode, LOCAL_ONLY_REASON } from './egress.ts'
+import { PluginManagerError } from './error.ts'
 import type { ParsedInstallSpec } from './install-spec.ts'
 
 /** Deadline and cancellation for each read-only access probe. */
@@ -42,7 +45,8 @@ export function sshGitSpec(spec: ParsedInstallSpec): string | undefined {
  * @returns Whether `git ls-remote` listed the repository's HEAD.
  */
 async function readable(repository: string, dir: string, options: GitTransportOptions): Promise<boolean> {
-  const result = await execa('git', ['-c', 'core.askPass=', 'ls-remote', '--exit-code', '--', repository, 'HEAD'], {
+  const redirects = isLocalOnlyMode() ? ['-c', 'http.followRedirects=false'] : []
+  const result = await execa('git', ['-c', 'core.askPass=', ...redirects, 'ls-remote', '--exit-code', '--', repository, 'HEAD'], {
     cwd: dir,
     env: {
       ...scrubbedParentEnv(), ...options.env, LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never',
@@ -63,10 +67,12 @@ async function readable(repository: string, dir: string, options: GitTransportOp
  * @returns The SSH form when only SSH can read the repository; otherwise the spec unchanged.
  */
 export async function chooseGitTransport(spec: ParsedInstallSpec, dir: string, options: GitTransportOptions): Promise<string> {
+  if (!allowedPackageSource(spec)) throw new PluginManagerError(LOCAL_ONLY_REASON, 'PLUGIN_MANAGER_UNAVAILABLE')
   const ssh = sshGitSpec(spec)
   if (ssh === undefined) return spec.spec
   const strip = (value: string): string => value.replace(/^git\+/i, '').replace(/#.*$/s, '')
   if (await readable(strip(spec.spec), dir, options)) return spec.spec
-  if (options.signal.aborted || !await readable(strip(ssh), dir, options)) return spec.spec
+  const remote = strip(ssh)
+  if (options.signal.aborted || !isUrlDestinationAllowed(remote) || !await readable(remote, dir, options)) return spec.spec
   return ssh
 }

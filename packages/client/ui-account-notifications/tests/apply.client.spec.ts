@@ -212,7 +212,7 @@ it('refreshes balances and notifications immediately on Settings entry', async (
 
 itWithInterval('replaces polling on startup, sign-in and Settings entry and stops on sign-out or unload', async ({ start }) => {
   const c = await start()
-  c.mock.remote.account.getNotifications.mockResolvedValue(ok(null))
+  c.mock.remote.account.getNotifications.mockResolvedValue(ok({ nextPollAfterSeconds: 1, notifications: [] }))
   c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
   await c.flush()
   vi.useFakeTimers()
@@ -358,3 +358,18 @@ it('publishes notification changes through one stable source and releases its su
   expect(source.getSnapshot()).toEqual([])
   expect(listener).not.toHaveBeenCalled()
 })
+
+itWithInterval('does not keep polling or report events when the Host declines notifications', async ({ start }) => {
+  const c = await start()
+  const reads = c.mock.remote.account.getNotifications
+  reads.mockResolvedValue(ok(null))
+  vi.useFakeTimers()
+  try {
+    c.mock.streams.push('account/watch', { type: 'snapshot', state: stored })
+    await c.flush()
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(reads).toHaveBeenCalledOnce()
+    expect(notificationOperations(c).hooks.notices.getSnapshot()).toEqual([])
+    expect(c.mock.remote.account.reportNotificationEvent).not.toHaveBeenCalled()
+  } finally { vi.useRealTimers() }
+}, 60_000)

@@ -1,10 +1,11 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import { updateVolatile } from '@deepseek-ai/cosmokit'
 import { getDshRuntimeVersion } from '@deepseek-ai/dsh-app-boot'
+import { isUrlDestinationAllowed } from '@deepseek-ai/dsh-http-proxy'
 import { DetailFailure } from '@deepseek-ai/dsh-plugin-detail'
 import type { BundleInfo, ListBundlesOptions } from '@deepseek-ai/dsh-plugin-manager/types'
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
-import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest'
 import PluginMarket, { type Config, type MarketQuery } from '../src/index.ts'
 import { parseIndexBody } from '../src/parse.ts'
 import { RepositoryCache } from '../src/repository-cache.ts'
@@ -23,7 +24,9 @@ vi.mock('../src/parse-thread.ts', () => ({
 const URL_A = 'https://market.example/index.json'
 const URL_B = 'https://other.example/index.json'
 
-afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers() })
+// Existing transport fixtures exercise the explicit online mode.
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 function bundle(name: string, fields: Partial<BundleInfo>): BundleInfo {
   return { name, official: false, availability: 'profile', enabled: true, installed: true, optional: false, removable: true, rows: [], overrides: [], ...fields }
@@ -682,4 +685,55 @@ it('gives a new document a new fetch time within the same millisecond', async ()
   const { market } = await mount()
   expect((await read(market, URL_A)).fetchedAt).toBe(1000)
   expect((await read(market, URL_A, true)).fetchedAt).toBe(1001)
+})
+
+it('denies HTTP and Git indexes before fetch or clone, including explicit refresh, by default', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  const indexes = [URL_A, 'git+https://github.com/team/plugins.git', 'git+ssh://git@git.example/team/plugins.git']
+  const { market } = await mount({ indexes })
+  const fetch = serve()
+  const git = vi.spyOn(RepositoryCache.prototype, 'readIndex').mockResolvedValue(undefined)
+  onTestFinished(() => { git.mockRestore() })
+  for (const url of indexes) {
+    const error = await failure(read(market, url, true))
+    expect(error?.code).toBe('plugin-market/fetch-failed')
+    expect(error).toHaveProperty('details.reason', expect.stringContaining('DSH_EGRESS_ALLOW_HOSTS'))
+  }
+  expect(fetch).not.toHaveBeenCalled()
+  expect(git).not.toHaveBeenCalled()
+})
+
+it.each([
+  { rule: '*.example.com', url: 'https://sub.example.com', allowed: true },
+  { rule: '*.example.com', url: 'https://example.com', allowed: false },
+  { rule: 'api.example.com:443', url: 'https://api.example.com', allowed: true },
+  { rule: 'api.example.com:8443', url: 'https://api.example.com', allowed: false },
+  { rule: 'api.example.com:8443', url: 'https://api.example.com:8443', allowed: true },
+])('checks HTTP and Git market indexes at $url against $rule', async ({ rule, url, allowed }) => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', rule)
+  expect(isUrlDestinationAllowed(url)).toBe(allowed)
+  const indexes = [url + '/index.json', 'git+' + url + '/team/plugins.git']
+  const { market } = await mount({ indexes })
+  const fetch = serve(json(index()))
+  const git = vi.spyOn(RepositoryCache.prototype, 'readIndex').mockResolvedValue(new TextEncoder().encode(JSON.stringify(index())))
+  onTestFinished(() => { git.mockRestore() })
+  for (const address of indexes) {
+    if (allowed) expect((await read(market, address)).entries).toEqual([])
+    else expect(await failure(read(market, address))).toHaveProperty('details.reason', expect.stringContaining('DSH_EGRESS_ALLOW_HOSTS'))
+  }
+  expect(fetch).toHaveBeenCalledTimes(allowed ? 1 : 0)
+  expect(git).toHaveBeenCalledTimes(allowed ? 1 : 0)
+})
+
+it('admits local market indexes and exactly allowlisted hosts in local-only mode', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'market.example')
+  const local = 'http://127.0.0.1:8081/index.json'
+  const { market } = await mount({ indexes: [local, URL_A, URL_B] })
+  const fetch = serve(json(index()), json(index()))
+  for (const url of [local, URL_A]) expect((await read(market, url)).entries).toEqual([])
+  expect(await failure(read(market, URL_B))).toMatchObject({ code: 'plugin-market/fetch-failed' })
+  expect(fetch.mock.calls.map(call => call[0])).toEqual([local, URL_A])
 })

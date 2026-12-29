@@ -5,6 +5,8 @@
 import {
   DetailFailure, encodePath, fetchBody, README_NAMES, readmeByName, type DetailFiles, type ReadFile, type RemoteFileOptions,
 } from '@deepseek-ai/dsh-plugin-detail'
+import { isUrlDestinationAllowed } from '@deepseek-ai/dsh-http-proxy'
+import { LOCAL_ONLY_REASON } from '@deepseek-ai/dsh-plugin-manager'
 import type { RepositoryCache } from './repository-cache.ts'
 
 /** A repository as single-file APIs and Git address it. */
@@ -47,6 +49,9 @@ function apiUrl(api: Exclude<FileApi, undefined>, repository: RepositoryRef, ref
 export function repositoryFiles(repository: RepositoryRef, commit: string | undefined, options: RepositoryFileOptions): DetailFiles {
   const api: FileApi = repository.host === 'github.com' ? 'github' : options.gitlabHosts.includes(repository.host) ? 'gitlab' : undefined
   const ref = commit ?? 'HEAD'
+  const canClone = () => isUrlDestinationAllowed(repository.url)
+  const canReadApi = (via: Exclude<FileApi, undefined>) =>
+    isUrlDestinationAllowed(apiUrl(via, repository, ref, ''))
   /** An API read: the bytes, or undefined for an answer that does not distinguish a missing file from a private repository. */
   const fromApi = async (path: string, maxBytes: number, signal: AbortSignal, via: Exclude<FileApi, undefined>) => {
     const body = await fetchBody(apiUrl(via, repository, ref, path), maxBytes, signal, options)
@@ -59,20 +64,24 @@ export function repositoryFiles(repository: RepositoryRef, commit: string | unde
   return {
     key: `git:${repository.url}#${ref}`,
     async read(path, maxBytes, signal) {
-      if (api !== undefined) {
+      if (api !== undefined && canReadApi(api)) {
         const bytes = await fromApi(path, maxBytes, signal, api)
-        if (bytes !== undefined || await options.cache.isPublic(repository.url)) return bytes
+        if (bytes !== undefined || !canClone() || await options.cache.isPublic(repository.url)) return bytes
       }
+      if (!canClone()) throw new DetailFailure('denied', LOCAL_ONLY_REASON)
       return await options.cache.read(repository.url, commit, path, maxBytes, signal)
     },
     async readme(dir, maxBytes, signal) {
-      if (api !== undefined) {
+      if (api !== undefined && canReadApi(api)) {
         const read: ReadFile = (path, max, readSignal) => fromApi(path, max, readSignal, api)
         // The first name settles most lookups; the others are worth asking only where a miss is authoritative.
         const found = await readmeByName(read, dir, maxBytes, signal, README_NAMES.slice(0, 1))
         if (found !== undefined) return found
-        if (await options.cache.isPublic(repository.url)) return await readmeByName(read, dir, maxBytes, signal, README_NAMES.slice(1))
+        if (!canClone() || await options.cache.isPublic(repository.url)) {
+          return await readmeByName(read, dir, maxBytes, signal, README_NAMES.slice(1))
+        }
       }
+      if (!canClone()) throw new DetailFailure('denied', LOCAL_ONLY_REASON)
       return await options.cache.readme(repository.url, commit, dir, maxBytes, signal)
     },
   }

@@ -113,12 +113,9 @@ const ARTWORK_SIZE = 30
 
 /** Decorative artwork shares the title's existing click target when details are available. */
 function PluginTitle({ title, icon, official }: { title: string; icon: string | undefined; official: string }) {
-  const [failedIcon, setFailedIcon] = useState<string>()
   return <>
     <span className={css.icon} aria-hidden="true">
-      {icon === undefined || icon === failedIcon
-        ? <PluginArtworkDefault size={ARTWORK_SIZE} />
-        : <img src={icon} alt="" width={ARTWORK_SIZE} height={ARTWORK_SIZE} onError={() => { setFailedIcon(icon) }} />}
+      <PluginArtworkDefault size={ARTWORK_SIZE} src={icon} />
     </span>
     <span className={css.title}>
       <strong className={css.name}>{title}</strong>

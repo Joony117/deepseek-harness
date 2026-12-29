@@ -9,7 +9,8 @@ import { marketInstallTarget, type MarketIndex, type MarketPlugin, type MarketVe
 import { parseGitMarketIndexSource } from '@deepseek-ai/dsh-plugin-market-index/source'
 import type { BundleInfo } from '@deepseek-ai/dsh-plugin-manager/types'
 // Also declares the `pluginManager` service this one reads bundles from.
-import { pinnedGitOrigin } from '@deepseek-ai/dsh-plugin-manager'
+import { isUrlDestinationAllowed } from '@deepseek-ai/dsh-http-proxy'
+import { allowedNpmFileSource, LOCAL_ONLY_REASON, pinnedGitOrigin } from '@deepseek-ai/dsh-plugin-manager'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import {
@@ -333,8 +334,23 @@ export default class PluginMarket extends TypertRemoteService {
 
   /** The detail location of a published npm version on the configured CDNs, the preferred ones first. */
   private npmLocation(name: string, version: string, repository: RepositoryLocation | 'manifest', preferred: readonly string[]): DetailLocation {
-    const sources = npmFileSourceOrder(this.config.detailNpmFileSources, preferred)
-    return { dir: '', repository, files: npmFiles(name, version, sources, { timeoutMs: this.config.fetchTimeoutMs, lifetime: this.lifetime.signal }) }
+    const sources = npmFileSourceOrder(this.config.detailNpmFileSources, preferred).filter(allowedNpmFileSource)
+    if (sources.length === 0) return { dir: '', repository }
+    const options = { timeoutMs: this.config.fetchTimeoutMs, lifetime: this.lifetime.signal }
+    // DetailReader retains the file reader for later image requests, even after policy changes.
+    const current = () => {
+      const permitted = sources.filter(allowedNpmFileSource)
+      if (!permitted.length) throw new DetailFailure('denied', LOCAL_ONLY_REASON)
+      return npmFiles(name, version, permitted, options)
+    }
+    return {
+      dir: '', repository,
+      files: {
+        key: current().key,
+        read: (path, maxBytes, signal) => current().read(path, maxBytes, signal),
+        readme: (dir, maxBytes, signal) => current().readme(dir, maxBytes, signal),
+      },
+    }
   }
 
   private async readDetail(location: DetailLocation, languages: readonly string[], refresh: boolean): Promise<PluginDetail> {
@@ -430,6 +446,7 @@ export default class PluginMarket extends TypertRemoteService {
     const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeoutMs)])
     const failed = (reason: string, cause?: unknown): RemoteError =>
       new RemoteError('plugin-market/fetch-failed', `Could not fetch ${url}: ${reason}`, { url, reason }, { cause })
+    if (!isUrlDestinationAllowed(git ? url.slice(4) : url)) throw failed(LOCAL_ONLY_REASON)
     const bytes = git ? await this.readGitIndex(url, signal, failed) : await this.fetchIndexBody(url, signal, failed)
     const result = await parseIndexInWorker(bytes, url, this.lifetime.signal).catch((error: unknown) => {
       throw failed(messageOf(error), error)

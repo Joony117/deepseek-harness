@@ -348,16 +348,16 @@ describe('MarkdownText', () => {
     expect(screen.getByRole('button', { name: 'Copy code' })).toBeTruthy()
   })
 
-  it('renders absolute HTTP(S) images with bounded presentation', () => {
+  it('renders explicit loopback images with bounded presentation', () => {
     const markdown = [
-      '![secure diagram](https://example.com/secure.png)',
-      '![plain diagram](http://example.com/plain.png)',
+      '![plot diagram](http://127.0.0.1:47100/plot.png)',
+      '![plain diagram](http://localhost/plain.png)',
     ].join('\n\n')
     const { container } = render(<MarkdownText text={markdown} />)
     const images = [...container.querySelectorAll('img')]
     expect(images.map(image => image.getAttribute('src'))).toEqual([
-      'https://example.com/secure.png',
-      'http://example.com/plain.png',
+      'http://127.0.0.1:47100/plot.png',
+      'http://localhost/plain.png',
     ])
     for (const image of images) {
       expect(image.getAttribute('loading')).toBe('lazy')
@@ -383,8 +383,8 @@ describe('MarkdownText', () => {
       '<img src="x" onerror="globalThis.compromised = true">',
       '[script](javascript:alert(1)) [relative](/settings)',
       '[mail](mailto:dev@example.com) [web](http://example.com) [upper](HTTPS://example.com)',
-      '![relative diagram](private.png)',
-      '![absolute diagram](/workspace/private.png)',
+      '![relative diagram](//external.example/private.png)',
+      '![absolute diagram](https://external.example/private.png)',
       '![file diagram](file:///workspace/private.png)',
       '![script diagram](javascript:alert(1))',
       '![mail diagram](mailto:dev@example.com)',

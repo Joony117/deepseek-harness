@@ -14,6 +14,7 @@ import {
 import { PROFILE_TEMPLATES, DEFAULT_PROFILE_BUNDLES } from '@deepseek-ai/dsh-official-bundles'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { parseInstallSpec } from './install-spec.ts'
+import { allowedPackageSource, allowedRegistry, isLocalOnlyMode, LOCAL_ONLY_REASON } from './egress.ts'
 import { awaitTreeGone, leadsOwnGroup, treeAlive, type RunTree } from './run-tree.ts'
 import { incompatiblePlugin } from './failure.ts'
 import type { IncompatiblePlugin, PackageResult, Registry } from './types.ts'
@@ -153,6 +154,9 @@ async function drainWithin(collectors: readonly Promise<void>[], ms: number): Pr
     clearTimeout(timer)
   }
 }
+
+/** Disable both package downloads and automatic package manager bootstrapping. */
+const OFFLINE_ENV = { pnpm_config_offline: 'true', npm_config_offline: 'true', COREPACK_ENABLE_NETWORK: '0' }
 
 /** Install commands that take the packages to install as positionals. */
 const INSTALL_COMMANDS = new Set(['add', 'install', 'i'])
@@ -364,7 +368,27 @@ export async function runProfilePnpm(
   const exemptions = readProfileVersionExemptions(dir)
   // The run's own registry flags, so the lookup asks the registry the installation will use.
   const registryFlags = args.filter(argument => argument.startsWith('--registry='))
-  for (const raw of namedSpecs(args)) {
+  const specs = namedSpecs(args)
+  if (isLocalOnlyMode()) {
+    const registry = registryFlags.at(-1)?.slice('--registry='.length)
+    const allowed = allowedRegistry(registry)
+    const command = args.find(argument => !argument.startsWith('-'))
+    if (command && ['view', 'show', 'info', 'search', 'outdated'].includes(command) && !allowed) {
+      return await rejected([LOCAL_ONLY_REASON], 'no registry was queried')
+    }
+    if (!allowed) Object.assign(environment, OFFLINE_ENV)
+    // Decide on every target before the first compatibility lookup. A failed
+    // lookup is normally recoverable, a denied destination is not.
+    for (const raw of specs) {
+      let target
+      try { target = parseInstallSpec(anchorPathSpec(raw, context.cwd)) }
+      catch (_invalidTarget) { return await rejected([LOCAL_ONLY_REASON], 'nothing was installed') }
+      if (!allowedPackageSource(target) || (target.kind === 'registry' && !allowed)) {
+        return await rejected([LOCAL_ONLY_REASON], 'nothing was installed')
+      }
+    }
+  }
+  for (const raw of specs) {
     // A spec whose manifest cannot be read or validated is left to the run itself and to the check
     // after installation, which reports what it could not validate.
     try {
@@ -550,7 +574,9 @@ export async function runProfilePnpm(
         const hadLockfile = savedFiles.some(file => file.path.endsWith('pnpm-lock.yaml') && file.text !== undefined)
         const repair = ['install', hadLockfile ? '--frozen-lockfile' : '--config.lockfile=false']
         const repairing = execa(options.command ?? 'pnpm', [...options.args ?? [], ...repair], {
-          cwd: dir, env: environment, extendEnv: false, reject: false, stdin: 'ignore',
+          // Repair drops the original --registry flag. Never fall back to an implicit remote registry.
+          cwd: dir, env: isLocalOnlyMode() ? { ...environment, ...OFFLINE_ENV } : environment,
+          extendEnv: false, reject: false, stdin: 'ignore',
           ...options.idleTimeoutMs === undefined ? {} : { timeout: options.idleTimeoutMs },
         })
         await recordRun(dir, { pid: repairing.pid, grouped: false })
@@ -652,7 +678,8 @@ export async function readProfileRegistry(
   dir: string, options: { command?: string; args?: readonly string[]; env?: Readonly<Record<string, string>>; timeoutMs: number },
 ): Promise<string | null> {
   const result = await execa(options.command ?? 'pnpm', [...options.args ?? [], 'config', 'get', 'registry'], {
-    cwd: dir, env: { ...scrubbedParentEnv(), ...options.env }, extendEnv: false, reject: false, stdin: 'ignore', timeout: options.timeoutMs,
+    cwd: dir, env: { ...scrubbedParentEnv(), ...options.env, ...isLocalOnlyMode() ? OFFLINE_ENV : {} },
+    extendEnv: false, reject: false, stdin: 'ignore', timeout: options.timeoutMs,
   })
   // The registry is the last line: pnpm may print a notice before it.
   const answer = result.exitCode === 0 ? result.stdout.trim().replace(/^[\s\S]*\n/, '').trim() : ''
@@ -680,6 +707,12 @@ export function registryArguments(registry: Registry): string[] {
  * @returns pnpm's exit, output, and how the lookup ended.
  */
 export async function viewProfilePackage(dir: string, spec: string, options: PackageViewOptions): Promise<PackageViewResult> {
+  if (isLocalOnlyMode()) {
+    const target = parseInstallSpec(spec)
+    if (target.kind !== 'registry' || !allowedPackageSource(target) || !allowedRegistry(options.registry)) {
+      return { exitCode: 1, stdout: '', stderr: LOCAL_ONLY_REASON, timedOut: false }
+    }
+  }
   const result = await execa(options.command ?? 'pnpm', [
     ...options.args ?? [], 'view', spec, ...options.fields, '--json',
     ...registryArguments(options.registry ?? null), '--config.fetch-retries=0',

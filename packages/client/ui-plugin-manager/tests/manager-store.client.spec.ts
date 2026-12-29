@@ -5,6 +5,7 @@
 
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { BundleInfo, ChangeResult, ManagementError, PluginEntryId, PluginInfo, PluginInstallRequestId } from '@deepseek-ai/dsh-api-remotes/client'
+import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { RemoteError } from '@deepseek-ai/dsh-client-test-runtime'
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { PluginTab } from '../src/client/tab-ledger.ts'
@@ -82,7 +83,7 @@ const NO_CONFIG: HostObservable<ConfigLedger> = {
 
 const NO_TABS: HostObservable<readonly PluginTab[]> = { getSnapshot: () => [], subscribe: () => () => {} }
 
-function bench(overrides: Partial<Record<string, ReturnType<typeof vi.fn>>> = {}, enabled = true) {
+function bench(overrides: Partial<Record<string, ReturnType<typeof vi.fn>>> = {}, enabled = true, online = true) {
   const inventory = { list: overrides.inventory ?? vi.fn(() => Promise.resolve(ok({ entries: [], managementAvailable: true }))) }
   const plugins = {
     listBundles: vi.fn<() => Promise<ReturnType<typeof ok<BundleInfo[]>> | ReturnType<typeof refused>>>(
@@ -106,7 +107,7 @@ function bench(overrides: Partial<Record<string, ReturnType<typeof vi.fn>>> = {}
     configForms: { describe: () => ({ getSnapshot: () => ({ view: { namespaces: [] } }), subscribe: () => () => {} }), get: vi.fn((id: string) => `form:${id}`) },
     remote: { pluginManager: plugins, pluginInventory: inventory, pluginRegistryProbe: probe },
   } as never
-  const controller = new PluginManagerController(ctx)
+  const controller = new PluginManagerController(ctx, createSnapshotStore(online))
   onTestFinished(() => { controller.dispose() })
   const face = controller.inject(NO_CONFIG, NO_TABS, text => typeof text === 'string' ? text : text.en)
   const state = () => controller.getSnapshot()
@@ -120,6 +121,31 @@ function bench(overrides: Partial<Record<string, ReturnType<typeof vi.fn>>> = {}
   }
   return { plugins, inventory, probe, controller, face, state, started, track }
 }
+
+it('opens and refreshes the installed inventory and the install dialog offline without registry work', async () => {
+  const listVersions = vi.fn()
+  const { controller, face, plugins, probe, state } = bench({ listVersions }, true, false)
+  plugins.listBundles.mockResolvedValue(ok([{ ...BUNDLE, update: 'registry' }]))
+  face.ensure()
+  await vi.waitFor(() => { expect(state().status).toBe('ready') })
+  face.ensureVersions(BUNDLE.name)
+  face.checkVersions(BUNDLE.name)
+  face.refresh()
+  await vi.waitFor(() => { expect(state().refreshStatus).toBe('idle') })
+  face.openInstall()
+  expect(state().install.open).toBe(true)
+  expect(state().versions).toEqual({})
+  expect(plugins.listBundles).toHaveBeenCalledTimes(2)
+  expect(plugins.registries).not.toHaveBeenCalled()
+  expect(probe.fastest).not.toHaveBeenCalled()
+  expect(listVersions).not.toHaveBeenCalled()
+  expect(plugins.inspect).not.toHaveBeenCalled()
+  face.closeInstall()
+  face.setEnabled(BUNDLE.name, true)
+  await vi.waitFor(() => { expect(plugins.setBundleEnabled).toHaveBeenCalledWith(BUNDLE.name, true) })
+  await controller.load()
+  expect(state().status).toBe('ready')
+})
 
 it('hands a custom page the shared configuration form of its entry', () => {
   const { face } = bench()

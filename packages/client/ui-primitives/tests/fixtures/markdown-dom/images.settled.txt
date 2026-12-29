@@ -1,8 +1,10 @@
 <div class="_markdown_a633fb">
   <p>
-    <img alt="https image" class="_image_a633fb" decoding="async" loading="lazy" referrerpolicy="no-referrer" src="https://example.com/secure.png">
+    <span class="_imageAlt_a633fb">
+      #text "https image"
   <p>
-    <img alt="http image" class="_image_a633fb" decoding="async" loading="lazy" referrerpolicy="no-referrer" src="http://example.com/plain.png">
+    <span class="_imageAlt_a633fb">
+      #text "http image"
   <p>
     <span class="_imageAlt_a633fb">
       #text "relative dropped"
@@ -11,4 +13,5 @@
       #text "bad scheme"
     #text " end."
   <p>
-    <img alt="" class="_image_a633fb" decoding="async" loading="lazy" referrerpolicy="no-referrer" src="https://example.com/empty-alt.png">
+    <span class="_imageAlt_a633fb">
+      #text "example.com"

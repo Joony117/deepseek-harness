@@ -18,7 +18,10 @@ vi.mock('execa', async (original) => {
 
 // These cases spawn real Git, so the host's command-line configuration group must not reach its children.
 let restoreGitCommandLineConfig: () => void
-beforeAll(() => { restoreGitCommandLineConfig = isolateGitCommandLineConfig() })
+beforeAll(() => {
+  restoreGitCommandLineConfig = isolateGitCommandLineConfig()
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
+})
 afterAll(() => { restoreGitCommandLineConfig() })
 
 const SPEC = `git+https://git.example/team/sub/plugin.git#${'a'.repeat(40)}&path:/packages/a`
@@ -87,6 +90,18 @@ it('installs over SSH when HTTPS asks for credentials that SSH does not need', a
   expect(await choose('git+http://git.example/team/sub/plugin.git')).toBe('git+ssh://git@git.example/team/sub/plugin.git')
 })
 
+it('does not probe SSH when only the HTTPS port is allowed', async () => {
+  const { config, repository, choose } = await fixture()
+  await writeFile(config, `[url "file:///nonexistent/plugin.git"]\n insteadOf = https://git.example/\n[url "${repository}"]\n insteadOf = ssh://git@git.example/team/sub/plugin.git\n`)
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'git.example:443')
+  onTestFinished(() => { vi.unstubAllEnvs(); vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+  const run = vi.mocked(subprocess.execa)
+  run.mockClear()
+  expect(await choose(SPEC)).toBe(SPEC)
+  expect(run).toHaveBeenCalledOnce()
+})
+
 it('keeps the HTTPS spec when neither transport can read the repository', async () => {
   const { config, choose } = await fixture()
   const http = await server(unauthorized)
@@ -151,4 +166,17 @@ it('does not probe SSH after cancellation', async () => {
   controller.abort()
   expect(await choose(SPEC)).toBe(SPEC)
   expect(run).toHaveBeenCalledTimes(1)
+})
+
+it('blocks both HTTPS and SSH transport probes before starting Git by default', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  onTestFinished(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+  const run = vi.mocked(subprocess.execa)
+  run.mockClear()
+  const options = { timeoutMs: 1000, signal: new AbortController().signal }
+  for (const spec of [SPEC, SSH_SPEC]) {
+    await expect(chooseGitTransport(parseInstallSpec(spec), tmpdir(), options)).rejects.toThrow('DSH_LOCAL_ONLY')
+  }
+  expect(run).not.toHaveBeenCalled()
 })

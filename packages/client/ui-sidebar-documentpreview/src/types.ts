@@ -31,4 +31,6 @@ export interface DocumentPreviewConfig {
   excel: Volatile<ExcelLimits>
   /** Legacy profile field, accepted for compatibility. Code always opens in the read-only CodeMirror viewer. */
   newFilePreview: Volatile<boolean>
+  /** Permit script-enabled interactive HTML previews; forced off when `DSH_LOCAL_ONLY` is active. */
+  allowInteractiveHtmlPreview: Volatile<boolean>
 }

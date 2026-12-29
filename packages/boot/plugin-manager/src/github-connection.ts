@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { execa } from 'execa'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
+import { allowedPackageSource, isLocalOnlyMode, LOCAL_ONLY_REASON } from './egress.ts'
+import { PluginManagerError } from './error.ts'
 import { classifyInstallFailure } from './install-failure.ts'
 import { HTTP_USER_INFO, type ParsedInstallSpec } from './install-spec.ts'
 import type { PackageResult } from './types.ts'
@@ -58,6 +60,7 @@ export async function checkGithubConnection(
 export async function checkGitConnection(
   spec: ParsedInstallSpec & { readonly kind: 'git' }, dir: string, options: GithubConnectionOptions,
 ): Promise<GithubConnectionFailure | undefined> {
+  if (!allowedPackageSource(spec)) throw new PluginManagerError(LOCAL_ONLY_REASON, 'PLUGIN_MANAGER_UNAVAILABLE')
   const repository = spec.spec.replace(/#.*$/s, '')
     .replace(/^(?:github|gitlab|bitbucket|gist):/i, `https://${spec.host}/`)
     .replace(/^git\+/i, '')
@@ -66,7 +69,8 @@ export async function checkGitConnection(
   const logDir = await mkdtemp(join(logRoot, 'github-connection-'))
   const logPath = join(logDir, 'git.log')
   const log = await open(logPath, 'ax+', 0o600)
-  const argv = ['git', '-c', 'credential.helper=', 'ls-remote', '--', repository, 'HEAD'] as const
+  const redirects = isLocalOnlyMode() ? ['-c', 'http.followRedirects=false'] : []
+  const argv = ['git', '-c', 'credential.helper=', ...redirects, 'ls-remote', '--', repository, 'HEAD'] as const
   // The executed command keeps any credentials the spec names; the recorded one drops them before it is displayed.
   const recordedArgv = argv.map(argument => argument.replace(HTTP_USER_INFO, '$1'))
   const [command, ...args] = argv

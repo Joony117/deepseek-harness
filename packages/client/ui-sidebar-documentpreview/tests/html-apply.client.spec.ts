@@ -76,4 +76,43 @@ describe('HTML registration', () => {
     expect(bodies.size).toBe(0)
     expect(dictionaries.size).toBe(0)
   })
+
+  it('forces scripted interactive HTML previews off when allowInteractiveHtmlPreview is false', async () => {
+    const ctx = new Context()
+    ctx.provide('configForms', { developerTools: { enabled: createSnapshotStore(true) } } as never)
+    ctx.provide('documentPreviews', new DocumentPreviewRegistry())
+    ctx.provide('remote', { workspaceFiles: { readBytes: vi.fn(async () => byteResult()) } } as never)
+    ctx.provide('locale', { bind: () => () => 'HTML', register: () => () => {} } as never)
+    let captured: { hooks: { interactivePreview: { getSnapshot(): boolean; subscribe(cb: () => void): () => void } } } | undefined
+    ctx.provide('slots', {
+      inject: (_key: string, callback: () => () => void) => callback(),
+      register: (options: { inject: () => typeof captured }) => {
+        captured = options.inject()
+        return () => {}
+      },
+    } as never)
+    const listeners = new Set<() => void>()
+    let allowed: boolean | undefined
+    const syncedAllow = {
+      get: () => allowed,
+      getSnapshot: () => allowed,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
+    }
+    const fiber = ctx.plugin({ inject: ['configForms'], apply: (child) => { apply(child, syncedAllow) } })
+    dispose = async () => { await fiber.dispose() }
+    await fiber.await()
+    expect(captured?.hooks.interactivePreview.getSnapshot()).toBe(false)
+    allowed = false
+    expect(captured?.hooks.interactivePreview.getSnapshot()).toBe(false)
+    const changed = vi.fn()
+    const unsub = captured!.hooks.interactivePreview.subscribe(changed)
+    allowed = true
+    for (const listener of listeners) listener()
+    expect(changed).toHaveBeenCalledOnce()
+    expect(captured?.hooks.interactivePreview.getSnapshot()).toBe(true)
+    unsub()
+  })
 })

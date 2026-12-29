@@ -11,6 +11,8 @@ vi.mock('../src/parse-thread.ts', () => ({ parseIndexInWorker: () => Promise.rej
 const { default: PluginMarket } = await import('../src/index.ts')
 
 it('reports a parse Worker failure as plugin-market/fetch-failed', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'market.example')
+  onTestFinished(() => { vi.unstubAllEnvs() })
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response('{}'))))
   onTestFinished(() => { vi.unstubAllGlobals() })
   const ctx = new Context()

@@ -20,7 +20,10 @@ vi.mock('execa', async (original) => {
 
 // These cases spawn real Git, so the host's command-line configuration group must not reach its children.
 let restoreGitCommandLineConfig: () => void
-beforeAll(() => { restoreGitCommandLineConfig = isolateGitCommandLineConfig() })
+beforeAll(() => {
+  restoreGitCommandLineConfig = isolateGitCommandLineConfig()
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
+})
 afterAll(() => { restoreGitCommandLineConfig() })
 
 async function fixture() {
@@ -248,4 +251,16 @@ it.each([
   await subprocess.execa('git', ['init', '--bare', repository])
   await writeFile(config, `[url "${pathToFileURL(repository).href}"]\n insteadOf = ${prefix}acme/plugin.git\n insteadOf = ${prefix}acme/plugin\n`)
   expect(await checkAny(spec)).toBeUndefined()
+})
+
+it('rejects GitHub and self-hosted remote checks before spawning Git by default', async () => {
+  const { check, checkAny } = await fixture()
+  vi.stubEnv('DSH_LOCAL_ONLY', undefined)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', undefined)
+  onTestFinished(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+  const run = vi.mocked(subprocess.execa)
+  run.mockClear()
+  await expect(check('github:acme/project')).rejects.toThrow('DSH_LOCAL_ONLY')
+  await expect(checkAny('git+https://git.example/team/repo.git')).rejects.toThrow('DSH_LOCAL_ONLY')
+  expect(run).not.toHaveBeenCalled()
 })

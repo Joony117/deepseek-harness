@@ -11,6 +11,8 @@ import { mkdir, mkdtemp, readdir, rename, rm, stat, utimes } from 'node:fs/promi
 import { join } from 'node:path'
 import { execa } from 'execa'
 import { withFileLock } from '@deepseek-ai/dsh-atomic-write'
+import { isLocalOnlyEnabled, isUrlDestinationAllowed } from '@deepseek-ai/dsh-http-proxy'
+import { LOCAL_ONLY_REASON } from '@deepseek-ai/dsh-plugin-manager'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import { DetailFailure, readmeName, type FoundFile } from '@deepseek-ai/dsh-plugin-detail'
 
@@ -79,6 +81,11 @@ class FileTooLarge extends DetailFailure {
 /** The failure of a Git command that contacts the remote: `network` for a timeout or a connection failure, otherwise `denied`. */
 function remoteFailureOf(result: GitResult, label: string): DetailFailure {
   return new DetailFailure(NETWORK_FAILURE.test(result.diagnostic) ? 'network' : 'denied', `${label}: ${result.diagnostic}`)
+}
+
+function allowedRepository(url: string): boolean {
+  const target = URL.parse(url)
+  return target !== null && ((target.protocol === 'file:' && !target.hostname) || isUrlDestinationAllowed(target))
 }
 
 /**
@@ -170,6 +177,7 @@ export class RepositoryCache {
   }
 
   private async check(url: string): Promise<boolean> {
+    if (!allowedRepository(url)) throw new DetailFailure('denied', LOCAL_ONLY_REASON)
     const endpoint = `${url}/info/refs?service=git-upload-pack`
     let response: Response
     try {
@@ -261,6 +269,7 @@ export class RepositoryCache {
   private locked<T>(
     url: string, policy: GitDirectory['policy'], signal: AbortSignal, operation: (repository: CachedRepository) => Promise<T>,
   ): Promise<T> {
+    if (!allowedRepository(url)) return Promise.reject(new DetailFailure('denied', LOCAL_ONLY_REASON))
     const key = policy === 'detail' ? url : `index\0${url}`
     const dir = join(this.options.dir, createHash('sha256').update(key).digest('hex').slice(0, 24))
     const cancellation = AbortSignal.any([signal, this.options.lifetime])
@@ -316,6 +325,9 @@ export class RepositoryCache {
       }
     }
     await utimes(dir, new Date(), new Date())
+    // A cached commit can still fetch a missing blob from an SSH remote saved by an earlier read.
+    const remote = (await this.run(repository, ['config', 'remote.origin.url'], signal, 64 * 1024)).toString('utf8').trim()
+    if (!allowedRepository(remote)) throw new DetailFailure('denied', LOCAL_ONLY_REASON)
     // An object lookup would fetch a missing commit lazily from the promisor remote, without the size watch; a ref
     // written after a completed fetch records the commit instead, and eviction removes it with the repository.
     const detailHead = policy === 'detail' && ref.kind === 'head'
@@ -323,7 +335,7 @@ export class RepositoryCache {
     const commit = ref.kind === 'commit' ? ref.id : undefined
     const known = commit ?? (head !== undefined && head.expiresAt > Date.now() ? head.value : undefined)
     if (known !== undefined && !(await this.git(repository, ['show-ref', '--verify', '--quiet', `refs/dsh/${known}`], signal)).failed) return known
-    await this.fetch(repository, ref.kind === 'branch' ? `refs/heads/${ref.name}` : commit ?? 'HEAD', signal)
+    await this.fetch(repository, remote, ref.kind === 'branch' ? `refs/heads/${ref.name}` : commit ?? 'HEAD', signal)
     const fetched = commit ?? (await this.run(repository, ['rev-parse', 'FETCH_HEAD'], signal)).toString('utf8').trim()
     await this.run(repository, ['update-ref', `refs/dsh/${fetched}`, fetched], signal)
     if (detailHead) this.heads.set(url, { value: fetched, expiresAt: Date.now() + this.options.ttlMs })
@@ -334,16 +346,15 @@ export class RepositoryCache {
    * Fetch one commit without file contents. A detail clone that Git refuses over HTTP(S) retries and retains the SSH
    * form of its remote. A failed SSH retry reports both failures unless the repository exceeded its size limit.
    */
-  private async fetch(repository: CachedRepository, target: string, signal: AbortSignal): Promise<void> {
+  private async fetch(repository: CachedRepository, remote: string, target: string, signal: AbortSignal): Promise<void> {
     const args = ['fetch', '--quiet', '--depth', '1', '--filter=blob:none', '--no-tags', '--', 'origin', target]
-    // The remote is the URL this cache wrote or its SSH form; 64 KiB holds any such URL.
-    const remote = (await this.run(repository, ['config', 'remote.origin.url'], signal, 64 * 1024)).toString('utf8').trim()
     try {
       await this.watched(repository, remote, args, signal, `${remote}: git fetch`)
     } catch (error) {
       if (repository.policy === 'index') throw error
       const ssh = sshUrlOf(remote)
       if (ssh === undefined || !(error instanceof DetailFailure) || error.reason !== 'denied') throw error
+      if (!allowedRepository(ssh)) throw new DetailFailure('denied', LOCAL_ONLY_REASON)
       await this.run(repository, ['config', 'remote.origin.url', ssh], signal)
       await this.watched(repository, ssh, args, signal, `${ssh}: git fetch`).catch((sshError: unknown) => {
         throw sshError instanceof DetailFailure && sshError.reason !== 'too-large'
@@ -478,7 +489,7 @@ export class RepositoryCache {
       // An empty `core.askPass` ends Git's askpass lookup where Windows drops the empty `GIT_ASKPASS`, so no dialog opens.
       'core.askPass=', 'core.hooksPath=/dev/null', 'core.fsmonitor=false', 'submodule.recurse=false', 'gc.auto=0', 'maintenance.auto=false',
       'protocol.allow=never', ...this.options.transports.map(transport => `protocol.${transport}.allow=always`),
-      ...policy === 'index' ? ['http.followRedirects=false'] : [],
+      ...policy === 'index' || isLocalOnlyEnabled() ? ['http.followRedirects=false'] : [],
     ].flatMap(setting => ['-c', setting])
     const result = await execa('git', [...safety, ...args], {
       // A blob's last byte may be a newline, so the output is kept exactly as Git wrote it.

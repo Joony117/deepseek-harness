@@ -1,91 +1,32 @@
+/** User-selected forms preserve their destination without hidden profile data. */
 import { expect, it } from 'vitest'
-import type { AccountUserId } from '@deepseek-ai/dsh-deepseek-account/types'
 import { ContactConfig } from '../src/contact-config.ts'
 import { contactUrl } from '../src/client/contact-url.ts'
 
-it('prefills the available support context and hides every context field', () => {
-  const config = ContactConfig({ contactSource: 'app_harness' })
-  const url = new URL(contactUrl(config, {
-    uid: 'account-user' as AccountUserId, version: '1.2.3',
-    deviceInfo: 'Mozilla/5.0 (Macintosh) Harness/1.2.3', width: 1512, height: 982, pixelRatio: 2,
-  }))
+it('opens the Feishu questionnaire without form metadata, even with a configured source', () => {
+  const url = new URL(contactUrl(ContactConfig({ contactSource: 'app_harness' })))
   expect(url.origin).toBe('https://trtgsjkv6r.feishu.cn')
   expect(url.pathname).toBe('/share/base/form/shrcnlCoGElW7MQznGy9r3YYXcg')
-  expect(Object.fromEntries(new URL(ContactConfig({}).contactFormUrl).searchParams)).toEqual({
-    hide_uid: '1', hide_device_info: '1', hide_harness_version: '1',
-  })
-  expect(Object.fromEntries(url.searchParams)).toEqual({
-    hide_uid: '1', prefill_uid: 'account-user',
-    hide_source: '1', prefill_source: 'app_harness',
-    hide_harness_version: '1', prefill_harness_version: '1.2.3',
-    hide_device_info: '1', prefill_device_info: 'Mozilla/5.0 (Macintosh) Harness/1.2.3; screen_resolution=3024x1964',
-  })
+  expect(new URL(ContactConfig({}).contactFormUrl).search).toBe('')
+  expect(url.search).toBe('')
+  expect(url.hash).toBe('')
 })
 
-it('percent-encodes context values that carry URL delimiters', () => {
-  const url = new URL(contactUrl(ContactConfig({ contactSource: 'a&b=c' }), {
-    uid: 'user&admin=1' as AccountUserId, version: '1.0.0-rc.1+build',
-    deviceInfo: 'platform=darwin; os=15.0; app_arch=arm64; cpu=Apple M3; memory_gib=16.0',
-    width: 800, height: 600, pixelRatio: 1,
-  }))
-  expect(url.href).toContain('prefill_uid=user%26admin%3D1')
-  expect(url.searchParams.get('prefill_uid')).toBe('user&admin=1')
-  expect(url.searchParams.get('prefill_source')).toBe('a&b=c')
-  expect(url.searchParams.get('prefill_device_info')).toBe('platform=darwin; os=15.0; app_arch=arm64; cpu=Apple M3; memory_gib=16.0; screen_resolution=800x600')
-  expect(url.searchParams.get('prefill_harness_version')).toBe('1.0.0-rc.1+build')
-})
-
-it('opens a configured form and omits unavailable context', () => {
-  const url = new URL(contactUrl(ContactConfig({ contactFormUrl: 'https://example.test/form/' }), {
-    uid: null, version: undefined, deviceInfo: '', width: 0, height: 0, pixelRatio: 1,
-  }))
-  expect(url.origin).toBe('https://example.test')
-  expect(url.searchParams.has('prefill_uid')).toBe(false)
-  expect(url.searchParams.get('hide_uid')).toBe('1')
-  expect(url.searchParams.has('prefill_harness_version')).toBe(false)
-  expect(url.searchParams.has('prefill_device_info')).toBe(false)
-  expect(url.searchParams.has('prefill_source')).toBe(false)
-  expect(url.searchParams.has('prefill_screen_resolution')).toBe(false)
-  expect(url.searchParams.get('hide_source')).toBe('1')
-  expect(url.searchParams.get('hide_harness_version')).toBe('1')
-  expect(url.searchParams.get('hide_device_info')).toBe('1')
-  expect(() => ContactConfig({ contactFormUrl: 'javascript:alert(1)' })).toThrow()
-})
-
-it.each([NaN, Infinity])('uses CSS pixel dimensions when device pixel ratio is %s', (pixelRatio) => {
-  const url = new URL(contactUrl(ContactConfig({}), {
-    uid: null, version: undefined, deviceInfo: '', width: 800, height: 600, pixelRatio,
-  }))
-  expect(url.searchParams.get('prefill_device_info')).toBe('screen_resolution=800x600')
-})
-
-it('drops unsupported prefill and hide parameters while preserving form options', () => {
-  const form = new URL('https://example.test/form/?campaign=support')
-  const removed = ['os_version', 'device_brand', 'app_locale', 'screen_resolution', 'app_version', 'device_model']
-  for (const field of removed) {
-    form.searchParams.set(`prefill_${field}`, 'stale')
-    form.searchParams.set(`hide_${field}`, '1')
+it('keeps configured form options but strips identifying query, fragment and userinfo fields', () => {
+  const form = new URL('https://old:context@example.test/form/?campaign=support&lang=fr#prefill_uid=old')
+  for (const field of ['uid', 'user_id', 'device_id', 'device_info', 'hardware', 'os_version', 'device_brand',
+    'app_locale', 'screen_resolution', 'app_version', 'device_model', 'harness_version', 'source', 'cpu', 'memory_gib',
+    'deviceId', 'userId', 'accountID', 'user_agent', 'platform', 'app_arch', 'os', 'gpu', 'ram', 'totalMemory', 'architecture', 'machine_id']) {
+    form.searchParams.append(field, 'stale')
+    form.searchParams.append(`prefill_${field}`, 'stale')
+    form.searchParams.append(`hide_${field}`, '1')
   }
-  form.searchParams.set('prefill_device_info', 'stale')
-  const url = new URL(contactUrl(ContactConfig({ contactFormUrl: form.href }), {
-    uid: null, version: undefined, deviceInfo: '', width: 800, height: 600, pixelRatio: 1,
-  }))
-  expect(Object.fromEntries(url.searchParams)).toEqual({
-    campaign: 'support', hide_uid: '1', hide_source: '1', hide_harness_version: '1',
-    hide_device_info: '1', prefill_device_info: 'screen_resolution=800x600',
-  })
+  form.searchParams.append('PREFILL_UID', 'another')
+  form.searchParams.append('prefill_uid', 'duplicate')
+  const url = contactUrl(ContactConfig({ contactFormUrl: form.href, contactSource: 'user&admin=1' }))
+  expect(url).toBe('https://example.test/form/?campaign=support&lang=fr')
 })
 
-it.each([[0, 600], [800, 0], [-1, 600]])('keeps the device description without unavailable screen dimensions (%s, %s)', (width, height) => {
-  const url = new URL(contactUrl(ContactConfig({}), {
-    uid: null, version: undefined, deviceInfo: 'platform=darwin', width, height, pixelRatio: 1,
-  }))
-  expect(url.searchParams.get('prefill_device_info')).toBe('platform=darwin')
-})
-
-it('rounds physical screen dimensions in the device description', () => {
-  const url = new URL(contactUrl(ContactConfig({}), {
-    uid: null, version: undefined, deviceInfo: '', width: 801, height: 601, pixelRatio: 1.25,
-  }))
-  expect(url.searchParams.get('prefill_device_info')).toBe('screen_resolution=1001x751')
+it.each(['javascript:alert(1)', 'http://example.test/form/', 'file:///form'])('rejects %s as a form destination', (contactFormUrl) => {
+  expect(() => ContactConfig({ contactFormUrl })).toThrow()
 })
