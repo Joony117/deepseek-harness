@@ -162,6 +162,14 @@ Validates, mounts, probes, and authorizes MCP servers for the plugin that manage
 validate(input: ConfigInput, path: readonly string[]): Config
 
 /**
+ * Check a saved destination without resolving credentials. A templated URL is
+ * checked by the client after substitution, like every other transport URL.
+ * @param config - validated configuration before template expansion.
+ * @returns a local-only denial for a known remote destination, otherwise undefined.
+ */
+egressError(config: Config): McpLocalError | undefined
+
+/**
  * Mount one server instance below the host. The instance registers its tools and holds its `serverName` until disposed.
  * @param config - resolved server configuration, usually from {@link McpClientHost.validate}.
  * @returns the instance's activation and disposal.

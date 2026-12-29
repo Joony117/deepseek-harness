@@ -504,7 +504,7 @@ export interface Config {
   model: Volatile<Route | 'automatic'>
   /** Preferred level for tasks that inherit the shared model's effort. */
   reasoningEffort: Volatile<string | undefined>
-  /** Deployment order for Automatic. Missing entries allow the next candidate. */
+  /** Ordered opt-in routes for Automatic. An empty list uses the caller's primary model. */
   candidates: readonly Route[]
 }
 
@@ -656,7 +656,7 @@ export interface Config {
 ```ts config-catalog
 /** Application-owned collection policy; no user settings surface. */
 export interface Config {
-  /** Live application collection policy for Web and Desktop. */
+  /** Live application collection policy for Web and Desktop. Disabled by default. */
   enabled: Volatile<boolean>
   /** Running application release, absent when unavailable. */
   appVersion?: string
@@ -858,11 +858,19 @@ export type OfficeRenderBackend = 'ganesh' | 'graphite'
 
 ## `@deepseek-ai/dsh-client-ui-plugin-manager`
 
+- `refs`: `Volatile` (`@deepseek-ai/cordis`)
 - `source`: [`packages/client/ui-plugin-manager/src/index.ts`](../packages/client/ui-plugin-manager/src/index.ts)
 
 ```ts config-catalog
+type ResolvedConfig = Omit<Config, 'remoteLookupsEnabled'> & {
+  /** Allow registry and CDN lookups only when both the Host environment and plugin setting allow them. */
+  remoteLookupsEnabled: Volatile<boolean>
+}
+
 /** Registry-probe deadline and process-local cache policy. */
 export interface Config {
+  /** Permit version, registry and detail lookups subject to the Host destination policy. */
+  remoteLookupsEnabled: boolean
   /** Whether the dialog can compare the public npm registries. */
   registryProbeEnabled: boolean
   /** Deadline for the parallel HTTPS probes, including response cleanup. */
@@ -904,7 +912,7 @@ export interface Config extends ContactConfig {
 export interface ContactConfig {
   /** HTTPS questionnaire URL; override for a test form. */
   contactFormUrl: string
-  /** Questionnaire source option; empty until Harness is supported by the form. */
+  /** Accepted for compatibility. The client never sends a questionnaire source. */
   contactSource: string
 }
 
@@ -959,6 +967,8 @@ export interface DocumentPreviewConfig {
   excel: Volatile<ExcelLimits>
   /** Legacy profile field, accepted for compatibility. Code always opens in the read-only CodeMirror viewer. */
   newFilePreview: Volatile<boolean>
+  /** Permit script-enabled interactive HTML previews; forced off when `DSH_LOCAL_ONLY` is active. */
+  allowInteractiveHtmlPreview: Volatile<boolean>
 }
 
 /** Retained PDF limits; pending conversions share cancellation by reader lifetime. */
@@ -3608,9 +3618,9 @@ export interface LspLocalServerConfig {
   maxStderrBytes?: number
   /** Largest source file this host will open (bytes). Default 4000000. */
   maxDocumentBytes?: number
-  /** Graceful `shutdown`/`exit` budget before escalation (ms). Default 5000. */
+  /** Graceful `shutdown`/`exit` budget before escalation (ms). Default 2000. */
   shutdownTimeoutMs?: number
-  /** Request-cancel and SIGTERM→SIGKILL grace (ms). Default 2000. */
+  /** Request-cancel, didClose write and SIGTERM→SIGKILL grace (ms). Default 2000. */
   killGraceMs?: number
 }
 ```
@@ -4110,7 +4120,7 @@ export interface Config {
 ```ts config-catalog
 /** Plugin-package request contribution configuration. */
 export interface Config {
-  /** Contribute `dsh_plugin_packages` to official DeepSeek requests. Defaults to `true`. */
+  /** Contribute `dsh_plugin_packages` to official DeepSeek requests. Defaults to `false`. */
   enabled?: boolean
 }
 ```
@@ -4265,6 +4275,8 @@ export interface Config {
 ```ts config-catalog
 /** Request limits and completion-based refresh scheduling. */
 export interface Config {
+  /** Allow background retrieval and endpoint identity reads. */
+  enabled: boolean
   /** HTTP(S) endpoint without embedded credentials. */
   endpoint: string
   /** Interval after a successful retrieval. */
@@ -4519,7 +4531,7 @@ export type SessionAutoResumePolicy = 'resume' | 'ask' | 'off'
 ```ts config-catalog
 /** Session-log request contribution configuration. */
 export interface Config {
-  /** Contribute `dsh_session_log` to official DeepSeek requests. Defaults to `true`. */
+  /** Opt in to session logs and subagent headers on allowed hosts. Defaults to `false`. */
   enabled: Volatile<boolean>
   /**
    * Largest serialized `dsh_session_log` field, in UTF-8 bytes, that one request carries.
@@ -4576,9 +4588,9 @@ export interface Config {
   /** Physical encoding; defaults to checksummed Zstandard frames. */
   compression?: JsonlCompression
   /**
-   * Maximum directory, header, and stat reads in flight across all concurrent
-   * listings of this backend (`list()`, the root encoding check, and historical
-   * fingerprints). Defaults to 3.
+   * Maximum concurrent listing reads and targeted project probes, shared
+   * across this backend, including encoding checks and historical fingerprints.
+   * Defaults to 3.
    */
   listConcurrency?: number
 }
@@ -4834,7 +4846,7 @@ export interface SearchWeights {
  * and shutdown deadline at plugin load; `DISABLED` reads neither.
  */
 export interface Config {
-  /** Defaults to `FEEDBACK_ONLY`: capture session history only when feedback is explicitly submitted. */
+  /** Defaults to `DISABLED`. Only `FEEDBACK_ONLY` uploads history on explicit feedback submission. */
   mode?: SessionTelemetryMode
   /**
    * Explicit SDK HTTP transport settings, including optional routing headers.
@@ -6615,7 +6627,7 @@ export interface Config {
    * share the account limit without coordination. Defaults to 5.
    */
   searchRequestsPerSecond: Volatile<number>
-  /** Send the triggering user question, bounded to 128 characters, as `ori_question`. Defaults to true. */
+  /** Send the triggering user question, bounded to 128 characters, as `ori_question`. Defaults to false. */
   sendOriginalQuestion: Volatile<boolean>
   /**
    * Credential Search sends without {@link searchBaseURL} and {@link searchApiKeyEnv}. `auto` uses the conversation's
@@ -6662,6 +6674,8 @@ export interface Config {
   timeoutMs?: number
   /** Maximum number of same-origin redirect hops to follow. */
   maxRedirects?: number
+  /** Allow private and local destinations. The profile's egress policy still applies. */
+  allowPrivateAddresses?: boolean
   /** `User-Agent` header sent on every request. */
   userAgent?: string
 }

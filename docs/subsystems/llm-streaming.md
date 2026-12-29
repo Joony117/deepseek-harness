@@ -1089,7 +1089,7 @@ registerHeader<K extends keyof DeepSeekLlmApiHeaderMap>( name: K, provider: Deep
  * returns `undefined` contributes nothing. A provider that throws, or returns a value
  * other than non-empty printable ASCII without leading or trailing whitespace, is
  * omitted from this request; the first such omission per header is logged.
- * @param request - request identity and auxiliary purpose.
+ * @param request - destination hostname, request identity and auxiliary purpose.
  * @returns frozen header names and values to add to the HTTP request.
  */
 headers(request: DeepSeekLlmApiHeaderRequest): Readonly<Record<string, string>>
@@ -1350,6 +1350,42 @@ The provider topology changed: an adapter registered or unregistered routes, or 
 ```
 
 Source: [`packages/llm/llm/src/types.ts`](../../packages/llm/llm/src/types.ts)
+
+<a id="llmautomatic-models--bail"></a>
+
+#### `llm/automatic-models` — bail
+
+Read a provider's permitted static models without resolving credentials or fetching a catalog.
+
+```ts cordis-catalog
+/**
+ * Read a provider's permitted static models without resolving credentials or fetching a catalog.
+ * @mode bail
+ * @param provider - active route id.
+ * @returns model ids and loopback status, or undefined for a route this adapter does not own.
+ */
+'llm/automatic-models'(provider: string): readonly { id: string; local: boolean }[] | undefined
+```
+
+Source: [`packages/core/agent-default-model/src/routes.ts`](../../packages/core/agent-default-model/src/routes.ts)
+
+<a id="llmautomatic-models--bail"></a>
+
+#### `llm/automatic-models` — bail
+
+Read a provider's permitted static models without resolving credentials or fetching a catalog.
+
+```ts cordis-catalog
+/**
+ * Read a provider's permitted static models without resolving credentials or fetching a catalog.
+ * @mode bail
+ * @param provider - active route id.
+ * @returns model ids and loopback status, or undefined for a route this adapter does not own.
+ */
+'llm/automatic-models'(provider: string): readonly { id: string; local: boolean }[] | undefined
+```
+
+Source: [`packages/llm/llm-pi-ai/src/index.ts`](../../packages/llm/llm-pi-ai/src/index.ts)
 
 <a id="llmmodels-updated--emit"></a>
 

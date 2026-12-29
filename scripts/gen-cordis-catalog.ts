@@ -1408,6 +1408,7 @@ export const TYPE_LINK_EXEMPTIONS: Readonly<Record<string, string>> = {
   StreamOptions: 'Satori v4 stream options are owned by vendor/im/core (vendored upstream fork)',
   McpResourceProvider: 'scoped resource provider is owned by packages/mcp/mcp-resources/README.md',
   McpAccountRegistration: 'Plugins page account registration is owned by packages/mcp/mcp-account/README.md',
+  McpLocalError: 'local MCP client error class is owned by packages/mcp/mcp-client/README.md',
   CustomServersList: 'custom MCP server list is owned by packages/experimental/client-ui-connectors/README.md',
   ServerDraft: 'custom MCP server form draft is owned by packages/experimental/client-ui-connectors/README.md',
   ImportSource: 'scanned Codex or Claude Code configuration file is owned by packages/experimental/client-ui-connectors/README.md',

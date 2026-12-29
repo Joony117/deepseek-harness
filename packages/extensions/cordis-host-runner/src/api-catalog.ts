@@ -128,7 +128,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: 'currentSelection(): ModelSelection',
         description: 'Read the current default model selection.',
         parameters: [],
-        returns: 'a detached provider, model, and optional reasoning selection.',
+        returns: 'a detached selection, with empty provider and model when no permitted default exists.',
       },
       {
         signature: 'async saveSelection(next: ModelSelection): Promise<void>',
@@ -1236,31 +1236,31 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: '@Remote async getProfile(client: AccountClientMetadata): Promise<AccountDetails[\'profile\'] | null>',
         description: 'Query Platform profile independently of wallet balances. A ready result whose stable profile ID first becomes available or changes notifies identity-enabled watch consumers, so they re-read getPlatformSession; repeated IDs stay silent.',
         parameters: [{ name: 'client', description: 'identity of the requesting UI for this call.' }],
-        returns: 'profile outcome, or null if signed out or the grant changed during the query.',
+        returns: 'profile outcome, or null when blocked, signed out or the grant changed during the query.',
       },
       {
         signature: '@Remote getBalance(client: AccountClientMetadata): Promise<AccountDetails[\'balance\'] | null>',
         description: 'Query Platform recharge and bonus wallet balances independently of profile data.',
         parameters: [{ name: 'client', description: 'identity of the requesting UI for this call.' }],
-        returns: 'balance outcome, or null if signed out or the grant changed during the query.',
+        returns: 'balance outcome, or null when blocked, signed out or the grant changed during the query.',
       },
       {
         signature: '@Remote async getNotifications(client: AccountClientMetadata): Promise<AccountNotificationBatch | null>',
         description: 'Query unconsumed account notifications in server order without reading profile data.',
         parameters: [{ name: 'client', description: 'identity of the requesting UI for this call; its language selects the server-authored message.' }],
-        returns: 'notifications with their next query delay, or null if signed out or the grant changed during the query.',
+        returns: 'notifications with their next query delay, or null when blocked, signed out or the grant changed during the query.',
       },
       {
         signature: '@Remote async getNotificationContent(id: AccountNotificationId, client: AccountClientMetadata): Promise<AccountNotification | null>',
         description: 'Query localized content of a notification, including one already consumed.',
         parameters: [{ name: 'id', description: 'notification whose content is requested.' }, { name: 'client', description: 'identity of the requesting UI; its language selects the localized content.' }],
-        returns: 'content without changing consumption, or null if signed out or the grant changed.',
+        returns: 'content without changing consumption, or null when blocked, signed out or the grant changed.',
       },
       {
         signature: '@Remote async reportNotificationEvent(id: AccountNotificationId, event: AccountNotificationEvent, client: AccountClientMetadata): Promise<boolean>',
         description: 'Report a notification interaction; the backend decides consumption.',
         parameters: [{ name: 'id', description: 'notification the user interacted with.' }, { name: 'event', description: 'displayed frame, non-dismiss action click, or explicit dismissal.' }, { name: 'client', description: 'identity of the requesting UI for this call.' }],
-        returns: 'true once the server accepts the event; false if signed out or credentials changed during the call.',
+        returns: 'true once the server accepts the event; false when blocked, signed out or credentials changed during the call.',
       },
       {
         signature: 'openChatHistoryExport(client: AccountClientMetadata): ChatHistoryExportAccess',
@@ -1278,7 +1278,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: 'async getPlatformSession(): Promise<PlatformSession | null>',
         description: 'Read credentials for the configured embedded-page origin, bound to their account environment, and pair them with the account ID from the last successful profile read; no profile request is made.',
         parameters: [],
-        returns: 'a Host-only snapshot, or null while signed out or when the credential changed during the read.',
+        returns: 'a Host-only snapshot, or null when blocked, signed out or the credential changed during the read.',
       },
       {
         signature: 'async resolveRequestCredential(url: string): Promise<AccountRequestCredential | undefined>',
@@ -1364,7 +1364,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         signature: 'async authorize(request: DeepSeekAuthRequest, signal?: AbortSignal): Promise<DeepSeekAuthorization | undefined>',
         description: 'Release the credential of the first candidate that has one. A later candidate is not read once an earlier one has a credential, fails to read, or does not resolve.',
         parameters: [{ name: 'request', description: 'the request.' }, { name: 'signal', description: 'cancellation for the lookups.' }],
-        returns: 'the authorization, or undefined when no candidate has a credential.',
+        returns: 'the authorization, or undefined when no permitted candidate has a credential.',
         throws: ['{DeepSeekAuthError} code `UNRESOLVED_CONNECTION` at an unresolved kind, `INVALID_CREDENTIAL` for an unusable API key; store failures propagate.'],
       },
     ],
@@ -1409,7 +1409,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       {
         signature: 'headers(request: DeepSeekLlmApiHeaderRequest): Readonly<Record<string, string>>',
         description: 'Compute every currently registered header for one model request. A provider that returns `undefined` contributes nothing. A provider that throws, or returns a value other than non-empty printable ASCII without leading or trailing whitespace, is omitted from this request; the first such omission per header is logged.',
-        parameters: [{ name: 'request', description: 'request identity and auxiliary purpose.' }],
+        parameters: [{ name: 'request', description: 'destination hostname, request identity and auxiliary purpose.' }],
         returns: 'frozen header names and values to add to the HTTP request.',
       },
     ],
@@ -3502,6 +3502,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['when the server name, a field, a template token, the reconnect policy, or OAuth beside an Authorization header is invalid.'],
       },
       {
+        signature: 'egressError(config: Config): McpLocalError | undefined',
+        description: 'Check a saved destination without resolving credentials. A templated URL is checked by the client after substitution, like every other transport URL.',
+        parameters: [{ name: 'config', description: 'validated configuration before template expansion.' }],
+        returns: 'a local-only denial for a known remote destination, otherwise undefined.',
+      },
+      {
         signature: 'mount(config: Config): McpServerInstance',
         description: 'Mount one server instance below the host. The instance registers its tools and holds its `serverName` until disposed.',
         parameters: [{ name: 'config', description: 'resolved server configuration, usually from {@link McpClientHost.validate}.' }],
@@ -3640,7 +3646,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
       },
       {
         signature: '@Remote catalog(): Promise<ModelCatalog>',
-        description: 'Describe every currently routable model for Host-generation selectors.',
+        description: 'Describe permitted, currently routable models for Host-generation selectors.',
         parameters: [],
         returns: 'the deployment default, routable provider IDs, models and failures by provider, and active auxiliary tasks when the auxiliary model service is available.',
       },
@@ -5254,7 +5260,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   {
     key: 'shellEnv',
     summary: 'Registry (`ctx.shellEnv`) for trusted, per-execution `DSH_*` variables.',
-    description: 'Registry (`ctx.shellEnv`) for trusted, per-execution `DSH_*` variables. The namespace is rebuilt for every model shell call: ambient `DSH_*` values are discarded by the executor, then the registry\'s current snapshot is injected. Built-in shell facts remain owned by the registry itself while plugins can register additional, enumerable facts with effect-scoped disposal.',
+    description: 'Registry (`ctx.shellEnv`) for trusted, per-execution `DSH_*` variables. Each model shell receives current identity facts and the launcher\'s two local-only settings. Built-in shell facts remain owned by the registry while plugins can register additional, enumerable facts with effect-scoped disposal.',
     methods: [
       {
         signature: 'register(contributor: BashEnvContributor): () => void',
@@ -7487,6 +7493,22 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [],
   },
   {
+    name: 'llm/automatic-models',
+    mode: 'bail',
+    signature: '\'llm/automatic-models\'(provider: string): readonly { id: string; local: boolean }[] | undefined',
+    summary: 'Read a provider\'s permitted static models without resolving credentials or fetching a catalog.',
+    description: 'Read a provider\'s permitted static models without resolving credentials or fetching a catalog.',
+    parameters: [{ name: 'provider', description: 'active route id.' }],
+  },
+  {
+    name: 'llm/automatic-models',
+    mode: 'bail',
+    signature: '\'llm/automatic-models\'(provider: string): readonly { id: string; local: boolean }[] | undefined',
+    summary: 'Read a provider\'s permitted static models without resolving credentials or fetching a catalog.',
+    description: 'Read a provider\'s permitted static models without resolving credentials or fetching a catalog.',
+    parameters: [{ name: 'provider', description: 'active route id.' }],
+  },
+  {
     name: 'llm/models-updated',
     mode: 'emit',
     signature: '\'llm/models-updated\'(provider: string): void',
@@ -9080,7 +9102,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DeepSeekLlmApiExtensionRequest',
-    declaration: 'export interface DeepSeekLlmApiExtensionRequest extends DeepSeekLlmApiHeaderRequest {\n    readonly hostname: string;\n    readonly body: Readonly<Record<string, DeepSeekLlmApiJson>>;\n    readonly signal: AbortSignal;\n}',
+    declaration: 'export interface DeepSeekLlmApiExtensionRequest extends DeepSeekLlmApiHeaderRequest {\n    readonly body: Readonly<Record<string, DeepSeekLlmApiJson>>;\n    readonly signal: AbortSignal;\n}',
   },
   {
     name: 'DeepSeekLlmApiHeaderMap',
@@ -9092,7 +9114,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'DeepSeekLlmApiHeaderRequest',
-    declaration: 'export interface DeepSeekLlmApiHeaderRequest {\n    readonly sessionId?: string;\n    readonly purpose?: string;\n}',
+    declaration: 'export interface DeepSeekLlmApiHeaderRequest {\n    readonly hostname: string;\n    readonly sessionId?: string;\n    readonly purpose?: string;\n}',
   },
   {
     name: 'DeepSeekLlmApiJson',
@@ -11140,11 +11162,19 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'McpConnectionStatus',
-    declaration: 'export type McpConnectionStatus = {\n    state: \'closed\';\n    result: McpCloseResult;\n} | {\n    state: \'waiting-credentials\';\n    lastError: string;\n} | {\n    state: \'waiting-authorization\';\n    reason: McpAuthorizationReason;\n    lastError: string;\n} | {\n    state: \'connecting\';\n    attempt: number;\n} | {\n    state: \'connected\';\n    toolCount: number;\n    connectedAt: number;\n} | {\n    state: \'reconnecting\';\n    attempt: number;\n    maxAttempts: number;\n    nextRetryAtMs: number;\n    lastError: string;\n} | {\n    state: \'failed\';\n    reason: \'gave-up\' | \'reconnect-disabled\' | \'unclosed-generation\';\n    lastError?: string;\n};',
+    declaration: 'export type McpConnectionStatus = {\n    state: \'closed\';\n    result: McpCloseResult;\n} | {\n    state: \'waiting-credentials\';\n    lastError: string;\n} | {\n    state: \'waiting-authorization\';\n    reason: McpAuthorizationReason;\n    lastError: string;\n} | {\n    state: \'connecting\';\n    attempt: number;\n} | {\n    state: \'connected\';\n    toolCount: number;\n    connectedAt: number;\n} | {\n    state: \'reconnecting\';\n    attempt: number;\n    maxAttempts: number;\n    nextRetryAtMs: number;\n    lastError: string;\n} | {\n    state: \'failed\';\n    reason: \'gave-up\' | \'reconnect-disabled\' | \'local-only\' | \'unclosed-generation\';\n    lastError?: string;\n};',
   },
   {
     name: 'McpConnectionStatusHandle',
     declaration: 'export interface McpConnectionStatusHandle {\n    current(): McpConnectionStatus;\n    closure(): McpCloseResult;\n    onChange(callback: (status: McpConnectionStatus) => void | Promise<void>): () => void;\n    registers(definition: ToolDefinition): boolean;\n}',
+  },
+  {
+    name: 'McpLocalError',
+    declaration: 'export class McpLocalError extends HarnessError {\n    override readonly code: McpLocalErrorCode;\n    constructor(message: string, code: McpLocalErrorCode, options?: ErrorOptions);\n}',
+  },
+  {
+    name: 'McpLocalErrorCode',
+    declaration: 'export type McpLocalErrorCode = typeof MCP_LOCAL_ERROR_CODES[number];',
   },
   {
     name: 'McpManagedServerStatus',

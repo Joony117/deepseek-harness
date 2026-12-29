@@ -43,7 +43,7 @@ Global model selection API over the LLM registry and the configured Agent defaul
 @Remote async initializeDefaultModel(): Promise<void>
 
 /**
- * Describe every currently routable model for Host-generation selectors.
+ * Describe permitted, currently routable models for Host-generation selectors.
  * @returns the deployment default, routable provider IDs, models and failures by provider,
  * and active auxiliary tasks when the auxiliary model service is available.
  */
