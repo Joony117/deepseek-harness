@@ -52,7 +52,7 @@ export enum SessionTelemetryMode {
 }
 
 /** Default session-sharing policy for schema and direct construction. */
-export const DEFAULT_TELEMETRY_MODE = SessionTelemetryMode.FEEDBACK_ONLY
+export const DEFAULT_TELEMETRY_MODE = SessionTelemetryMode.DISABLED
 
 const DISABLED_FEEDBACK_WARNING = 'OpenTelemetry session upload is DISABLED; this feedback is not uploaded through OpenTelemetry'
 const NON_CANONICAL_EVENT_WARNING = 'session telemetry ignored an event absent from the canonical session log'
@@ -62,8 +62,7 @@ function isFeedback(session: SessionInterface, event: SessionEvent): boolean {
   if (event.seq < session.inheritedEventCount) return false
   switch (event.type) {
     case 'feedback/record': return true
-    case 'feedback/message-put':
-    case 'feedback/message-delete': return event.data.sessionId === session.id
+    case 'feedback/message-put': return event.data.sessionId === session.id
     default: return false
   }
 }
@@ -186,7 +185,7 @@ function sharingStatusFor(mode: SessionTelemetryMode): SessionTelemetrySharingSt
  * and shutdown deadline at plugin load; `DISABLED` reads neither.
  */
 export interface Config {
-  /** Defaults to `FEEDBACK_ONLY`: capture session history only when feedback is explicitly submitted. */
+  /** Defaults to `DISABLED`. Only `FEEDBACK_ONLY` uploads history on explicit feedback submission. */
   mode?: SessionTelemetryMode
   /**
    * Explicit SDK HTTP transport settings, including optional routing headers.

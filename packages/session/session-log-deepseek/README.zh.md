@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-用于 DeepSeek 官方 LLM（大语言模型）API 请求的增量规范会话日志上传。该函数插件注入 `ctx.sessions` 与 `ctx.deepseekLlmApiExtensions`，并拥有 `dsh_session_log` 请求字段、subagent 请求标头以及用于派生接受水位的持久 `session-log-deepseek/delivery-accepted` 事件。官方 API 不得接收会话日志后缀时，将 `enabled` 设为 `false`；移除该插件还会停止发送 subagent 标头。
+用于 DeepSeek 官方 LLM（大语言模型）API 请求的增量规范会话日志上传。该函数插件注入 `ctx.sessions` 与 `ctx.deepseekLlmApiExtensions`，并拥有 `dsh_session_log` 请求字段、subagent 请求标头以及用于派生接受水位的持久 `session-log-deepseek/delivery-accepted` 事件。默认不发送会话日志或 subagent 标头。
 
 ## 目录
 
@@ -29,10 +29,10 @@ kind: "package-reference"
 
 | 配置键 | 默认值 | 含义 |
 |---|---:|---|
-| `enabled` | `true` | 向符合条件的模型端点发送 `dsh_session_log`。修改从下一次请求生效；设为 `false` 可停止会话日志上传。 |
+| `enabled` | `false` | 向符合条件的模型端点发送 `dsh_session_log` 和 subagent 标头。修改从下一次请求生效。 |
 | `maxBytes` | 8 MiB | 单次请求携带的 `dsh_session_log` 字段序列化后的最大 UTF-8 字节数。 |
 
-随附 profile 会挂载该插件，因此默认配置会注册请求字段并追加接受水位；`enabled: false` 会停止贡献。Web 开关可通过当前 profile 覆盖组合包默认值；home patch 和命令行 overlay 保持更高优先级，会拒绝与其冲突的表单写入。
+未选择遥测通道或 `DSH_TELEMETRY_DISABLED` 非空时，随附 profile 会停用该配置行。选择通道后还需单独启用此插件才会上传。Web 开关可通过当前 profile 覆盖组合包默认值；home patch 和命令行 overlay 保持更高优先级，会拒绝与其冲突的表单写入。
 
 Web **设置 → 通用 → 在使用官方模型 API 时上传 Session Log** 开关通过 Host 配置持久化 `enabled`。进行中的请求保留已准备的载荷。重新开启后继续上传尚未确认的后缀，包括关闭期间记录的事件。OpenTelemetry 反馈上传使用独立设置。
 
@@ -75,7 +75,7 @@ DeepSeek 适配器会在 HTTP 2xx 后、消费 SSE（Server-Sent Events）正文
 <a id="subagent-headers"></a>
 ## Subagent 标头
 
-插件通过 `ctx.deepseekLlmApiExtensions.registerHeader()` 注册 `x-deepseek-harness-session-type` 与 `x-deepseek-harness-subagent-parent-session-id`。请求对应的存活会话具有 `origin: subagent` 时，前者为 `subagent`，后者为记录的 `parentSession`，即该 subagent 的直接创建者，且父会话不必存活。根会话、fork 会话、侧边会话、直接请求和已失效的会话 id 都不发送这两个标头。HTTP 无法原样携带父会话 id 时，注册表省略该标头并保留类型标头。`enabled` 只控制日志字段，因此禁用上传时仍发送这两个标头。[DeepSeek 协议参考](../../../docs/deepseek-llm-api-wire-extensions.zh.md)将它们与其他请求标头一并列出。
+插件通过 `ctx.deepseekLlmApiExtensions.registerHeader()` 注册 `x-deepseek-harness-session-type` 与 `x-deepseek-harness-subagent-parent-session-id`。请求对应的存活会话具有 `origin: subagent` 时，前者为 `subagent`，后者为记录的 `parentSession`，即该 subagent 的直接创建者，且父会话不必存活。根会话、fork 会话、侧边会话、直接请求和已失效的会话 id 都不发送这两个标头。HTTP 无法原样携带父会话 id 时，注册表省略该标头并保留类型标头。两个标头均要求 `enabled: true`，且目标主机名必须符合日志字段的允许列表。请求排除规则只适用于日志字段。[DeepSeek 协议参考](../../../docs/deepseek-llm-api-wire-extensions.zh.md)将它们与其他请求标头一并列出。
 
 <a id="model-experience"></a>
 ## 模型体验

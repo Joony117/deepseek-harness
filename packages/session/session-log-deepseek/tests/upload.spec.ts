@@ -102,7 +102,7 @@ describe('incremental DeepSeek session-log upload', () => {
     const { ctx, session } = await harness('custom-endpoint-warning')
     const warnings = () => ctx.logger.buffer.filter(message => message.type === 'warn')
     const expected = configured ? [expect.objectContaining({ args: [
-      '%s permits session-log uploads to %s. The upload switch and request exclusions still apply.',
+      '%s allows session logs and subagent headers on %s when enabled. Request exclusions apply to logs.',
       'DSH_SESSION_LOG_ALLOW_CUSTOM_ENDPOINTS', 'gateway.test, other.test',
     ] })] : []
     expect(warnings()).toEqual(expected)

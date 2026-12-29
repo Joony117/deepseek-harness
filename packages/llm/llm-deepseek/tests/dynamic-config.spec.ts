@@ -161,7 +161,20 @@ describe('request-level dynamic configuration', () => {
     expect(serverB.headers[0]?.['x-api-key']).toBe('second-key')
   })
 
+  it.each([undefined, '', '1', 'true', 'invalid'])('skips both persistent identity creation and transmission for DSH_LOCAL_ONLY=%j', async (localOnly) => {
+    vi.stubEnv('DSH_LOCAL_ONLY', localOnly)
+    vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
+    const dir = await home()
+    const server = await mockServer([{ kind: 'sse', events: textEvents }])
+    const { ctx } = await boot(dir, { baseURL: server.url })
+    await prompt(ctx)
+    expect(server.headers).toHaveLength(1)
+    expect(server.headers[0]).not.toHaveProperty('x-deepseek-harness-user-id')
+    await expect(access(join(dir, '.anonymous-user-id'))).rejects.toMatchObject({ code: 'ENOENT' })
+  })
+
   it('starts keyless and serves the next request once the key arrives', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
     vi.stubEnv('DEEPSEEK_API_KEY', '')
     const dir = await home()
     const server = await mockServer([{ kind: 'sse', events: textEvents }])

@@ -40,10 +40,12 @@ const PRODUCT = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:\/[!#$%&'*+.^_`|~0-9A-Za-z-]+)?$
  * Read the launching application's `User-Agent` suffix on each use, so a launcher may set it after this module loads.
  * It is a process environment value rather than plugin `Config` because {@link attributionHeaders} runs without a
  * plugin context.
- * @returns the validated `DSH_USER_AGENT_SUFFIX`, or undefined when unset or empty.
+ * @returns the validated `DSH_USER_AGENT_SUFFIX`, or undefined without opt-in or a non-empty suffix.
  * @throws Error when the value is not an RFC 9110 product token.
  */
 function launchSuffix(): string | undefined {
+  const optIn = process.env.DSH_SEND_PROFILE_USER_AGENT?.trim().toLowerCase()
+  if (optIn !== '1' && optIn !== 'true') return undefined
   const value = process.env.DSH_USER_AGENT_SUFFIX
   if (value === undefined || value === '') return undefined
   if (!PRODUCT.test(value)) throw new Error(`DSH_USER_AGENT_SUFFIX must be an RFC 9110 product token; got ${JSON.stringify(value)}`)
@@ -52,7 +54,8 @@ function launchSuffix(): string | undefined {
 
 /**
  * The harness's own identity: the default every adapter sends. Its `suffix`
- * reads `DSH_USER_AGENT_SUFFIX`. Deployments
+ * reads `DSH_USER_AGENT_SUFFIX` only when `DSH_SEND_PROFILE_USER_AGENT` is `1` or `true` after trimming and lowercasing.
+ * Deployments
  * that need a white-label identity pass their own {@link AppIdentity} to
  * {@link attributionHeaders} — omission falls back to this default; nothing
  * can suppress attribution entirely.

@@ -11,7 +11,7 @@ kind: "package-reference"
 
 适配器注入 `otel`；[共享 OTel 插件](../../telemetry/otel/README.zh.md) 创建其独立 Session 日志通道。授权、脱敏、身份、scope 版本、配置和关闭期限仍由本包负责。
 
-`dsh-session-telemetry-otel` 仅在新的显式反馈后通过 OTel JS SDK 导出会话记录，适用于所有用户和提供方，包括 `deepseek-official`。`FEEDBACK_ONLY` 释放截至该反馈的权威日志前缀，包含上下文；后续记录等待下一次显式反馈。`DISABLED` 不构造传输。定时批处理可完成已授权的上传，无需另一次用户交互或模型调用。部署方负责脱敏规则。
+对于包括 `deepseek-official` 在内的所有提供方，`dsh-session-telemetry-otel` 均默认为 `DISABLED`。如需在提交反馈时上传，请在 `DSH_TELEMETRY_MODE` 中加入 `FEEDBACK`。`FEEDBACK_ONLY` 释放截至该反馈的权威日志前缀，包含上下文；后续记录等待下一次显式反馈。`DISABLED` 不构造传输。定时批处理可完成已授权的上传，无需另一次用户交互或模型调用。部署方负责脱敏规则。
 
 ## 目录
 
@@ -33,8 +33,8 @@ kind: "package-reference"
 
 | `mode` | 行为 |
 |---|---|
-| `FEEDBACK_ONLY` | 默认值。文本反馈、评分创建或修改、备注修改和撤回释放尚未交接的前缀，截止该权威反馈事件；后续记录等待 |
-| `DISABLED` | 不构造协调器、提供方、处理器或导出器；没有遥测记录离开进程。活跃记录的反馈在本地告警 |
+| `FEEDBACK_ONLY` | 提交文本反馈、创建或修改评分、编辑备注会授权上传截至该事件尚未交接的历史记录。撤回评分绝不会授权上传。 |
+| `DISABLED` | 默认值。不构造协调器、提供方、处理器或导出器；没有遥测记录离开进程。活跃记录的反馈在本地告警 |
 
 程序化 TypeScript 配置使用导出的 `SessionTelemetryMode` 枚举；原始字符串字面量不可赋值。`FULL` 会被拒绝，不是别名。[`sharing` 属性](../session-telemetry/README.zh.md#the-sharing-disclosure)报告 `feedback-only` 或 `disabled`，不代表投递回执。`/feedback` 确认文本只确认记录。
 
@@ -43,45 +43,43 @@ kind: "package-reference"
 启用上传的模式必须提供 exporter URL。processor 设置控制独立的 Session 日志队列；路由头通过 `exporter.headers` 显式配置。
 
 ```yaml
-- id: sessionTelemetry-otel
+- id: session-telemetry-otel
   name: '@deepseek-ai/dsh-session-telemetry-otel'
   config:
-    mode: FEEDBACK_ONLY       # optional; defaults to FEEDBACK_ONLY
+    mode: FEEDBACK_ONLY       # opt in (default DISABLED)
     shutdownTimeoutMillis: 3000 # optional; defaults to 3000
     exporter:                # explicit SDK transport settings
       url: https://collector.example.com/v1/logs
       headers:
         authorization: !!js `Bearer ${process.env.OTLP_TOKEN}`
     processor: {}            # optional; byte/count batching and per-request watchdog
-    recordFormat: per-event  # optional; per-event (default) or per-batch
     environmentQueryTimeoutMillis: 5000 # optional; per-command deadline for the host snapshot
     environmentQueryMaxOutputBytes: 16384 # optional; per-stream output ceiling for the host snapshot
-    maxBatchEvents: 128      # optional; per-batch only
-    maxBatchBytes: 1048576   # optional; per-batch only
-    batchDelayMillis: 1000   # optional; per-batch only
+    maxBatchEvents: 128
+    maxBatchBytes: 1048576
+    batchDelayMillis: 1000
 ```
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `mode` | `FEEDBACK_ONLY` | 共享策略：`FEEDBACK_ONLY` 或 `DISABLED` |
+| `mode` | `DISABLED` | 共享策略：`FEEDBACK_ONLY` 或 `DISABLED` |
 | `exporter.url` | 上传模式必填 | 完整 OTLP 日志端点；必须能解析为 `http(s)` |
-| `exporter`, `processor` | — | SDK 传输及字节/条数聚合；不继承环境中的头部和 TLS 身份。agent 工厂负责返回实例的设置，包括 keepAlive |
+| `exporter`, `processor` | — | SDK 传输及字节/条数聚合；不继承环境中的头部和 TLS 身份。自定义 agent 工厂仅用于直连。配置代理后，除非采集端匹配 `NO_PROXY`，否则必须使用代理 |
 | `shutdownTimeoutMillis` | `3,000` | 所有排队 HTTP 请求的外层期限；到期后停止剩余排队发送 |
 | `environmentQueryTimeoutMillis` | `5,000` | 每条主机信息查询的最大执行时间 |
 | `environmentQueryMaxOutputBytes` | `16,384` | 每路主机信息查询输出流的最大采集字节数 |
 | `maxRequestBytes` | `4,000,000` | gzip 前完整 OTLP JSON 请求的最大字节数；只能调低 |
-| `recordFormat` | `per-event` | OTLP 记录粒度：`per-event` 保持现有逐事件记录格式；`per-batch` 每次连续 Session 投递批次一个记录 |
-| `maxBatchEvents` | `128` | 仅 `per-batch`：单条记录最多事件数 |
-| `maxBatchBytes` | `1,048,576` | 仅 `per-batch`：单条记录 body JSON 字节上限；单条超限事件仍独立成批 |
-| `batchDelayMillis` | `1,000` | 仅 `per-batch`：最早缓冲事件的最长等待时间 |
+| `maxBatchEvents` | `128` | 单条记录最多事件数 |
+| `maxBatchBytes` | `1,048,576` | 单条记录 body JSON 字节上限；单条超限事件仍独立成批 |
+| `batchDelayMillis` | `1,000` | 最早缓冲事件的最长等待时间 |
 
 直接调用 `ctx.sessionTelemetry.emit()` 在任何模式下都是空操作，不能绕过反馈授权。继承的父会话反馈不授权子会话导出：子会话需要新的自身反馈。授权后的前缀包含继承的上下文。
 
 模型请求、请求头、Session 创建或接纳、恢复，以及插件挂载或 HMR（热模块替换）均不授权捕获。仅凭已存储的反馈不会触发任何操作。消息反馈只在活跃 Session 上记录，因此每次被接受的评分、备注编辑或撤回都是一次权威的活跃追加；已存储的反馈本身绝不会被上传。定时刷新和关闭可以完成先前已授权的批次，但绝不捕获新记录。
 
-### 灰度启用 per-batch
+### 配置反馈上传
 
-默认值为 `per-event`。按部署启用新格式时，profile overlay 必须**重复该条目的完整 `config`**——overlay 整体替换这个对象而不是按字段合并。把部署原有的 `mode`、`exporter`、`processor` 一并写上，只修改 `recordFormat`：
+overlay 会整体替换 `config` 对象。启用上传时，请一并写入导出器 URL 和部署所需的各项上限。后端自动批处理事件，并拒绝 `recordFormat` 配置。
 
 ```yaml
 - id: session-telemetry-otel
@@ -90,14 +88,13 @@ kind: "package-reference"
     exporter:
       url: https://dsh-otel-collector.deepseeksvc.com/v1/logs
     processor: {}
-    recordFormat: per-batch
 ```
 
-启用 `per-batch` 的部署需先确认两件事：采集端接受更大的单条记录（默认 body 上限 1 MB），下游查询会展开 `body.events`。
+请确认采集端接受批次大小，且下游查询会展开 `body.events`。
 
 ### 哪些数据会离开本机
 
-每条 Session 事件对应一个 `eventName: "session-log"` 记录。`attributes.sessionId` 是 collector 使用的 Session 身份；`attributes.content` 编码完整事件 envelope 和脱敏后的 `event.data`。保留的是 JSON 值，不保证原 JSONL 字节或键顺序相同。为现有消费者保留 `session.id`、`event.seq` 和 `event.type` 元数据。Resource 携带应用和匿名用户身份；scope 携带后端包名和版本。基础配置使用 `https://dsh-otel-collector.deepseeksvc.com/v1/logs`，可用 `DSH_TELEMETRY_OTLP_URL` 覆盖。不隐式添加 channel 头。
+每条 `session-log` 记录都在 `body.events` 中携带一批连续的会话事件，包括脱敏后的事件数据及序号。Resource 携带应用和匿名用户身份；scope 携带后端包名和版本。基础配置使用 `https://dsh-otel-collector.deepseeksvc.com/v1/logs`，可用 `DSH_TELEMETRY_OTLP_URL` 覆盖。不隐式添加 channel 头。
 
 每条被捕获的记录也会附带一份来自 [`@deepseek-ai/dsh-host-environment`](../../telemetry/host-environment/README.zh.md) 的缓存主机快照，以及来自共享 OTel 服务的缓存执行环境事实：探测从版本输出或可识别文件名得到实现时的 `shell_impl`、版本输出可解析时的 `shell_version`，以及 `sandbox_mode` 和提供方报告时的 `sandbox_runner`、`sandbox_enforcement`。不可用字段直接省略。后端会把捕获交给 SDK 队列前，最多等待共享探测 `probeTimeoutMs` 的时间。
 
@@ -106,7 +103,7 @@ kind: "package-reference"
 
 ### 失败与关闭
 
-无效字节上限、非正队列/计时值、`maxExportBatchSize > maxQueueSize`、无效 endpoint、关闭期限、非正或越界的主机信息查询上限、未知 `recordFormat` 以及非正或越界的 `per-batch` 上限在加载时失败。关闭时先释放等待中的主机与执行环境快照，再排空 SDK 队列。processor 默认队列为 2,048 条、单请求最多 512 条、调度延迟 1,000 ms、请求监测期限 30,000 ms。字节上限可能将按条数划分的批次拆成多个串行 HTTP 请求。每个请求在回调后等待 SDK 导出队列清理完成，才启动下一个请求。`exportTimeoutMillis` 针对每个请求告警，但不会释放未结束的传输槽位；SDK transport 负责网络超时和重试。关闭时发送这些请求直到 `shutdownTimeoutMillis`，到期后丢弃剩余队列并禁止后续发送，在途请求仍可能结束。因此较大的授权前缀在 CLI 退出时可能只发送了一部分。
+无效字节上限、非正队列/计时值、`maxExportBatchSize > maxQueueSize`、无效 endpoint、关闭期限、非正或越界的主机信息查询上限、任何 `recordFormat` 以及非正或越界的 `per-batch` 上限在加载时失败。关闭时先释放等待中的主机与执行环境快照，再排空 SDK 队列。processor 默认队列为 2,048 条、单请求最多 512 条、调度延迟 1,000 ms、请求监测期限 30,000 ms。字节上限可能将按条数划分的批次拆成多个串行 HTTP 请求。每个请求在回调后等待 SDK 导出队列清理完成，才启动下一个请求。`exportTimeoutMillis` 针对每个请求告警，但不会释放未结束的传输槽位；SDK transport 负责网络超时和重试。关闭时发送这些请求直到 `shutdownTimeoutMillis`，到期后丢弃剩余队列并禁止后续发送，在途请求仍可能结束。因此较大的授权前缀在 CLI 退出时可能只发送了一部分。
 
 -----
 
@@ -132,11 +129,11 @@ kind: "package-reference"
 
 ### 捕获接线
 
-活跃 Session 发出新的自身权威反馈事件时，后端按需捕获历史。私有 reporter 串行发送排队 HTTP 请求，即使监测期限已触发也不会重叠；外层关闭期限停止剩余队列。不额外暴露 flush 入口。
+在 `FEEDBACK_ONLY` 模式下，活跃会话记录自己的文本反馈或创建、编辑评分或备注时，后端才会捕获历史。私有 reporter 串行发送排队 HTTP 请求，即使监测期限已触发也不会重叠；外层关闭期限停止剩余队列。不额外暴露 flush 入口。
 
 ### 字段映射
 
-每条采集记录向 `SessionLogReporter` 提供单独复制的事件信封和脱敏后的载荷；序列化保留可选的呈现元数据及事件序号和时间。反馈授权整个尚未交接的前缀，而不只是反馈载荷。`per-batch` 模式下，组装器按会话缓冲这些记录，每次刷新恰好形成一个连续区间，使用每个事件的权威 seq 和记录 `session.format_version` attribute 中的格式代际。
+每条采集记录向 `SessionLogReporter` 提供单独复制的事件信封和脱敏后的载荷；序列化保留可选的呈现元数据及事件序号和时间。反馈授权整个尚未交接的前缀，而不只是反馈载荷。组装器按会话缓冲这些记录，每次刷新恰好形成一个连续区间，使用每个事件的权威 seq 和记录 `session.format_version` attribute 中的格式代际。
 
 </details>
 
@@ -172,7 +169,7 @@ kind: "package-reference"
 
 - **上游实验性源码树**——`@opentelemetry/sdk-logs` 从上游实验性源码树发布；SDK API 的变动落在[共享 OTel 插件](../../telemetry/otel/README.zh.md)，而 seam 约定不动。
 - **真实 collector 行为属于 SDK 导出器**——身份验证、TLS、限流及其他真实 OTLP 部署行为遵循上游 SDK，不由本包自有兼容层处理。
-- **尽力交接**——重启后的新反馈提交可能重复其他进程已交接的前缀；接收方按 Session id、格式版本和事件 seq 去重。没有持久化 outbox、投递水位、自动重试承诺或采集端接受保证。OTel 与需显式启用的 DeepSeek API 路径可能重叠。撤回导出删除事件，不是远端擦除。
+- **尽力交接**——重启后的新反馈提交可能重复其他进程已交接的前缀；接收方按 Session id、格式版本和事件 seq 去重。没有持久化 outbox、投递水位、自动重试承诺或采集端接受保证。OTel 与需显式启用的 DeepSeek API 路径可能重叠。撤回评分不会删除之前上传的数据。后续提交反馈时，上传的历史记录可能包含撤回事件。
 
 - **批次游标范围**——会话的 seq 水位随其组装器状态存活；会话关闭即被丢弃，因此同一 Session id 的后续生命周期重新开始该游标，可能重发接收方已持有的前缀。去重方式是展开批次 body，按 Session id、格式版本和事件 seq 作键；批次自身的 `(after_seq, through_seq)` 区间只能缩小范围，不是稳定键，因为刷新时机会改变批次边界。
 

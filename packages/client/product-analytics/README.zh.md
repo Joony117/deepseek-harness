@@ -21,7 +21,7 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-桌面端和 Web 同时装配 Analytics 与必需的 Telemetry 导出器。`product-analytics` settings 命名空间持有动态 `enabled` 字段，默认 `true`，通过现有 Cordis Config / settings 机制配置，暂不提供用户操作入口。两端启动时，若 `DSH_TELEMETRY_DISABLED` 非空，就不装配这两个产品埋点服务。否则，只有 `DSH_TELEMETRY_MODE` 包含 `PRODUCT` 才装配。未设置或为空时默认为 `FEEDBACK,PRODUCT`。单独设置 `PRODUCT` 只上报产品事件，`FEEDBACK` 或其别名 `FEEDBACK_ONLY` 只允许主动反馈时上传会话，`DISABLED` 关闭两者。运行时关闭采集后不启动环境查询、不读取埋点身份、不接收新事件；导出器仍保持挂载，已入队事件可以继续导出。会话反馈遥测采用独立策略。
+桌面端和 Web 默认关闭 Analytics 及其必需的 Telemetry 导出器。要装配两者，请在 `DSH_TELEMETRY_MODE` 中加入 `PRODUCT`，并将 `DSH_TELEMETRY_DISABLED` 留空或取消设置。使用 `FEEDBACK,PRODUCT` 可同时启用会话反馈上传。`product-analytics` settings 命名空间的动态 `enabled` 字段默认为 `false`，启用产品埋点时设为 `true`。可在运行时通过 Cordis 配置关闭采集，暂不提供用户操作入口。关闭后，Analytics 不接收新事件、不启动环境查询、不读取账号身份。已挂载的导出器仍可能发送已入队的记录。
 
 渲染端和 Electron 通过现有认证流订阅 Host 策略变化及重连后的值；Electron 在原生启动上报前还会读取初始策略。欢迎窗口通过 IPC 获取当前策略。Host 在接收事件及读取环境和身份后都检查当前 volatile 配置。`DSH_PRODUCT_ANALYTICS_OTLP_URL` 可覆盖导出目的地，用于隔离的接收端。[导出器](../../host/product-telemetry-otel/README.zh.md)负责批量发送、重试和退出时的交付。
 

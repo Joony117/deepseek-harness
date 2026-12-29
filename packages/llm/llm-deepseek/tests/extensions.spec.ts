@@ -31,6 +31,7 @@ async function boot() {
   const home = await mkdtemp(join(tmpdir(), 'dsh-messages-extensions-'))
   cleanup.push(() => rm(home, { recursive: true, force: true }))
   vi.stubEnv('DSH_HOME', home)
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'messages.example.test:443')
   vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
   const ctx = new Context()
   cleanup.push(() => ctx.fiber.dispose())

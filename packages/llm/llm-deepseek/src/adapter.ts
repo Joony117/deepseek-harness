@@ -3,6 +3,7 @@
 import { attributionHeaders, LlmAdapter, LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, ImageAttachmentAccessResolver, PreparedAdapterCall, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { DeepSeekLlmApiJson } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
+import { isLocalOnlyEnabled } from '@deepseek-ai/dsh-http-proxy'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import { modelInfo } from './model-info.ts'
 import type { DeepSeekAdapterOptions, DeepSeekConnectionOptions as Connection } from './types.ts'
@@ -140,12 +141,12 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
         }, fileIds)
         const messagesURL = `${messagesApiRoot(connection.baseURL)}/messages`
         const requestIdentity = {
-          signal: live,
+          signal: live, hostname: new URL(messagesURL).hostname,
           ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
           ...options.purpose === undefined ? {} : { purpose: options.purpose },
         }
         const extensions = await prepareRequestExtensions(
-          body as Readonly<Record<string, DeepSeekLlmApiJson>>, { ...requestIdentity, hostname: new URL(messagesURL).hostname },
+          body as Readonly<Record<string, DeepSeekLlmApiJson>>, requestIdentity,
           this.dependencies.prepareExtensions, (fields, error) => {
             this.dependencies.onExtensionsOmitted?.({ provider: options.provider, model: options.model, fields, error })
           }, (error) => {
@@ -159,6 +160,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             ? [MESSAGES_TOOL_CHANGES_BETA]
             : [],
         ]
+        const sendUserId = !isLocalOnlyEnabled()
         const response = await fetch(messagesURL, {
           method: 'POST', signal: live, body: extensions.payload, redirect: 'error',
           headers: {
@@ -166,7 +168,7 @@ export class DeepSeekAdapter<C extends Connection = Connection> extends LlmAdapt
             'content-type': 'application/json', 'accept': 'text/event-stream',
             'anthropic-version': '2023-06-01',
             ...betas.length === 0 ? {} : { 'anthropic-beta': betas.join(',') },
-            'x-deepseek-harness-user-id': this.dependencies.resolveUserId(),
+            ...sendUserId ? { 'x-deepseek-harness-user-id': this.dependencies.resolveUserId() } : {},
             ...options.sessionId === undefined ? {} : { 'x-deepseek-harness-session-id': String(options.sessionId) },
             ...this.dependencies.resolveHeaders?.(requestIdentity),
             ...auth.headers,

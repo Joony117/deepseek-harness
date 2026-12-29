@@ -45,6 +45,7 @@ let home: string
 beforeAll(() => {
   home = mkdtempSync(join(tmpdir(), 'dsh-deepseek-egress-'))
   vi.stubEnv('DSH_HOME', home)
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
   vi.stubEnv('DEEPSEEK_API_KEY', 'probe-key')
 })
 afterAll(() => {
@@ -65,7 +66,13 @@ async function streamOnce(): Promise<void> {
 }
 
 describe('llm-deepseek egress', () => {
+  it('blocks the Messages request before it reaches the proxy without a matching port', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'deepseek-probe.invalid:443')
+    expect(await observe(streamOnce)).toEqual([])
+  })
+
   it('sends the Messages request through the proxy', async () => {
+    vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'deepseek-probe.invalid:80')
     const observed = await observe(streamOnce)
     expect(observed.join('|')).toContain('deepseek-probe.invalid')
   })

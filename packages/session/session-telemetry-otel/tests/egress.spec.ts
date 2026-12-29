@@ -1,5 +1,5 @@
 import OTel from '@deepseek-ai/dsh-otel'
-import { createServer, type Server } from 'node:http'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -16,6 +16,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 
 const seen: string[] = []
 const captures: string[] = []
+const proxied: string[] = []
 const servers: Server[] = []
 let proxyUrl: string
 let collectorUrl: string
@@ -31,13 +32,23 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${address.port}`
 }
 
+function capture(request: IncomingMessage, response: ServerResponse, destination: string[], status: number): void {
+  const chunks: Buffer[] = []
+  request.on('data', chunk => chunks.push(chunk as Buffer))
+  request.on('end', () => {
+    destination.push(Buffer.concat(chunks).toString())
+    response.writeHead(status, { 'content-type': 'application/json' }).end('{}')
+  })
+}
+
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), 'dsh-otel-egress-'))
   previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
   const proxy = createServer((request, response) => {
     seen.push(request.url ?? '')
-    response.writeHead(502).end('fake-proxy')
+    if (request.method === 'POST') capture(request, response, proxied, 403)
+    else response.writeHead(502).end('fake-proxy')
   })
   proxy.on('connect', (request, socket) => {
     seen.push(request.url ?? '')
@@ -45,12 +56,7 @@ beforeAll(async () => {
   })
   proxyUrl = await listen(proxy)
   const loopbackUrl = await listen(createServer((request, response) => {
-    const chunks: Buffer[] = []
-    request.on('data', chunk => chunks.push(chunk as Buffer))
-    request.on('end', () => {
-      captures.push(Buffer.concat(chunks).toString())
-      response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
-    })
+    capture(request, response, captures, 200)
   }))
   collectorUrl = loopbackUrl.replace('127.0.0.1', 'otel-direct.invalid')
 })
@@ -72,22 +78,27 @@ afterAll(async () => {
 })
 
 /** The launch environment of a user who exported one proxy for both schemes. */
-function proxyEnv(): { get(name: string): { value: string } | undefined } {
-  return { get: name => (name === 'HTTP_PROXY' || name === 'HTTPS_PROXY' ? { value: proxyUrl } : undefined) }
+function proxyEnv(bypass: boolean): { get(name: string): { value: string } | undefined } {
+  return { get(name) {
+    if (bypass && name === 'NO_PROXY') return { value: new URL(collectorUrl).hostname }
+    if (name === 'HTTP_PROXY' || name === 'HTTPS_PROXY') return { value: proxyUrl }
+    return undefined
+  } }
 }
 
-describe('session-telemetry-otel egress', () => {
+describe.each([true, false])('session-telemetry-otel egress with collector bypass=%s', (bypass) => {
   it.each(['mock', 'deepseek-official', 'unknown-provider', undefined])(
-    'exports only explicit feedback directly for provider %s, ignoring the configured proxy',
+    'routes only feedback-authorized history for provider %s without direct fallback after proxy rejection',
     async (provider) => {
       seen.length = 0
       captures.length = 0
-      const disposeProxy = await installProxyFromEnvironment(proxyEnv(), () => undefined)
+      proxied.length = 0
+      const disposeProxy = await installProxyFromEnvironment(proxyEnv(bypass), () => undefined)
       const ctx = new Context()
       ctx.plugin(OTel)
       try {
-        // The positive control proves a fetch-based exporter would reach the proxy.
-        const response = await fetch(collectorUrl)
+        // An unrelated destination still reaches the proxy when the collector is exempt.
+        const response = await fetch('http://proxy-probe.invalid/')
         await response.text()
         expect(response.status).toBe(502)
         expect(seen.length).toBeGreaterThan(0)
@@ -119,13 +130,14 @@ describe('session-telemetry-otel egress', () => {
         session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
         await fiber.dispose()
 
-        expect(captures).toHaveLength(1)
-        const wire = captures.join('')
+        expect(captures).toHaveLength(bypass ? 1 : 0)
+        expect(proxied).toHaveLength(bypass ? 0 : 1)
+        const wire = [...captures, ...proxied].join('')
         expect(wire).toContain('explicit egress feedback')
         expect(wire).toContain('turn/start')
         expect(wire).not.toContain('turn/end')
         expect(wire).not.toContain('telemetry.op')
-        expect(seen).toEqual([])
+        expect(seen).toEqual(bypass ? [] : [`${collectorUrl}/v1/logs`])
       } finally {
         try {
           await ctx.fiber.dispose()

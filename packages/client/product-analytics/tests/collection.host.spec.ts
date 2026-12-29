@@ -33,7 +33,7 @@ async function memoryContext(): Promise<Context> {
   return ctx
 }
 
-async function setup(enabled: boolean, web = false) {
+async function setup(enabled?: boolean, web = false) {
   const ctx = new Context()
   if (web) ctx.provide('profileContext', { name: 'web' } as never)
   cleanup.push(() => ctx.fiber.dispose())
@@ -42,7 +42,7 @@ async function setup(enabled: boolean, web = false) {
   ctx.provide('deepseekAccount', { getDeviceIdentity } as never)
   ctx.provide('webServer', {} as never)
   ctx.provide('productTelemetry', { emit } as never)
-  const fiber = await ctx.plugin(Analytics, { enabled, appVersion: 'test-version' })
+  const fiber = await ctx.plugin(Analytics, { ...enabled === undefined ? {} : { enabled }, appVersion: 'test-version' })
   return { ctx, fiber, getDeviceIdentity, emit }
 }
 
@@ -60,9 +60,12 @@ it('adds the Host environment and current identity to Web interactions', async (
   })
 })
 
-it('disabled collection does not read identity or submit an event', async () => {
-  const b = await setup(false)
+it.each([undefined, false])('skips environment, identity and emission for enabled=%s', async (enabled) => {
+  const b = await setup(enabled)
   expect(b.ctx.productAnalytics.enabled()).toBe(false)
+  await b.ctx.productAnalytics.report({ eventName: 'auth_page_click', timestamp: 100, attributes: { button_name: 'sign_in' } })
+  expect(collectEnvironment).not.toHaveBeenCalled()
+  expect(b.getDeviceIdentity).not.toHaveBeenCalled()
   expect(b.emit).not.toHaveBeenCalled()
 })
 

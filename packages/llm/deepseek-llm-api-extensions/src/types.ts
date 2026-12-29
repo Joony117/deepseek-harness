@@ -23,6 +23,8 @@ export interface DeepSeekLlmApiHeaderMap {}
 
 /** Request identity visible to header and field providers. */
 export interface DeepSeekLlmApiHeaderRequest {
+  /** Parsed hostname of the outgoing Messages request. */
+  readonly hostname: string
   /** Session identity carried by the model request, when present. */
   readonly sessionId?: string
   /** Auxiliary request classification, when present. */
@@ -31,8 +33,6 @@ export interface DeepSeekLlmApiHeaderRequest {
 
 /** Exact serialized request facts visible to extension providers. */
 export interface DeepSeekLlmApiExtensionRequest extends DeepSeekLlmApiHeaderRequest {
-  /** Parsed hostname of the outgoing Messages request. */
-  readonly hostname: string
   /** Base DeepSeek request body before extension fields are merged. */
   readonly body: Readonly<Record<string, DeepSeekLlmApiJson>>
   /** Cancellation for request preparation; providers must stop promptly after abort. */
@@ -63,7 +63,7 @@ export interface DeepSeekLlmApiExtensionProvider<T extends DeepSeekLlmApiJson> {
 export interface DeepSeekLlmApiHeaderProvider<T extends string> {
   /**
    * Compute this header synchronously for one model request.
-   * @param request - request identity and auxiliary purpose.
+   * @param request - destination hostname, request identity and auxiliary purpose.
    * @returns the header value, or `undefined` when this request has no value for it.
    */
   value(request: DeepSeekLlmApiHeaderRequest): T | undefined

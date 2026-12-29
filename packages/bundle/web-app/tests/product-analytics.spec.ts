@@ -13,8 +13,8 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 afterEach(() => { vi.unstubAllEnvs() })
 
 it.each([
-  ['desktop', undefined, true, 'runtime-version', undefined], ['web', undefined, true, 'runtime-version', undefined],
-  ['desktop', '', true, 'runtime-version', ''], ['web', '', true, 'runtime-version', ''],
+  ['desktop', undefined, false, 'runtime-version', undefined], ['web', undefined, false, 'runtime-version', undefined],
+  ['desktop', '', false, 'runtime-version', ''], ['web', '', false, 'runtime-version', ''],
   ['desktop', undefined, true, 'runtime-version', 'PRODUCT'], ['web', undefined, true, 'runtime-version', 'PRODUCT'],
   ['desktop', undefined, true, 'runtime-version', 'FEEDBACK,PRODUCT'], ['web', undefined, true, 'runtime-version', 'PRODUCT,FEEDBACK'],
   ['desktop', undefined, false, 'runtime-version', 'FEEDBACK'], ['web', undefined, false, 'runtime-version', 'FEEDBACK'],
@@ -23,6 +23,8 @@ it.each([
   ['desktop', undefined, false, 'runtime-version', 'FEEDBACK_ONLY'], ['web', undefined, false, 'runtime-version', 'FEEDBACK_ONLY'],
   ['web', '0', false, 'runtime-version', undefined], ['custom', undefined, false, 'runtime-version', undefined],
   ['web', undefined, false, undefined, undefined],
+  ['web', undefined, false, undefined, 'PRODUCT'], ['custom', undefined, false, 'runtime-version', 'PRODUCT'],
+  ['desktop', '0', false, 'runtime-version', 'FEEDBACK,PRODUCT'],
 ] as const)('applies the product policy to %s with opt-out %s (mounted %s, runtime %s, mode %s)', async (
   profile, telemetryDisabledEnv, mounted, runtimeVersion, telemetryModeEnv,
 ) => {

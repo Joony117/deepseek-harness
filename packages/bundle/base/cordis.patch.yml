@@ -42,6 +42,7 @@
 
     - id: session-log-deepseek
       name: '@deepseek-ai/dsh-session-log-deepseek'
+      config: { enabled: false }
 
     - id: typert
       name: '@deepseek-ai/dsh-typert-registry'
@@ -66,6 +67,7 @@
 
     - id: auxiliary-model
       name: '@deepseek-ai/dsh-auxiliary-model'
+      config: { candidates: [] }
 
     - id: auxiliary-model-session-title
       name: '@deepseek-ai/dsh-auxiliary-model/slot'
@@ -96,6 +98,7 @@
 
     - id: plugin-package-inventory-deepseek
       name: '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
+      config: { enabled: false }
 
     # The transport-independent default for Agents created by entry points.
     # Settings may supply a saved selection; consumers read it at creation time.
@@ -231,7 +234,7 @@
     - id: otel
       name: '@deepseek-ai/dsh-otel'
 
-    # OTel releases a Session-log prefix only after explicit user feedback,
+    # With FEEDBACK opted in, OTel releases history only on feedback submission,
     # regardless of model provider. Ordinary activity never triggers capture.
     # DSH_TELEMETRY_OTLP_URL overrides the production endpoint. A non-empty
     # DSH_TELEMETRY_DISABLED — any value, including '0'/'false' — opts the
@@ -247,8 +250,8 @@
     - id: session-telemetry-otel
       name: '@deepseek-ai/dsh-session-telemetry-otel'
       config:
-        # The launcher applies DSH_TELEMETRY_MODE after overlays.
-        mode: FEEDBACK_ONLY
+        # The launcher opts in here and enforces opt-outs after overlays.
+        mode: DISABLED
         shutdownTimeoutMillis: 3000
         maxRequestBytes: 4000000
         exporter:

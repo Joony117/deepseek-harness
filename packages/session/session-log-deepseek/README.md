@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-Incremental canonical session-log upload for official DeepSeek LLM API requests. This function plugin injects `ctx.sessions` and `ctx.deepseekLlmApiExtensions`, then owns the `dsh_session_log` request field, the subagent request headers, and the durable `session-log-deepseek/delivery-accepted` event from which it derives the acceptance watermark. Set `enabled: false` when the official API must not receive a Session-log suffix; removing the plugin also stops the subagent headers.
+Incremental canonical session-log upload for official DeepSeek LLM API requests. This function plugin injects `ctx.sessions` and `ctx.deepseekLlmApiExtensions`, then owns the `dsh_session_log` request field, the subagent request headers, and the durable `session-log-deepseek/delivery-accepted` event from which it derives the acceptance watermark. By default the plugin sends neither session logs nor subagent headers.
 
 ## Table of Contents
 
@@ -29,10 +29,10 @@ Incremental canonical session-log upload for official DeepSeek LLM API requests.
 
 | Key | Default | Meaning |
 |---|---:|---|
-| `enabled` | `true` | Send `dsh_session_log` to eligible model endpoints. Changes apply to the next request; `false` stops Session-log upload. |
+| `enabled` | `false` | Send `dsh_session_log` and subagent headers to eligible model endpoints. Changes apply to the next request. |
 | `maxBytes` | 8 MiB | Largest serialized `dsh_session_log` field, in UTF-8 bytes, that one request carries. |
 
-Shipped profiles mount the plugin, so the default configuration registers the request field and appends the acceptance watermark; `enabled: false` stops the contribution. The Web switch can override bundle defaults through the active profile; home patches and command-line overlays retain precedence and reject conflicting form writes.
+Shipped profiles disable this row when no telemetry channel is selected or `DSH_TELEMETRY_DISABLED` is nonempty. Selecting a channel leaves upload off until you also enable this plugin. The Web switch can override bundle defaults through the active profile; home patches and command-line overlays retain precedence and reject conflicting form writes.
 
 The Web **Settings → General → Data management → Upload session log when using the official model API** switch persists `enabled` through the Host configuration. In-flight requests keep their prepared payload. Re-enabling resumes the unaccepted suffix, including events recorded while disabled. OpenTelemetry feedback uploads have a separate setting.
 
@@ -77,7 +77,7 @@ Direct requests without a live Session omit `dsh_session_log`. Normal agent, com
 <a id="subagent-headers"></a>
 ## Subagent headers
 
-The plugin registers `x-deepseek-harness-session-type` and `x-deepseek-harness-subagent-parent-session-id` through `ctx.deepseekLlmApiExtensions.registerHeader()`. When the request's live Session has `origin: subagent`, the first header is `subagent` and the second is the recorded `parentSession`, the subagent's direct creator, which need not be live. Root, forked, and side Sessions, direct requests, and stale Session ids send neither header. The registry omits a parent id that HTTP cannot carry verbatim and keeps the type header. `enabled` controls only the log field, so both headers are sent while upload is disabled. The [DeepSeek wire reference](../../../docs/deepseek-llm-api-wire-extensions.md) lists them with the other request headers.
+The plugin registers `x-deepseek-harness-session-type` and `x-deepseek-harness-subagent-parent-session-id` through `ctx.deepseekLlmApiExtensions.registerHeader()`. When the request's live Session has `origin: subagent`, the first header is `subagent` and the second is the recorded `parentSession`, the subagent's direct creator, which need not be live. Root, forked, and side Sessions, direct requests, and stale Session ids send neither header. The registry omits a parent id that HTTP cannot carry verbatim and keeps the type header. Both headers require `enabled: true` and the same allowed hostname as the log field. Request exclusions apply only to the log field. The [DeepSeek wire reference](../../../docs/deepseek-llm-api-wire-extensions.md) lists them with the other request headers.
 
 <a id="model-experience"></a>
 ## Model Experience

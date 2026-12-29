@@ -6,7 +6,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ModuleLoaderV2 } from '@deepseek-ai/cordis-plugin-loader'
 import { boot } from '@deepseek-ai/dsh-app-boot'
@@ -21,8 +21,11 @@ import { accountStub } from '../../../account/deepseek-account/tests/account-stu
 
 const cleanups: Array<() => Promise<void>> = []
 
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
 })
 

@@ -9,8 +9,8 @@
   en: f8ea869792c8b207
   zh: bc076172ce22ba9b
 /deepseek-ai-dsh-session-telemetry-otel/summary:
-  en: 828903209ef34983
-  zh: 8eac63f1e8df15d8
+  en: 85ce0a574f0e7919
+  zh: 186c9927dc21c084
 /deepseek-ai-dsh-session-telemetry-otel/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -18,20 +18,20 @@
   en: 9b82f2819ddaa3f4
   zh: b6ad90b11e7e0ef7
 /deepseek-ai-dsh-session-telemetry-otel/use-this-package/modes:
-  en: 04396bd2b4555255
-  zh: 0f44035b89a931ec
+  en: 62e3c5e0184ff476
+  zh: 084d7c306980ec2f
 /deepseek-ai-dsh-session-telemetry-otel/use-this-package/minimal-configuration:
-  en: 6653839fa8f9e74c
-  zh: ea71b86673beb695
-/deepseek-ai-dsh-session-telemetry-otel/use-this-package/rolling-out-per-batch:
-  en: c18541849fa2b060
-  zh: e70303beabe3d7a8
+  en: c64b542096d67e89
+  zh: 812102a1063797ce
+/deepseek-ai-dsh-session-telemetry-otel/use-this-package/configuring-feedback-uploads:
+  en: 01d8ff7a779b2e8a
+  zh: ac6a1030e9aa5eff
 /deepseek-ai-dsh-session-telemetry-otel/use-this-package/what-leaves-the-machine:
-  en: b8933af774f947ac
-  zh: db0bbbeaa1b12580
+  en: 7342ff67fc8e4eed
+  zh: 64ac3d5ebfffe3fa
 /deepseek-ai-dsh-session-telemetry-otel/use-this-package/failures-and-shutdown:
-  en: d9ef49062b4b02d8
-  zh: 69d6afbdf4b1f937
+  en: fa549446eb88be53
+  zh: 19ef6a240b75ec42
 /deepseek-ai-dsh-session-telemetry-otel/understand-the-implementation:
   en: ee672a6a6f0fa02d
   zh: c3bab8e6b60e768c
@@ -42,11 +42,11 @@
   en: cb40a83f02da32f9
   zh: 60cadb911e6d1428
 /deepseek-ai-dsh-session-telemetry-otel/understand-the-implementation/capture-wiring:
-  en: 6672d4d40c1fd492
-  zh: 334b800ffc2d3158
+  en: ea2a121cd5e0e702
+  zh: 65311be35c8739be
 /deepseek-ai-dsh-session-telemetry-otel/understand-the-implementation/field-mapping:
-  en: 474e76e8ff93567b
-  zh: 89d75b2546381465
+  en: 4e1d6aa4e355f948
+  zh: eba8d32eb3818805
 /deepseek-ai-dsh-session-telemetry-otel/further-exploration:
   en: 155b75490ec65d86
   zh: 07d37d6e4ac90c89
@@ -57,8 +57,8 @@
   en: 7593cf5d0d2cedd6
   zh: f57cc48a1b5cbfa9
 /deepseek-ai-dsh-session-telemetry-otel/known-limitations-and-deferred-work:
-  en: c6ea43fa8f2e1cd4
-  zh: 8da6656a0cd09f0c
+  en: a40c9a5e387f1061
+  zh: 53685c5a00c47cf5
 /deepseek-ai-dsh-session-telemetry-otel/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

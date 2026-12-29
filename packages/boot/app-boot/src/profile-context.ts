@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { loadProfileDirectory, PROFILE_PATCH_FILENAME, type Profile } from './profile.ts'
 import { loadOptionalPatches, loadOverlayPatches } from './index.ts'
 import type { PatchOptions } from '@deepseek-ai/cordis-plugin-include'
+import type { EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 
 /** Application-owned package manager executable; environment applies only to package operations. */
 export interface ProfilePnpmInvocation {
@@ -70,7 +71,7 @@ export function readBundlePatches(binName: string, context: ProfileContext, init
 }
 
 function telemetrySelection(binName: string, raw: string | undefined, warn?: (message: string) => void) {
-  const mode = raw || 'FEEDBACK,PRODUCT'
+  const mode = raw || 'DISABLED'
   if (mode === 'DISABLED') return { feedback: false, product: false }
   if (mode === 'FEEDBACK_ONLY') return { feedback: true, product: false }
   const channels = new Set(mode.split(',').map(channel => channel.trim()))
@@ -82,6 +83,26 @@ function telemetrySelection(binName: string, raw: string | undefined, warn?: (me
     }
   }
   return { feedback: channels.has('FEEDBACK'), product: channels.has('PRODUCT') }
+}
+
+/** Include child rows inserted into a group or supplied when a group's config is replaced. */
+function profileRows(patches: readonly PatchOptions[]): EntryOptions[] {
+  const rows: EntryOptions[] = []
+  const groups = new Set<string>()
+  function visit(entries: EntryOptions[]): void {
+    for (const row of entries) {
+      rows.push(row)
+      if (row.group || row.name === 'cordis:group') {
+        groups.add(row.id)
+        if (Array.isArray(row.config)) visit(row.config as EntryOptions[])
+      }
+    }
+  }
+  for (const patch of patches) {
+    if (patch.insert) visit(patch.insert)
+    else if (patch.id && groups.has(patch.id) && Array.isArray(patch.config)) visit(patch.config as EntryOptions[])
+  }
+  return rows
 }
 
 /** Read current bundle, user, and command-line overlay layers.
@@ -101,23 +122,36 @@ export function readProfilePatches(
     ...(loadOptionalPatches(binName, join(context.home, PROFILE_PATCH_FILENAME)) ?? []),
     ...context.overlayPaths.flatMap(path => loadOverlayPatches(binName, path)),
   ])
-  const selection = context.telemetryDisabledEnv
+  const hardDisable = !!context.telemetryDisabledEnv
+  const selection = hardDisable
     ? { feedback: false, product: false }
     : telemetrySelection(binName, context.telemetryModeEnv, warn)
-  if (selection.feedback && selection.product) return patches
-  // Only untargeted inserts add root rows. Overrides cannot change their ids, and targeted inserts add children.
-  // Inspect those same rows here and leave the complete ordered composition and its warnings to preflight.
-  const entries = patches.flatMap(patch => patch.id ? [] : patch.insert ?? [])
-  const hasSession = entries.some(row => row.id === TELEMETRY_ROW_ID)
-  const telemetryPatch = resolveTelemetryPatch(context.telemetryDisabledEnv, hasSession)
-  if (telemetryPatch !== undefined) patches.push(telemetryPatch)
-  else if (hasSession && !selection.feedback) {
-    patches.push({ id: TELEMETRY_ROW_ID, config: { mode: 'DISABLED' } })
+  const productProfile = context.name === 'desktop' || (context.name === 'web' && !!context.runtimeVersion)
+  // Apply opt-outs after overlays. Anonymous inserts have no patch target, so constrain them in place.
+  const restrict = (row: EntryOptions, override: PatchOptions): void => {
+    if (row.id) patches.push({ ...override, id: row.id })
+    else Object.assign(row, override)
   }
-  if (!selection.product) {
-    for (const { id } of entries) {
-      if (id === 'desktop-product-telemetry' || id === 'product-analytics') patches.push({ id, disabled: true })
+  for (const row of profileRows(patches)) {
+    const { id, name } = row
+    if (id === TELEMETRY_ROW_ID || name === '@deepseek-ai/dsh-session-telemetry-otel') {
+      if (hardDisable) restrict(row, { disabled: true })
+      else if (!selection.feedback) restrict(row, { config: { mode: 'DISABLED' } })
+      else if (id === TELEMETRY_ROW_ID) row.config = { ...row.config as Record<string, unknown>, mode: 'FEEDBACK_ONLY' }
     }
+    const analytics = id === 'product-analytics' || name === '@deepseek-ai/dsh-client-product-analytics'
+    if (analytics || id === 'desktop-product-telemetry' || name === '@deepseek-ai/dsh-host-product-telemetry-otel') {
+      if (!selection.product || !productProfile) restrict(row, { disabled: true })
+      else if (id === 'desktop-product-telemetry' || id === 'product-analytics') {
+        row.disabled = false
+        if (analytics) row.config = { ...row.config as Record<string, unknown>, enabled: true }
+      }
+    }
+    if (!selection.feedback && !selection.product && (
+      id === 'session-log-deepseek' || name === '@deepseek-ai/dsh-session-log-deepseek'
+      || id === 'plugin-package-inventory-deepseek' || name === '@deepseek-ai/dsh-plugin-package-inventory-deepseek'
+      || id === 'remote-config' || name === '@deepseek-ai/dsh-remote-config'
+    )) restrict(row, { disabled: true })
   }
   return patches
 }

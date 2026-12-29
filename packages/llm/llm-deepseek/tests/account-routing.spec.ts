@@ -60,6 +60,7 @@ class ScriptedAdapter extends LlmAdapter {
 }
 
 it('never falls back to an API key while signed out', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com:443')
   vi.stubEnv('DEEPSEEK_API_KEY', 'fixture-api-key')
   const ctx = new Context()
   contexts.push(ctx)
@@ -67,7 +68,7 @@ it('never falls back to an API key while signed out', async () => {
   await ctx.plugin(DeepSeekAuth)
   await ctx.plugin(DeepSeek, {})
   await ctx.plugin(AccountProvider, {})
-  const fetch = vi.spyOn(globalThis, 'fetch')
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
   const result = await assemble(ctx, { provider: 'deepseek-account', model: 'deepseek-v4-flash', messages: [] })
   expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'ACCOUNT_SIGN_IN_REQUIRED' } })
   expect(fetch).not.toHaveBeenCalled()
@@ -189,6 +190,7 @@ it('does not infer a provider while the first request is still being prepared', 
 
 
 it('never borrows an account token for a missing API key', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com:443')
   vi.stubEnv('DEEPSEEK_API_KEY', '')
   const ctx = new Context()
   contexts.push(ctx)
@@ -198,7 +200,7 @@ it('never borrows an account token for a missing API key', async () => {
   await ctx.plugin(DeepSeekAuth)
   await ctx.plugin(DeepSeek, {})
   await ctx.plugin(AccountProvider, {})
-  const fetch = vi.spyOn(globalThis, 'fetch')
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
   const result = await assemble(ctx, { provider: 'deepseek-official', model: 'deepseek-v4-flash', messages: [] })
   expect(result.finish).toMatchObject({ kind: 'error', failure: { code: 'MISSING_CREDENTIAL' } })
   expect(resolveToken).not.toHaveBeenCalled()
@@ -207,6 +209,7 @@ it('never borrows an account token for a missing API key', async () => {
 
 
 it('propagates account sign-out to the HTTP request signal', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com:443')
   const ctx = await harness()
   ctx.provide('deepseekAccount', accountStub({ token: () => 'fixture-account-token' }))
   const started = Promise.withResolvers<AbortSignal>()
@@ -256,7 +259,21 @@ it('cancels an account child without stopping its API-key parent', async () => {
   await parent.whenIdle()
 })
 
+it('skips account credentials and catalog requests for a blocked listing destination', async () => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '1')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com:8443')
+  const token = vi.fn(() => 'fixture-account-token')
+  const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValue(new Error('unexpected request'))
+  vi.stubGlobal('fetch', fetch)
+  const ctx = await harness()
+  ctx.provide('deepseekAccount', accountStub({ token }))
+  expect(await ctx.llm.listModels('deepseek-account')).toEqual([])
+  expect(token).not.toHaveBeenCalled()
+  expect(fetch).not.toHaveBeenCalled()
+})
+
 it('lists each DeepSeek route only when its own credential is present', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com:443')
   vi.stubEnv('DEEPSEEK_BASE_URL', 'https://api.deepseek.com')
   vi.stubEnv('DEEPSEEK_API_KEY', '')
   vi.stubGlobal('fetch', vi.fn((input: string | URL | Request) => Promise.resolve(listingRequest(input) ?? new Response(null, { status: 500 }))))
@@ -276,6 +293,7 @@ it('lists each DeepSeek route only when its own credential is present', async ()
 })
 
 it('surfaces credential storage failures during catalog discovery', async () => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com:443')
   const ctx = await harness()
   ctx.provide('deepseekAccount', accountStub({ token: () => { throw new Error('storage unavailable') } }))
   await expect(ctx.llm.listModels('deepseek-account')).rejects.toThrow('storage unavailable')

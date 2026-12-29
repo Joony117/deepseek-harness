@@ -250,13 +250,13 @@ it('keeps product telemetry disabled on Web and Desktop after explicit profile, 
   }
   function disabled(name: string, telemetryDisabledEnv: string, telemetryModeEnv = '') {
     const patches = readProfilePatches('test', {
-      name, dir, patchPath, installAnchor, home, cwd: home, startedBundles: ['base'],
+      name, dir, patchPath, installAnchor, home, cwd: home, startedBundles: ['base'], runtimeVersion: 'test',
       overlayPaths: [overlay], telemetryDisabledEnv, telemetryModeEnv,
     })
     return composeEntries([patches]).map(row => row.disabled)
   }
   expect(disabled('web', '0')).toEqual([true, true, false])
-  expect(disabled('web', '')).toEqual([false, false, false])
+  expect(disabled('web', '')).toEqual([true, true, false])
   expect(disabled('desktop', '1')).toEqual([true, true, false])
   for (const name of ['desktop', 'web']) {
     expect(disabled(name, '', 'PRODUCT, FEEDBACK,PRODUCT')).toEqual([false, false, false])

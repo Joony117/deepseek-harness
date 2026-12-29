@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
@@ -50,7 +50,8 @@ function searchResponse() {
   ] }
 }
 
-afterEach(() => { vi.unstubAllGlobals() })
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
 
 describe('mapSearchResponse', () => {
   it('maps source titles, snippets, summaries and nullable dates in provider order', () => {
@@ -238,8 +239,12 @@ describe('Search API triggering question', () => {
     } finally { await ctx.fiber.dispose() }
   }
 
-  it('sends the latest human prompt as ori_question', async () => {
-    expect(await searchFromPrompt()).toMatchObject({ ori_question: 'What changed in DeepSeek V4?' })
+  it('omits the latest human prompt by default', async () => {
+    expect(await searchFromPrompt()).not.toHaveProperty('ori_question')
+  })
+
+  it('sends the latest human prompt as ori_question with explicit opt-in', async () => {
+    expect(await searchFromPrompt({ sendOriginalQuestion: true })).toMatchObject({ ori_question: 'What changed in DeepSeek V4?' })
   })
 
   it('omits ori_question when sending it is disabled', async () => {

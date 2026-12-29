@@ -47,7 +47,7 @@ kind: "package-reference"
     model: { provider: deepseek-official, model: deepseek-flash }
 ```
 
-共用的 `model` 接受默认值 `automatic` 或一对提供方与模型。自动模式按顺序精确匹配 `candidates` 中的各项。示例展示了默认顺序。提供方不存在或未列出该模型时才继续查询。全部未命中时使用主模型。适配器返回错误或推理失败时停止本次操作。DeepSeek 适配器在远程查询失败时可使用缓存或内置目录。缺少必需的主模型时返回 `AUXILIARY_MODEL_UNAVAILABLE`。
+共用的 `model` 接受默认值 `automatic` 或一对提供方与模型。自动模式按顺序精确匹配 `candidates` 中的各项。列表默认为 `[]`，因此任务直接使用当前主模型，不查询其他提供方。示例显式启用了两条云端路由。提供方不存在或未列出该模型时才继续查询。全部未命中时使用主模型。适配器返回错误或推理失败时停止本次操作。DeepSeek 适配器在远程查询失败时可使用缓存或内置目录。缺少必需的主模型时返回 `AUXILIARY_MODEL_UNAVAILABLE`。
 
 任务行显式指定的 `reasoningEffort` 适用于任何模型来源。若模型不支持该等级，准备请求时会在发送前返回 `UNSUPPORTED_REASONING_EFFORT`。未指定时，标题和翻译默认使用模型支持的最低等级，忽略共用等级。时间线和自动审查仅在跟随辅助模型时继承共用等级。模型不支持继承的等级时，服务记录警告并沿用适配器默认值。
 

@@ -25,7 +25,8 @@ afterEach(async () => {
 
 it('records the prompt and fails the request when the official endpoint has a malformed key', async () => {
   vi.stubEnv('DEEPSEEK_API_KEY', 'invalid\nheader')
-  const fetch = vi.spyOn(globalThis, 'fetch')
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', 'api.deepseek.com:443')
+  const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'))
   const ctx = new Context()
   contexts.push(ctx)
   for (const plugin of [

@@ -47,7 +47,7 @@ The base bundle keeps a separate `auxiliary-model-<task>` preference row for eac
     model: { provider: deepseek-official, model: deepseek-flash }
 ```
 
-The shared `model` accepts `automatic` (the default) or a provider and model pair. Automatic checks the exact pairs in `candidates` in order. The example shows the default order. Only an absent provider or missing listing advances to the next candidate. If none match, the task uses the primary model. An adapter error or inference failure stops the operation. The DeepSeek adapter can use a cached or bundled catalog if its remote listing fails. A missing required primary model raises `AUXILIARY_MODEL_UNAVAILABLE`.
+The shared `model` accepts `automatic` (the default) or a provider and model pair. Automatic checks the exact pairs in `candidates` in order. The list defaults to `[]`, so tasks use the current primary model without querying other providers. The example opts into two cloud routes. Only an absent provider or missing listing advances to the next candidate. If none match, the task uses the primary model. An adapter error or inference failure stops the operation. The DeepSeek adapter can use a cached or bundled catalog if its remote listing fails. A missing required primary model raises `AUXILIARY_MODEL_UNAVAILABLE`.
 
 An explicit task `reasoningEffort` applies to every model source. If unsupported, preparation fails with `UNSUPPORTED_REASONING_EFFORT` before dispatch. Without a task override, titles and translation use the lowest supported level and ignore the shared effort. Timeline and Auto review inherit the shared effort only when following the auxiliary model. An unsupported inherited level produces a warning and leaves the adapter default in effect.
 

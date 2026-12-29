@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
@@ -31,6 +31,8 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 let root: string | undefined
 let ctx: Context | undefined
 let server: MockLlmServer | undefined
+
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
 
 afterEach(async () => {
   await ctx?.fiber.dispose()

@@ -35,7 +35,7 @@ describe('dsh-base bundle', () => {
     ])
     expect(rows.find(row => row.id === 'session-search-sqlite')?.config).toEqual({ warmup: false })
     expect(rows.find(row => row.id === 'session-telemetry-otel')?.disabled).toBeUndefined()
-    expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toBe('FEEDBACK_ONLY')
+    expect(rows.find(row => row.id === 'session-telemetry-otel')?.config?.['mode']).toBe('DISABLED')
     expect(rows.find(row => row.id === 'hmr')).toMatchObject({
       config: { root: [] },
     })

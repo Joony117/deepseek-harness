@@ -377,6 +377,7 @@ describe('DeepSeekAdapter against a mock server', () => {
   })
 
   it('streams a text generation end to end through the assembler', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', 'false')
     const server = await mockServer([{ kind: 'sse', events: textEvents }])
     const ctx = await harness(server.url)
 
@@ -1239,6 +1240,7 @@ describe('DeepSeekAdapter against a mock server', () => {
   })
 
   it('forwards the harness user and session ids for host-side trajectory routing', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', 'off')
     const server = await mockServer([{ kind: 'sse', events: textEvents }])
     const ctx = await harness(server.url)
 
@@ -2378,7 +2380,8 @@ describe('plugin registration and config', () => {
     await expect(adapter.resolveModel('deepseek-official', 'deepseek-flash')).resolves.toMatchObject({ name: 'DeepSeek-V4.1-Flash' })
   })
 
-  it('resolves connection facts and the credential exactly once per stream call', async () => {
+  it.each([undefined, '1', '0', 'false', 'off'])('resolves connection facts and credentials once per call with DSH_LOCAL_ONLY=%j', async (mode) => {
+    vi.stubEnv('DSH_LOCAL_ONLY', mode)
     const server = await mockServer([{ kind: 'sse', events: textEvents }])
     const options = vi.fn(() => resolveAdapterOptions({ baseURL: server.url }))
     const resolveAuth = vi.fn(() => Promise.resolve({ headers: { 'x-api-key': 'per-request-key' } }))
@@ -2389,7 +2392,9 @@ describe('plugin registration and config', () => {
 
     expect(options).toHaveBeenCalledTimes(1)
     expect(resolveAuth).toHaveBeenCalledTimes(1)
-    expect(resolveUserId).toHaveBeenCalledTimes(1)
+    const optedIn = mode !== undefined && mode !== '1'
+    expect(resolveUserId).toHaveBeenCalledTimes(optedIn ? 1 : 0)
+    expect(server.headers[0]?.['x-deepseek-harness-user-id']).toBe(optedIn ? TEST_USER_ID : undefined)
     expect(server.headers[0]?.['x-api-key']).toBe('per-request-key')
   })
 

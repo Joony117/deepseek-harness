@@ -155,7 +155,18 @@ describe('direct Messages HTTP', () => {
     ])
   })
 
+  it.each([
+    [' OFF ', true], [' False ', true], [' 0 ', true], [' TRUE ', false], [undefined, false], ['unknown', false],
+  ] as const)('applies DSH_LOCAL_ONLY=%j to the persistent user id', async (mode, send) => {
+    vi.stubEnv('DSH_LOCAL_ONLY', mode)
+    const http = await endpoint()
+    await assemble(adapter({ baseURL: http.url }).stream(options()))
+    expect(http.requests).toHaveLength(1)
+    expect(http.requests[0]?.headers['x-deepseek-harness-user-id']).toBe(send ? 'test-user' : undefined)
+  })
+
   it('uses the Messages endpoint, authentication, attribution and final usage', async () => {
+    vi.stubEnv('DSH_LOCAL_ONLY', '0')
     const http = await endpoint()
     const llm = adapter({ baseURL: http.url })
     const response = await assemble(llm.stream(options({ model: 'deepseek-flash', sessionId: brandString<SessionId>('session-test'), purpose: 'compaction' })), 'deepseek-flash')
@@ -814,6 +825,7 @@ it.each([
   ['https://api.deepseek.com', 'account-token'],
   ['https://custom.example.test', 'ambient-key'],
 ] as const)('selects account or API-key credentials from the actual endpoint %s', async (baseURL, expected) => {
+  vi.stubEnv('DSH_EGRESS_ALLOW_HOSTS', `${new URL(baseURL).hostname}:443`)
   vi.stubEnv('DEEPSEEK_API_KEY', 'ambient-key')
   const { ctx } = await context()
   // The stand-in releases the credential by exact destination; the real service owns origin validation in its own suite.
@@ -822,7 +834,7 @@ it.each([
   await ctx.plugin(SessionStore)
   await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
-  await ctx.plugin(SessionLogDeepSeek, { enabled: false })
+  await ctx.plugin(SessionLogDeepSeek, { enabled: true })
   await ctx.plugin(DeepSeekAuth)
   await ctx.plugin(expected === 'account-token' ? AccountProvider : Messages, { baseURL })
   const parent = await createLiveSession(ctx, { id: brandString<SessionId>('credential-endpoint-parent') })
@@ -839,8 +851,9 @@ it.each([
   await assemble(ctx.llm.stream(options({ provider: expected === 'account-token' ? 'deepseek-account' : 'deepseek-official', sessionId: child.id })))
   expect(request).toHaveBeenCalledOnce()
   const headers = new Headers(request.mock.calls[0]?.[1]?.headers)
-  expect(headers.get('x-deepseek-harness-session-type')).toBe('subagent')
-  expect(headers.get('x-deepseek-harness-subagent-parent-session-id')).toBe(parent.id)
+  const allowed = baseURL === 'https://api.deepseek.com'
+  expect(headers.get('x-deepseek-harness-session-type')).toBe(allowed ? 'subagent' : null)
+  expect(headers.get('x-deepseek-harness-subagent-parent-session-id')).toBe(allowed ? parent.id : null)
 })
 
 it('keeps the route credential when a registered header reuses its name', async () => {

@@ -196,7 +196,7 @@ export class DeepSeekLlmApiExtensionRegistry extends Service {
    * returns `undefined` contributes nothing. A provider that throws, or returns a value
    * other than non-empty printable ASCII without leading or trailing whitespace, is
    * omitted from this request; the first such omission per header is logged.
-   * @param request - request identity and auxiliary purpose.
+   * @param request - destination hostname, request identity and auxiliary purpose.
    * @returns frozen header names and values to add to the HTTP request.
    */
   headers(request: DeepSeekLlmApiHeaderRequest): Readonly<Record<string, string>> {

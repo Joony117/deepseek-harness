@@ -2,7 +2,7 @@
  * Incremental session-log contribution for official DeepSeek LLM API requests.
  * Accepted sequence watermarks live in the canonical log, so restart recovery
  * can conservatively resend uncertain tails without maintaining another store.
- * Subagent attribution headers are registered independently of log upload.
+ * The upload switch and destination allowlist also gate both subagent headers.
  * @module @deepseek-ai/dsh-session-log-deepseek
  */
 
@@ -51,7 +51,7 @@ export const inject = ['deepseekLlmApiExtensions', 'sessions']
 
 /** Session-log request contribution configuration. */
 export interface Config {
-  /** Contribute `dsh_session_log` to official DeepSeek requests. Defaults to `true`. */
+  /** Opt in to session logs and subagent headers on allowed hosts. Defaults to `false`. */
   enabled: Volatile<boolean>
   /**
    * Largest serialized `dsh_session_log` field, in UTF-8 bytes, that one request carries.
@@ -67,7 +67,7 @@ export interface Config {
 
 /** Validated Session-log request contribution configuration. */
 export const Config = z.object({
-  enabled: z.boolean().default(true).volatile(),
+  enabled: z.boolean().default(false).volatile(),
   maxBytes: z.number().step(1).min(1).default(8 * 1024 * 1024),
   environmentQueryTimeoutMillis: z.number().step(1).min(1).max(2_147_483_647),
   environmentQueryMaxOutputBytes: z.number().step(1).min(1).max(2_147_483_647),
@@ -219,12 +219,16 @@ export class SessionLogDeepSeekService extends Service {
     ctx.effect(() => () => { environmentLifetime.abort() }, 'sessionLogDeepSeek.hostFacts()')
     const customEndpoints = parseCustomEndpoints(launchEnvironmentOf(ctx).getFrom(CUSTOM_ENDPOINTS_ENV, ['process'])?.value)
     if (customEndpoints.size > 0) {
-      ctx.logger.warn('%s permits session-log uploads to %s. The upload switch and request exclusions still apply.',
+      ctx.logger.warn('%s allows session logs and subagent headers on %s when enabled. Request exclusions apply to logs.',
         CUSTOM_ENDPOINTS_ENV, [...customEndpoints].join(', '))
     }
-    // Header attribution reads Session metadata only, so `enabled` does not gate it.
+    const allowed = (request: DeepSeekLlmApiHeaderRequest): boolean => {
+      if (!config.enabled.get()) return false
+      const hostname = request.hostname.replace(/\.$/u, '')
+      return /(?:^|\.)deepseek\.com$/u.test(hostname) || customEndpoints.has(hostname)
+    }
     const subagent = (request: DeepSeekLlmApiHeaderRequest): SessionHeader | undefined => {
-      if (request.sessionId === undefined) return undefined
+      if (!allowed(request) || request.sessionId === undefined) return undefined
       const header = ctx.sessions.get(brandString<SessionId>(request.sessionId))?.header
       return header?.origin === 'subagent' ? header : undefined
     }
@@ -236,9 +240,7 @@ export class SessionLogDeepSeekService extends Service {
     })
     ctx.deepseekLlmApiExtensions.register('dsh_session_log', {
       prepare: async (request) => {
-        if (!config.enabled.get()) return undefined
-        const hostname = request.hostname.replace(/\.$/u, '')
-        if (!/(?:^|\.)deepseek\.com$/u.test(hostname) && !customEndpoints.has(hostname)) return undefined
+        if (!allowed(request)) return undefined
         // TODO: Define an explicit wire result for direct or stale-session calls if they become a supported product path.
         if (request.sessionId === undefined) return undefined
         const session = ctx.sessions.get(brandString<SessionId>(request.sessionId))

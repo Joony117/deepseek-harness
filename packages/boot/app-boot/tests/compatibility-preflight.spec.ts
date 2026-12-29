@@ -303,14 +303,15 @@ describe('manifest resolution', () => {
       ],
     }
     const patches = readProfilePatches('test', { ...f.profile, telemetryDisabledEnv: '1' }, profile)
-    expect(patches.slice(-2)).toEqual([
-      { id: 'session-telemetry-otel', disabled: true }, { id: 'product-analytics', disabled: true },
+    expect(patches.slice(-3)).toEqual([
+      { id: 'product-analytics', disabled: true }, { id: 'session-telemetry-otel', disabled: true },
+      { id: 'desktop-product-telemetry', disabled: true },
     ])
     expect(warn).not.toHaveBeenCalled()
     const prepared = prepareProfilePatches(ctx, patches, pathToFileURL(f.dir).href + '/')
     expect(prepared[0]?.insert).toMatchObject([
       { id: 'product-analytics', disabled: true }, { id: 'session-telemetry-otel', disabled: true },
-      { id: 'group', config: [{ id: 'desktop-product-telemetry', name: 'cordis:child' }] },
+      { id: 'group', config: [{ id: 'desktop-product-telemetry', name: 'cordis:child', disabled: true }] },
     ])
     expect(warn.mock.calls.map(([message]) => String(message))).toEqual([
       'patch: entry "missing" not found',

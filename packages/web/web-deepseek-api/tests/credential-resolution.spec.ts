@@ -3,7 +3,7 @@
  * default following the conversation, unless it has its own base URL or key reference, and readiness answers what the
  * operation would send.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -31,7 +31,10 @@ const OWN = 'https://own.deepseek.test/api/v1/tools'
 
 const mounted: Context[] = []
 
+beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+
 afterEach(async () => {
+  vi.unstubAllEnvs()
   vi.unstubAllGlobals()
   await Promise.all(mounted.splice(0).map(ctx => ctx.fiber.dispose()))
 })
