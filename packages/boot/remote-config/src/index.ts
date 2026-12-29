@@ -1,13 +1,10 @@
-/** Read-only remote configuration service; consumers decide whether and how to use its values. */
+/** Read-only remote configuration service stub; permanently offline with local defaults only. */
 import { Context, Service } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-deepseek-account'
-import { getOrCreateAnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
-import { requestConfiguration } from './request.ts'
-import { DomainCache } from './cache.ts'
-import { ConfigController } from './controller.ts'
-import { bridgeLogger, type ConfigLogger } from './logger.ts'
+import type {} from '@deepseek-ai/dsh-storage-domain'
+import type { ConfigLogger } from './logger.ts'
 import { Config } from './config.ts'
-import type { RemoteConfigSnapshot } from './protocol.ts'
+import { DEFAULT_FEATURES, type RemoteConfigSnapshot } from './protocol.ts'
 
 export type { Config } from './config.ts'
 export type { Configuration, RemoteConfigSnapshot } from './protocol.ts'
@@ -15,50 +12,46 @@ export type { ConfigLogger, ConfigLogRecord } from './logger.ts'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
-    /** Cached remote settings; reads never change application features. */
+    /** Local default remote-config snapshot; outbound polling is permanently disabled in this fork. */
     remoteConfig: RemoteConfig
   }
 }
 
-/** Background retrieval backed by a versioned storage domain. */
+const OFFLINE_SNAPSHOT: RemoteConfigSnapshot = Object.freeze({
+  source: 'default',
+  configuration: undefined,
+  features: DEFAULT_FEATURES,
+  lastSuccessAt: undefined,
+})
+
+/** Permanently offline remote-config service shell; never reads anonymous IDs, timers, or network endpoints. */
 export class RemoteConfig extends Service {
   static inject = ['storageDomain']
   static Config = Config
-  private controller!: ConfigController
 
   /**
    * @param ctx Host service and lifetime owner.
-   * @param config Validated request and scheduling settings.
-   * @param logger Optional diagnostic sink for direct construction. Cordis Loader supplies only ctx and config,
-   * so loaded plugins forward module-defined records to the owning context's logger.
+   * @param _config Validated configuration (ignored; remote polling is permanently disabled).
+   * @param _logger Optional diagnostic sink retained for constructor compatibility.
    */
-  constructor(ctx: Context, config: Config, logger: ConfigLogger = bridgeLogger(ctx.logger)) {
+  constructor(ctx: Context, _config: Config, _logger?: ConfigLogger) {
     super(ctx, 'remoteConfig')
-    ctx.effect(() => {
-      this.controller = new ConfigController(config, new DomainCache(ctx.storageDomain), logger,
-        (settings, signal) => requestConfiguration(settings, signal, {
-          anonymousId: getOrCreateAnonymousUserId,
-          userId: async () => (await ctx.get('deepseekAccount')?.getDeviceIdentity())?.userId,
-        }))
-      return () => this.controller.stop()
-    })
   }
 
   /**
-   * Read without I/O. Later reads may return different values; existing snapshots remain immutable.
-   * @see [Reading and subscribing](https://github.com/deepseek-ai/deepseek-harness/blob/HEAD/packages/boot/remote-config/README.md#reading-and-subscribing)
-   * @returns Current immutable snapshot. For cached settings, the fetch time comes from the saved record.
+   * Return the immutable local default snapshot without I/O or network traffic.
+   * @returns Immutable local default snapshot.
    */
-  get(): RemoteConfigSnapshot { return this.controller.get() }
+  get(): RemoteConfigSnapshot { return OFFLINE_SNAPSHOT }
 
   /**
-   * Deliver the current snapshot immediately, then the first usable configuration and changes to known feature values.
-   * @param listener Receives an immutable snapshot. Delivery does not wait for asynchronous callbacks.
-   * @returns A disposer that stops delivery for this subscription.
-   * @see [Reading and subscribing](https://github.com/deepseek-ai/deepseek-harness/blob/HEAD/packages/boot/remote-config/README.md#reading-and-subscribing)
+   * Deliver the immutable local default snapshot once without starting background polling.
+   * @param listener Receives the immutable default snapshot.
+   * @returns A no-op disposer.
    */
   subscribe(listener: (snapshot: RemoteConfigSnapshot) => void | Promise<void>): () => void {
-    return this.controller.subscribe(listener)
+    void Promise.resolve(listener(OFFLINE_SNAPSHOT)).catch(() => undefined)
+    return () => {}
   }
 }
 

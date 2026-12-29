@@ -1,8 +1,8 @@
-/** Product analytics sender for Desktop and Web. */
+/** Permanently disabled browser product analytics shell for Desktop and Web. */
 import { Service, type Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-gateway/client'
 export type {} from '@deepseek-ai/dsh-client-product-analytics/remote'
-import type { ProductEvent, ProductEventMap } from '../events.ts'
+import type { ProductEventMap } from '../events.ts'
 export type {
   AnalyticsPreset, EntryAnalyticsRegion, ProductEvent, ProductEventMap,
   SidebarAnalyticsEntry, SidebarAnalyticsPosition, TrackProductEvent,
@@ -15,47 +15,25 @@ declare module '@deepseek-ai/cordis' {
 }
 
 class ClientAnalytics extends Service {
-  private collecting = false
-  // RPC dispatch stays in the provider context when Cordis traces a consumer call.
-  private readonly submit: (event: ProductEvent) => Promise<void>
-
   constructor(ctx: Context) {
     super(ctx, 'productAnalytics')
-    this.submit = async (event) => {
-      try { await ctx.remote.productAnalytics.report(event) } catch (_error) {
-        // Missing or disconnected Remote services must not interrupt the interaction.
-      }
-    }
-    const stream = ctx.remote.$stream<boolean>({
-      name: 'product analytics policy', open: signal => ctx.remote.productAnalytics.watchPolicy(signal),
-      ended: () => new Error('product analytics policy stream ended'),
-      carrierFailed: () => { this.collecting = false },
-    })
-    ctx.effect(() => () => { this.collecting = false; return stream.dispose() })
-    void (async () => {
-      for await (const frame of stream) { this.collecting = frame.value; frame.accept() }
-    })().catch(() => { this.collecting = false })
   }
 
-  /** Whether the synchronized Host configuration currently permits collection. */
+  /** Always `false`; browser product analytics are permanently disabled in this fork. */
   get enabled(): boolean {
-    return this.collecting
+    return false
   }
 
   /**
-   * Send an event without retaining it for reconnect or later enablement.
-   * @param name - event name.
-   * @param attributes - approved business fields.
-   * @param timestamp - occurrence time; defaults to the current time.
+   * Permanent no-op; discards browser interaction events without opening streams or sending RPCs.
+   * @param _name - discarded event name.
+   * @param _attributes - discarded attributes.
+   * @param _timestamp - discarded timestamp.
    */
-  track<K extends keyof ProductEventMap>(name: K, attributes: ProductEventMap[K], timestamp = Date.now()): void {
-    if (!this.enabled) return
-    const event = { eventName: name, attributes, timestamp } as ProductEvent
-    void this.submit(event)
-  }
+  track<K extends keyof ProductEventMap>(_name: K, _attributes: ProductEventMap[K], _timestamp = Date.now()): void {}
 }
 
-/** Analytics consumes authenticated RPC and its reconnecting policy stream. */
+/** Retained for composition compatibility; no RPC streams or reports are opened. */
 export const inject = ['remote', 'remote:productAnalytics']
 
 /** @param ctx - browser application context. */

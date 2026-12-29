@@ -17,12 +17,12 @@ function optedIn(value: string | undefined): boolean {
 }
 
 /**
- * Require separate permission for remote mandatory-update decisions.
- * @param env Desktop launch environment.
- * @returns Whether Desktop may contact the mandatory-update service.
+ * Remote mandatory-update (`40005`) kill-switch is permanently disabled in this fork.
+ * @param _env Desktop launch environment (ignored).
+ * @returns always `false`.
  */
-export function desktopRemotePolicyEnabled(env: NodeJS.ProcessEnv): boolean {
-  return !isLocalOnlyEnabled(env) && optedIn(env.DSH_DESKTOP_ALLOW_REMOTE_POLICY)
+export function desktopRemotePolicyEnabled(_env: NodeJS.ProcessEnv): boolean {
+  return false
 }
 
 /**

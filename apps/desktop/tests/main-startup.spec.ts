@@ -54,6 +54,10 @@ const harness = await vi.hoisted(async () => {
   const powerMonitor = new EventEmitter()
   const hosts: FakeHost[] = []
   const handlers = new Map<string, InvokeHandler>()
+  const ipcHandle = vi.fn((channel: string, handler: InvokeHandler) => {
+    if (handlers.has(channel)) throw new Error(`duplicate IPC handler ${channel}`)
+    handlers.set(channel, handler)
+  })
   let pluginsEnabled = false
   let prepareUpdate: (() => Promise<boolean>) | undefined
   let publishUpdate: ((state: DesktopUpdateState) => DesktopUpdateState) | undefined
@@ -68,7 +72,6 @@ const harness = await vi.hoisted(async () => {
   let navigated = deferred()
   let dialogShown = deferred()
   let quitCompleted = deferred()
-  let policyBlocked = deferred()
   let embeddedPolicy: unknown
   let closeWindowsOnQuit = false
   let updateState: DesktopUpdateState = { phase: 'idle' }
@@ -105,9 +108,7 @@ const harness = await vi.hoisted(async () => {
       setIgnoreMenuShortcuts: vi.fn(),
       focus: vi.fn(),
       sendInputEvent: vi.fn(),
-      send: vi.fn((channel: string, state: { policy?: { blocking: boolean } }) => {
-        if (channel === 'dsh-desktop:mandatory-state' && state.policy?.blocking) policyBlocked.resolve()
-      }),
+      send: vi.fn<(channel: string, ...args: unknown[]) => void>(),
     })
     readonly shown = deferred()
     readonly show = vi.fn(() => { this.shown.resolve() })
@@ -238,7 +239,7 @@ const harness = await vi.hoisted(async () => {
   const shellDialog = { isOpen: false, focus: vi.fn() }
   return {
     failWindow(error: Error) { windowFailure = error },
-    windows, views, hosts, handlers, app, FakeWindow, FakeView, FakeHost, powerMonitor, nativeTheme, analytics,
+    windows, views, hosts, handlers, ipcHandle, app, FakeWindow, FakeView, FakeHost, powerMonitor, nativeTheme, analytics,
     trays, FakeTray, backgroundNotice, shellDialog,
     menu, popup, socketHeaders: vi.fn(),
     beforeRequest: vi.fn<(listener: (
@@ -286,7 +287,6 @@ const harness = await vi.hoisted(async () => {
     get preparing() { return preparing }, get prepared() { return prepared },
     get hostStarted() { return hostStarted }, get navigated() { return navigated },
     get dialogShown() { return dialogShown }, get quitCompleted() { return quitCompleted },
-    get policyBlocked() { return policyBlocked },
     packageChannel: undefined as string | undefined,
     get embeddedPolicy() { return embeddedPolicy },
     set embeddedPolicy(value: unknown) { embeddedPolicy = value },
@@ -321,7 +321,6 @@ const harness = await vi.hoisted(async () => {
       nativeTheme.themeSource = 'system'; nativeTheme.shouldUseDarkColors = false
       preparing = deferred(); prepared = deferred(); hostStarted = deferred()
       navigated = deferred(); dialogShown = deferred(); quitCompleted = deferred()
-      policyBlocked = deferred()
       harness.packageChannel = undefined
       embeddedPolicy = undefined
       fileDrag.install.mockReset()
@@ -335,8 +334,9 @@ const harness = await vi.hoisted(async () => {
 })
 
 const testAuth = vi.hoisted(() => ({ login: vi.fn<() => Promise<'returned' | 'cancelled' | 'failed'>>(),
-  focus: vi.fn(), dispose: vi.fn(async () => {}) }))
+  create: vi.fn(), focus: vi.fn(), dispose: vi.fn(async () => {}) }))
 vi.mock('../src/policy-test-auth.ts', () => ({ DesktopPolicyTestAuth: class {
+  constructor() { testAuth.create() }
   readonly login = testAuth.login
   readonly focus = testAuth.focus
   readonly dispose = testAuth.dispose
@@ -353,10 +353,7 @@ vi.mock('electron', () => ({
   ipcMain: {
     on: harness.ipcOn,
     removeListener: vi.fn(),
-    handle: (channel: string, handler: InvokeHandler) => {
-      if (harness.handlers.has(channel)) throw new Error(`duplicate IPC handler ${channel}`)
-      harness.handlers.set(channel, handler)
-    },
+    handle: harness.ipcHandle,
     removeHandler: (channel: string) => { harness.handlers.delete(channel) },
   },
   Menu: { setApplicationMenu: harness.menu.setApplicationMenu, buildFromTemplate: harness.menu },
@@ -556,9 +553,44 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
+// Reproduce the old opt-in environment without bypassing the startup policy.
 function enableRemotePolicy(): void {
   vi.stubEnv('DSH_LOCAL_ONLY', '0')
   vi.stubEnv('DSH_DESKTOP_ALLOW_REMOTE_POLICY', '1')
+}
+
+function stubLegacyPolicy(authentication: 'anonymous' | 'feishu-test' = 'anonymous'): void {
+  enableRemotePolicy()
+  const policy = { origin: 'https://policy.example.com', authentication,
+    allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
+  if (authentication === 'feishu-test') {
+    harness.embeddedPolicy = { ...policy, allowedAuthOrigins: ['https://login.example.com'] }
+  } else harness.embeddedPolicy = policy
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => {
+    if (authentication === 'feishu-test') return Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 })
+    return Response.json({ code: 40005, data: {
+      show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
+    } })
+  }))
+}
+
+function expectPolicyInactive(): void {
+  expect(fetch).not.toHaveBeenCalled()
+  for (const channel of [MANDATORY_IPC.status, MANDATORY_IPC.action]) {
+    expect(harness.ipcHandle).not.toHaveBeenCalledWith(channel, expect.any(Function))
+    expect(harness.ipcOn).not.toHaveBeenCalledWith(channel, expect.any(Function))
+    expect(harness.handlers.has(channel)).toBe(false)
+  }
+  expect(testAuth.create).not.toHaveBeenCalled()
+  expect(testAuth.login).not.toHaveBeenCalled()
+  expect(testAuth.focus).not.toHaveBeenCalled()
+  const messages = harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as MessageBoxOptions).message)
+  expect(messages).not.toContain(en.policyLoginRequired)
+  expect(messages).not.toContain(en.policyLoginFailed)
+  for (const surface of [...harness.windows, ...harness.views]) {
+    expect(surface.urls).not.toContain('dsh-app://shell/mandatory-update.html')
+    expect(surface.webContents.send.mock.calls.map(([channel]) => channel)).not.toContain(MANDATORY_IPC.state)
+  }
 }
 
 describe('desktop main startup', () => {
@@ -642,15 +674,13 @@ describe('desktop main startup', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('keeps release polling off after an independently authorized mandatory policy blocks', async () => {
+  it('keeps release polling and mandatory updates off with the former remote opt-in', async () => {
+    stubLegacyPolicy()
     vi.stubEnv('DSH_LOCAL_ONLY', 'off')
     vi.stubEnv('DSH_DESKTOP_ALLOW_REMOTE_POLICY', 'true')
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005,
-      data: { show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/' } })))
     await readyForUpdate()
-    await harness.policyBlocked.promise
-    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(1_200_000)
+    expectPolicyInactive()
     expect(harness.updateCheck).not.toHaveBeenCalled()
   })
 
@@ -835,23 +865,17 @@ describe('desktop main startup', () => {
     expect(readFileSync(path, 'utf8')).toBe(saved)
   })
 
-  it('recovers invalid settings from the mandatory block without bypassing that block', async () => {
+  it('recovers invalid settings through the ordinary update dialog despite the former policy opt-in', async () => {
     configureTestAuthPopup(false)
     const path = join(harness.app.getPath('userData'), 'desktop', 'settings.json')
     writeFileSync(path, '{broken')
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ code: 40005,
-      data: { show_content: { title: 'Update', detail: 'Required' }, desktop_app_link: 'https://downloads.example.com/' } })))
+    stubLegacyPolicy()
     await readyForUpdate()
-    await harness.policyBlocked.promise
-    const modal = harness.windows[0]!
-    const owned = { sender: modal.webContents, senderFrame: modal.webContents.mainFrame }
     harness.dialog.showMessageBox.mockImplementationOnce(async (options: import('../src/update-dialog.ts').UpdateDialogOptions) => {
       options.keepOpenAction!.run()
       return { response: 2 }
     })
-    await harness.handlers.get(MANDATORY_IPC.action)!(owned, 'refresh')
+    await invoke(DESKTOP_IPC.updatesOpen, 'app')
     expect(harness.showItemInFolder).toHaveBeenCalledWith(path)
     expect(harness.updateDownload).not.toHaveBeenCalled()
     harness.dialog.showMessageBox.mockImplementationOnce(async (options: import('../src/update-dialog.ts').UpdateDialogOptions) => {
@@ -861,27 +885,18 @@ describe('desktop main startup', () => {
       expect(await options.action!.run()).toBe(true)
       return { response: 0 }
     })
-    await harness.handlers.get(MANDATORY_IPC.action)!(owned, 'refresh')
+    await invoke(DESKTOP_IPC.updatesOpen, 'app')
     expect(await invoke(DESKTOP_IPC.updatesChannelGet, 'app')).toMatchObject({ channel: 'stable', unlocked: false })
-    expect(harness.handlers.get(MANDATORY_IPC.status)!(owned)).toMatchObject({ policy: { blocking: true } })
+    expectPolicyInactive()
     expect(harness.updateDownload).not.toHaveBeenCalled()
   })
 
-  it('checks mandatory policy immediately after a successful channel switch', async () => {
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-    const checked = Promise.withResolvers<undefined>()
-    const request = vi.fn<typeof fetch>().mockImplementation(async (url, options) => {
-      if (url instanceof URL && url.searchParams.get('scenario') === 'channel-change') {
-        expect(new Headers(options?.headers).get('x-client-update-channel')).toBe('nightly')
-        checked.resolve(undefined)
-      }
-      return Response.json({ code: 0, data: { biz_code: 0 } })
-    })
-    vi.stubGlobal('fetch', request)
+  it('switches channels without starting a mandatory policy check', async () => {
+    stubLegacyPolicy()
     await readyForUpdate()
-    expect(await invoke(DESKTOP_IPC.updatesChannelUnlock, 'app')).toMatchObject({ kind: 'applied' })
-    await checked.promise
+    expect(await invoke(DESKTOP_IPC.updatesChannelUnlock, 'app')).toMatchObject({ kind: 'applied', state: { channel: 'nightly' } })
+    await vi.advanceTimersByTimeAsync(0)
+    expectPolicyInactive()
   })
 
   it('offers the actual settings file for malformed JSON without suggesting channel reselection', async () => {
@@ -1110,31 +1125,24 @@ describe('desktop main startup', () => {
     expect(console.error).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'overlay unavailable' }))
   })
 
-  it.each(['missing-file', 'missing-field', 'disabled'] as const)('suppresses every test auth dialog for %s while continuing update checks', async (configuration) => {
+  it.each(['missing-file', 'missing-field', 'disabled'] as const)('ignores test auth before and after enabling popups from %s', async (configuration) => {
     if (configuration === 'disabled') configureTestAuthPopup(false)
     if (configuration === 'missing-field') {
       configureTestAuthPopup(true)
       writeFileSync(join(harness.app.getPath('userData'), 'desktop', 'settings.json'), '{}')
     }
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
-      allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
-    const request = vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
-    vi.stubGlobal('fetch', request)
+    stubLegacyPolicy('feishu-test')
     await readyForUpdate()
     await vi.advanceTimersByTimeAsync(0)
     expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
-    expect(request).toHaveBeenCalledWith(expect.any(URL), expect.objectContaining({ credentials: 'include', redirect: 'error' }))
-    // Editing the file cannot change the consent policy of an already running process.
+    expectPolicyInactive()
     configureTestAuthPopup(true)
     harness.dialog.showMessageBox.mockResolvedValue({ response: 0 })
     await invoke(DESKTOP_IPC.updatesOpen, 'app')
     harness.powerMonitor.emit('resume')
     await vi.advanceTimersByTimeAsync(10_000)
-    expect(request.mock.calls.length).toBeGreaterThan(2)
-    expect(testAuth.login).not.toHaveBeenCalled()
-    expect(testAuth.focus).not.toHaveBeenCalled()
+    expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(true)
+    expectPolicyInactive()
     const messages = harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as { message: string }).message)
     const expected = JSON.parse(readFileSync(new URL('./expected/policy-login-en.json', import.meta.url), 'utf8')) as Record<string, string[]>
     expect(messages).toEqual(expected.disabled)
@@ -1143,141 +1151,78 @@ describe('desktop main startup', () => {
 
   it('checks updates from the application menu without offering disabled test authentication', async () => {
     configureTestAuthPopup(false)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',
-      allowedAuthOrigins: ['https://login.example.com'], allowedPageOrigins: ['https://downloads.example.com'] }
-    const request = vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
-    vi.stubGlobal('fetch', request)
+    stubLegacyPolicy('feishu-test')
     await readyForUpdate()
     await vi.advanceTimersByTimeAsync(0)
-    request.mockClear()
-    harness.updateCheck.mockClear()
+    expectPolicyInactive()
     const checkUpdates = applicationMenuItems().find(item => item.label === en.checkUpdatesMenu)!.click as () => void
     checkUpdates()
     await vi.advanceTimersByTimeAsync(10_000)
-    expect(request).toHaveBeenCalled()
-    expect(harness.updateCheck).toHaveBeenCalledWith(true)
-    expect(testAuth.login).not.toHaveBeenCalled()
-    expect(harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as { message: string }).message))
-      .not.toContain(en.policyLoginRequired)
+    expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(true)
+    expectPolicyInactive()
   })
 
-  it.each([false, true])('retains anonymous production checks with popup permission %s', async (allow) => {
+  it.each([false, true])('keeps anonymous policy disabled with popup permission %s', async (allow) => {
     configureTestAuthPopup(allow)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'anonymous',
-      allowedPageOrigins: ['https://downloads.example.com'] }
-    const request = vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
-    vi.stubGlobal('fetch', request)
+    stubLegacyPolicy()
     await readyForUpdate()
     await invoke(DESKTOP_IPC.updatesOpen, 'app')
-    expect(request).toHaveBeenCalledWith(expect.any(URL), expect.objectContaining({ credentials: 'omit' }))
-    expect(testAuth.login).not.toHaveBeenCalled()
-    expect(harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as { message: string }).message))
-      .not.toContain(en.policyLoginRequired)
+    expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(true)
+    expectPolicyInactive()
   })
 
-  it('keeps a received mandatory decision when test cookies expire with popups disabled', async () => {
-    configureTestAuthPopup(false)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
-      allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
-    const request = vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
-      .mockResolvedValueOnce(Response.json({ code: 40005, data: { show_content: { title: 'Update', detail: 'Required' },
-        desktop_app_link: 'https://downloads.example.com/' } }))
-    vi.stubGlobal('fetch', request)
-    const host = await readyForUpdate()
-    await harness.policyBlocked.promise
-    await vi.advanceTimersByTimeAsync(1000)
-    const modal = harness.windows[0]!
-    const owned = { sender: modal.webContents, senderFrame: modal.webContents.mainFrame }
-    await harness.handlers.get(MANDATORY_IPC.action)!(owned, 'refresh')
-    expect(harness.handlers.get(MANDATORY_IPC.status)!(owned)).toMatchObject({
-      policy: { blocking: true, error: 'authentication-required' },
-    })
-    expect(testAuth.login).not.toHaveBeenCalled()
+  it.each([false, true])('ignores embedded test authentication across focus and resume with popup permission %s', async (allow) => {
+    configureTestAuthPopup(allow)
+    stubLegacyPolicy('feishu-test')
+    const host = await readyWorkspace()
+    await vi.advanceTimersByTimeAsync(10_000)
+    harness.windows[0]!.emit('focus')
+    harness.powerMonitor.emit('resume')
+    await vi.advanceTimersByTimeAsync(10_000)
+    expectPolicyInactive()
     expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
-    expect(modal.isDestroyed()).toBe(false)
+    expect(harness.windows).toHaveLength(1)
+    expect(harness.windows[0]!.isEnabled()).toBe(true)
     expect(host.stop).not.toHaveBeenCalled()
+    expect(harness.updateDownload).not.toHaveBeenCalled()
   })
 
-  it('shows one explained startup login before Host readiness and joins concurrent checks without reopening it', async () => {
+  it('starts the Host and joins concurrent manual checks without requesting a test login', async () => {
     configureTestAuthPopup(true)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
-      allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 })))
-    const explanation = Promise.withResolvers<{ response: number }>()
-    const explained = Promise.withResolvers<undefined>()
-    const login = Promise.withResolvers<'cancelled'>()
-    const entered = Promise.withResolvers<undefined>()
-    harness.dialog.showMessageBox.mockImplementationOnce(() => { explained.resolve(undefined); return explanation.promise })
-    testAuth.login.mockImplementationOnce(() => { entered.resolve(undefined); return login.promise })
-    const checks: Promise<unknown>[] = []
-    try {
-      await import('../src/main.ts')
-      await explained.promise
-      expect(harness.hosts).toHaveLength(0)
-      expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
-      expect(harness.dialog.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({
-        message: en.policyLoginRequired, buttons: [en.policyLogin, en.later], cancelId: 1,
-      }))
-      checks.push(Promise.resolve(invoke(DESKTOP_IPC.updatesOpen, 'app')))
-      expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
-      expect(testAuth.login).not.toHaveBeenCalled()
-      explanation.resolve({ response: 0 })
-      await entered.promise
-      checks.push(Promise.resolve(invoke(DESKTOP_IPC.updatesOpen, 'app')))
-      expect(testAuth.focus).toHaveBeenCalled()
-      expect(testAuth.login).toHaveBeenCalledOnce()
-      expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
-      login.resolve('cancelled')
-      await Promise.all(checks)
-      await vi.advanceTimersByTimeAsync(10_000)
-      expect(testAuth.login).toHaveBeenCalledOnce()
-      const messages = harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as { message: string }).message)
-      expect(messages.filter(message => message === en.policyLoginRequired)).toHaveLength(1)
-      expect(messages).toContain('You’re up to date!')
-    } finally {
-      explanation.resolve({ response: 1 })
-      login.resolve('cancelled')
-      await Promise.allSettled(checks)
-    }
+    stubLegacyPolicy('feishu-test')
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    expect(harness.hosts).toHaveLength(0)
+    expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
+    expectPolicyInactive()
+    harness.prepared.resolve()
+    await harness.hostStarted.promise
+    harness.hosts[0]!.ready.resolve()
+    await harness.navigated.promise
+    await Promise.all([invoke(DESKTOP_IPC.updatesOpen, 'app'), invoke(DESKTOP_IPC.updatesOpen, 'app')])
+    expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(true)
+    expect(harness.dialog.showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({ message: en.updateCurrent }))
+    expectPolicyInactive()
   })
 
-  it.each(['returned', 'cancelled', 'failed'] as const)('requires explicit test login and handles %s without downloading', async (outcome) => {
+  it.each(['win32', 'darwin', 'linux'])('allows only ordinary feed checks when both update flags and test popups are enabled on %s', async (platform) => {
+    vi.stubGlobal('process', { ...process, platform })
     configureTestAuthPopup(true)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
-      allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 10_000, jitter: 0 }
-    const request = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
-    vi.stubGlobal('fetch', request)
+    stubLegacyPolicy('feishu-test')
+    vi.stubEnv('DSH_DESKTOP_AUTO_UPDATE', '1')
+    harness.dialog.showMessageBox.mockResolvedValue({ response: 0 })
     await readyForUpdate()
     await vi.advanceTimersByTimeAsync(0)
-    expect(testAuth.login).not.toHaveBeenCalled()
-    expect(harness.dialog.showMessageBox).toHaveBeenCalledWith(expect.objectContaining({ message: en.policyLoginRequired }))
-    harness.dialog.showMessageBox.mockClear()
-    testAuth.login.mockImplementationOnce(async () => {
-      request.mockImplementation(async () => Response.json({ code: 0, data: { biz_code: 0, biz_data: null } }))
-      return outcome
-    })
-    harness.dialog.showMessageBox.mockResolvedValue({ response: 0 })
+    expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(false)
+    expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
     await invoke(DESKTOP_IPC.updatesOpen, 'app')
-    // The deferred sign-in runs independently of the manual feed check.
     await vi.advanceTimersByTimeAsync(0)
-    expect(testAuth.login).toHaveBeenCalledOnce()
-    expect(harness.dialog.showMessageBox.mock.calls.map(call => call.at(-1) as unknown)).toContainEqual(expect.objectContaining({
-      message: en.policyLoginRequired, buttons: [en.policyLogin, en.later],
-    }))
+    expect(harness.updateCheck.mock.calls).toEqual([[false], [true]])
+    expectPolicyInactive()
     expect(harness.updateDownload).not.toHaveBeenCalled()
     expect(harness.updateInstall).not.toHaveBeenCalled()
-    const messages = harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as { message: string }).message)
-    const expected = JSON.parse(readFileSync(new URL('./expected/policy-login-en.json', import.meta.url), 'utf8')) as Record<string, string[]>
-    expect(messages).toEqual(expected[outcome])
+    const messages = harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as MessageBoxOptions).message)
+    expect(messages).toEqual([en.updateChecking, en.updateCurrent])
   })
 
   it('does not open Feishu when the user declines test login', async () => {
@@ -1304,33 +1249,6 @@ describe('desktop main startup', () => {
     await invoke(DESKTOP_IPC.updatesOpen, 'app')
     expect(harness.updateDownload).toHaveBeenCalledWith('1.0.1-nightly.1', 0)
     expect(testAuth.login).not.toHaveBeenCalled()
-  })
-
-  it('retains the embedded block and running Host after expired test login is cancelled', async () => {
-    configureTestAuthPopup(true)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
-      allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 1000, jitter: 0 }
-    const request = vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
-      .mockResolvedValueOnce(Response.json({ code: 40005, data: { show_content: { title: 'Update', detail: 'Required' },
-        desktop_app_link: 'https://downloads.example.com/' } }))
-    vi.stubGlobal('fetch', request)
-    const host = await readyForUpdate()
-    await harness.policyBlocked.promise
-    await vi.advanceTimersByTimeAsync(1000)
-    const modal = harness.windows[0]!
-    const owned = { sender: modal.webContents, senderFrame: modal.webContents.mainFrame }
-    harness.dialog.showMessageBox.mockResolvedValue({ response: 0 })
-    testAuth.login.mockResolvedValueOnce('cancelled')
-    await harness.handlers.get(MANDATORY_IPC.action)!(owned, 'refresh')
-    expect(testAuth.login).toHaveBeenCalledOnce()
-    expect(harness.handlers.get(MANDATORY_IPC.status)!(owned)).toMatchObject({
-      policy: { blocking: true, error: 'authentication-required' },
-    })
-    expect(modal.isDestroyed()).toBe(false)
-    expect(host.stop).not.toHaveBeenCalled()
-    expect(harness.updateDownload).not.toHaveBeenCalled()
   })
 
   it('persists opt-in update evidence from the real main entry without private diagnostics', async () => {
@@ -1717,13 +1635,9 @@ describe('desktop main startup', () => {
   it.each([
     ['darwin', 'Command+,'],
     ['win32', 'Control+,'],
-  ] as const)('gates Settings menu availability across welcome, workspace, window restore, sign-out, and mandatory updates (%s)', async (platform, expectedAccelerator) => {
+  ] as const)('gates Settings across welcome, workspace, window restore and sign-out while ignoring remote policy (%s)', async (platform, expectedAccelerator) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-    const policyFetch = vi.fn<typeof fetch>()
-      .mockImplementation(async () => Response.json({ code: 0, data: { biz_code: 0, biz_data: null } }))
-    vi.stubGlobal('fetch', policyFetch)
+    stubLegacyPolicy()
     await import('../src/main.ts')
     await harness.preparing.promise
     harness.prepared.resolve()
@@ -1775,11 +1689,10 @@ describe('desktop main startup', () => {
     })
     expect(settingsItem().enabled).toBe(true)
 
-    policyFetch.mockResolvedValueOnce(Response.json({ code: 40005,
-      data: { show_content: { title: 'Update', detail: 'Required' }, desktop_app_link: 'https://downloads.example.com/' } }))
     await invoke(DESKTOP_IPC.updatesOpen, 'app')
-    await harness.policyBlocked.promise
-    expect(settingsItem().enabled).toBe(false)
+    expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(true)
+    expect(settingsItem().enabled).toBe(true)
+    expectPolicyInactive()
   })
 
   it.each(['http:', 'https:'] as const)('passes the %s Host cookie explicitly and attaches socket credentials only to the owned application origin and window', async (protocol) => {
@@ -2142,20 +2055,15 @@ describe('desktop main startup', () => {
     expect(harness.trays[0]!.setContextMenu.mock.calls.length).toBe(relabels + 1)
   })
 
-  it('cancels a pending Linux close when a second launch activates the mandatory update', async () => {
+  it('cancels a pending Linux close on second launch without showing a mandatory update', async () => {
     vi.stubGlobal('process', { ...process, platform: 'linux' })
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
-      show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
-    } })))
+    stubLegacyPolicy()
     const linuxTray = await import('../src/linux-tray.ts')
     const item = Promise.withResolvers<boolean>()
     const watcher = vi.spyOn(linuxTray, 'hasLinuxTrayHost').mockResolvedValue(true)
     const probe = vi.spyOn(linuxTray, 'hasLinuxTrayItem').mockReturnValue(item.promise)
     try {
       await readyWorkspace()
-      await harness.policyBlocked.promise
       const window = harness.windows[0]!
       const hides = window.hide.mock.calls.length
       dismissLinuxWorkspace()
@@ -2165,18 +2073,15 @@ describe('desktop main startup', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(window.hide).toHaveBeenCalledTimes(hides)
       expect(window.minimize).not.toHaveBeenCalled()
+      expect(window.focus).toHaveBeenCalled()
+      expectPolicyInactive()
     } finally { probe.mockRestore(); watcher.mockRestore() }
   })
 
-  it('hides a macOS owner with a mandatory view without quitting or stopping the Host', async () => {
+  it('hides and reopens the macOS workspace without a mandatory view or stopping the Host', async () => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
-      show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
-    } })))
+    stubLegacyPolicy()
     const host = await readyWorkspace()
-    await harness.policyBlocked.promise
     const window = harness.windows[0]!
     const hides = window.hide.mock.calls.length
     window.close()
@@ -2188,6 +2093,7 @@ describe('desktop main startup', () => {
     expect(host.stop).not.toHaveBeenCalled()
     harness.app.emit('activate')
     expect(window.show).toHaveBeenCalled()
+    expectPolicyInactive()
   })
 
   it('keeps the workspace visible while acknowledgement is pending and ignores a destroyed window', async () => {
@@ -2520,57 +2426,39 @@ describe('desktop main startup', () => {
     } finally { host.exited.resolve(); await harness.quitCompleted.promise }
   })
 
-  it('blocks subsequent product operations without stopping the Host and clears only on a fresh no-force policy', async () => {
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com',
-      allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 10_000, jitter: 0 }
+  it('never fetches /api/v0/check_client_update or locks the workspace under the former opt-in', async () => {
+    stubLegacyPolicy()
     vi.stubEnv('DSH_DESKTOP_MANDATORY_UPDATE_CONFIG', '{invalid environment override}')
-    const request = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ code: 40005,
-      data: { show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/' } }))
-    vi.stubGlobal('fetch', request)
-    const host = await readyForUpdate()
-    await harness.policyBlocked.promise
-    const modal = harness.windows[0]!
-    expect(modal).toBeDefined()
+    const host = await readyWorkspace()
+    const window = harness.windows[0]!
+    const shortcuts = await invoke(DESKTOP_IPC.shortcutsGet, 'app', [
+      { id: 'settings.open', defaults: { 'desktop:windows': { code: 'Comma', modifiers: ['primary'] } } },
+    ]) as { revision: string }
+    expectPolicyInactive()
+    window.webContents.emit('did-finish-load')
+    await vi.advanceTimersByTimeAsync(1_200_000)
+    window.emit('focus')
+    harness.powerMonitor.emit('resume')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(harness.updateCheck).not.toHaveBeenCalled()
+    await invoke(DESKTOP_IPC.updatesOpen, 'app')
+    await vi.advanceTimersByTimeAsync(1_200_000)
+    expect(harness.updateCheck).toHaveBeenCalledExactlyOnceWith(true)
+    expect(harness.dialog.showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({ message: en.updateCurrent }))
     expect(harness.windows).toHaveLength(1)
-    const status = harness.handlers.get(MANDATORY_IPC.status)!
-    const action = harness.handlers.get(MANDATORY_IPC.action)!
-    const owned = { sender: modal.webContents, senderFrame: modal.webContents.mainFrame }
-    expect(status(owned)).toMatchObject({ policy: { blocking: true } })
-    const unowned = [
-      { ...owned, sender: {} },
-      { ...owned, senderFrame: { url: 'dsh-app://app/index.html' } },
-      { ...owned, senderFrame: { url: 'https://untrusted.example.com/' } },
-    ]
-    for (const event of unowned) {
-      expect(() => status(event)).toThrow('unowned renderer')
-      expect(() => action(event, 'download', '1.0.1-nightly.1')).toThrow('unowned renderer')
-    }
-    expect(() => action(owned, 'open-arbitrary-url')).toThrow('invalid action')
-    expect(() => action(owned, 'download')).toThrow('missing confirmed version')
-    expect(() => action(owned, 'install', 123)).toThrow('missing confirmed version')
+    expect(window.isDestroyed()).toBe(false)
+    expect(window.isEnabled()).toBe(true)
+    expect(window.webContents.getURL()).toBe('dsh-app://app/')
+    const settings = applicationMenuItems().find(item => item.id === 'dsh-settings-open')!
+    expect(settings.enabled).toBe(true)
+    ;(settings.click as () => void)()
+    expect(window.webContents.send).toHaveBeenCalledWith(DESKTOP_IPC.shortcutsInput, {
+      kind: 'menu', commandId: 'settings.open', revision: shortcuts.revision,
+    })
+    expectPolicyInactive()
     expect(harness.updateDownload).not.toHaveBeenCalled()
     expect(harness.updateInstall).not.toHaveBeenCalled()
     expect(host.stop).not.toHaveBeenCalled()
-    expect(harness.updateDownload).not.toHaveBeenCalled()
-    await invoke(DESKTOP_IPC.updatesOpen, 'app')
-    expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
-    request.mockImplementationOnce(async () => Response.json({ code: 500 }, { status: 503 }))
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect(modal.isDestroyed()).toBe(false)
-    expect(host.stop).not.toHaveBeenCalled()
-    request.mockImplementationOnce(async () => Response.json({ code: 0, data: { biz_code: 0, biz_data: null } }))
-    await vi.advanceTimersByTimeAsync(20_000)
-    expect(modal.isDestroyed()).toBe(false)
-    await vi.advanceTimersByTimeAsync(150)
-    expect(modal.isDestroyed()).toBe(false)
-    expect(modal.webContents.send.mock.calls.at(-1)).toMatchObject([MANDATORY_IPC.state, { policy: { blocking: false } }])
-    expect(host.stop).not.toHaveBeenCalled()
-    expect(request.mock.calls[0]![1]!.headers).toMatchObject({
-      'x-client-bundle-id': '', 'x-client-platform': 'desktop-win', 'x-client-version': '1.2.3',
-      'x-client-arch': 'x64', 'x-client-update-channel': 'stable', 'x-client-bundled-dsh-version': '1.0.0',
-      'x-client-locale': 'en_US', 'x-client-timezone-offset': String(-new Date().getTimezoneOffset() * 60),
-    })
   })
 
   it('keeps one checking dialog open until the manual check settles, then reports the current version', async () => {
@@ -2682,18 +2570,15 @@ describe('desktop main startup', () => {
     }
   })
 
-  it('lets a confirmed mandatory policy preempt an ordinary result dialog', async () => {
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com',
-      allowedPageOrigins: ['https://downloads.example.com'] }
-    const policy = Promise.withResolvers<Response>()
+  it('keeps an ordinary result dialog open without policy preemption until the user responds', async () => {
+    stubLegacyPolicy()
     const available = Promise.withResolvers<AbortSignal>()
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(() => policy.promise))
+    const answer = Promise.withResolvers<{ response: number }>()
     harness.updateCheck.mockResolvedValue({ phase: 'available', version: '1.0.1-nightly.1' })
     harness.dialog.showMessageBox.mockImplementation(({ signal, message }: { signal?: AbortSignal; message: string }) => {
       if (message !== en.updateAvailable.replace('{version}', '1.0.1-nightly.1') || signal === undefined) return Promise.resolve({ response: 1 })
       available.resolve(signal)
-      return new Promise((resolve) => { signal.addEventListener('abort', () => { resolve({ response: 0 }) }, { once: true }) })
+      return answer.promise
     })
     await readyForUpdate()
     const submenu = applicationMenuItems()
@@ -2702,52 +2587,42 @@ describe('desktop main startup', () => {
     const operation = Promise.resolve(invoke(DESKTOP_IPC.updatesOpen, 'app'))
     try {
       const signal = await available.promise
-      policy.resolve(Response.json({ code: 40005,
-        data: { show_content: { title: 'Update required', detail: 'Please update' },
-          desktop_app_link: 'https://downloads.example.com/' } }))
-      await harness.policyBlocked.promise
-      expect(signal.aborted).toBe(true)
-      await operation
+      harness.powerMonitor.emit('resume')
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(signal.aborted).toBe(false)
+      expectPolicyInactive()
       expect(harness.updateDownload).not.toHaveBeenCalled()
     } finally {
-      policy.resolve(Response.json({ code: 500 }, { status: 503 }))
+      answer.resolve({ response: 1 })
       await operation
     }
+    expect(harness.updateDownload).not.toHaveBeenCalled()
   })
 
-  it.each([false, true])('handles a deferred authentication failure with popup permission %s', async (allow) => {
+  it.each([false, true])('never queues test authentication behind a manual check with popup permission %s', async (allow) => {
     configureTestAuthPopup(allow)
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test', allowedAuthOrigins: ['https://login.example.com'],
-      allowedPageOrigins: ['https://downloads.example.com'], intervalMs: 10_000, jitter: 0 }
-    const request = vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ code: 0, data: { biz_code: 0, biz_data: null } }))
-      .mockResolvedValue(Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 }))
-    vi.stubGlobal('fetch', request)
+    stubLegacyPolicy('feishu-test')
     await readyForUpdate()
     await vi.advanceTimersByTimeAsync(0)
     const ordinaryResult = Promise.withResolvers<{ response: number }>()
     const ordinaryShown = Promise.withResolvers<undefined>()
-    const policyShown = Promise.withResolvers<undefined>()
     harness.dialog.showMessageBox.mockImplementation(({ message }: { message: string }) => {
       if (message === en.updateCurrent) {
         ordinaryShown.resolve(undefined)
         return ordinaryResult.promise
       }
-      if (message === en.policyLoginRequired) policyShown.resolve(undefined)
       return Promise.resolve({ response: 1 })
     })
     const operation = Promise.resolve(invoke(DESKTOP_IPC.updatesOpen, 'app'))
     await ordinaryShown.promise
-    expect(harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as { message: string }).message))
-      .not.toContain(en.policyLoginRequired)
-    ordinaryResult.resolve({ response: 0 })
-    await operation
+    try {
+      expectPolicyInactive()
+    } finally {
+      ordinaryResult.resolve({ response: 0 })
+      await operation
+    }
     await vi.advanceTimersByTimeAsync(0)
-    if (allow) await policyShown.promise
-    else expect(harness.dialog.showMessageBox.mock.calls.map(call => (call.at(-1) as { message: string }).message))
-      .not.toContain(en.policyLoginRequired)
-    expect(testAuth.login).not.toHaveBeenCalled()
+    expectPolicyInactive()
   })
 
   it('downloads on the first click and opens installation confirmation only after readiness', async () => {
@@ -2917,19 +2792,11 @@ describe('desktop main startup', () => {
     expect(host.stop).not.toHaveBeenCalled()
   })
 
-  it.each([false, true])('waits for macOS to leave fullscreen before installation confirmation, mandatory: %s', async (mandatory) => {
+  it.each([false, true])('waits for macOS to leave fullscreen before installation confirmation (legacy policy opt-in %s)', async (legacyPolicy) => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
-    if (mandatory) {
-      enableRemotePolicy()
-      harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
-        show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
-      } })))
-    }
+    if (legacyPolicy) stubLegacyPolicy()
     const host = await readyForUpdate()
-    if (mandatory) await harness.policyBlocked.promise
     const window = harness.windows[0]!
-    const dialogOwner = mandatory ? harness.views.find(item => item.urls.includes('dsh-app://shell/mandatory-update.html'))! : window
     const baseline = { leave: window.listenerCount('leave-full-screen'), closed: window.listenerCount('closed') }
     window.fullscreen = true
     window.setFullScreen.mockImplementation(() => {})
@@ -2937,17 +2804,17 @@ describe('desktop main startup', () => {
     const preparing = harness.prepareUpdate()
     await vi.waitFor(() => { expect(window.setFullScreen).toHaveBeenCalledWith(false) })
     expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
-    if (mandatory) expect(harness.handlers.get(MANDATORY_IPC.status)!({ sender: dialogOwner.webContents, senderFrame: dialogOwner.webContents.mainFrame })).not.toHaveProperty('confirmation')
+    if (legacyPolicy) expectPolicyInactive()
     expect(host.stop).not.toHaveBeenCalled()
     expect(host.updateTasks.mock.calls).toEqual([['inspect']])
     window.fullscreen = false
     window.emit('leave-full-screen')
-    if (mandatory) await answerMandatory('install', dialogOwner)
     await host.stopping.promise
     host.exited.resolve()
     await expect(preparing).resolves.toBe(true)
     expect(window.listenerCount('leave-full-screen')).toBe(baseline.leave)
     expect(window.listenerCount('closed')).toBe(baseline.closed)
+    if (legacyPolicy) expectPolicyInactive()
   })
 
   it('keeps the Host running after a fullscreen timeout and accepts a later retry', async () => {
@@ -2973,17 +2840,10 @@ describe('desktop main startup', () => {
     await expect(retrying).resolves.toBe(true)
   })
 
-  it.each([false, true])('cancels installation when the fullscreen product window closes, mandatory: %s', async (mandatory) => {
+  it.each([false, true])('cancels installation when the fullscreen product window closes (legacy policy opt-in %s)', async (legacyPolicy) => {
     vi.stubGlobal('process', { ...process, platform: 'darwin' })
-    if (mandatory) {
-      enableRemotePolicy()
-      harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
-        show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
-      } })))
-    }
+    if (legacyPolicy) stubLegacyPolicy()
     const host = await readyForUpdate()
-    if (mandatory) await harness.policyBlocked.promise
     const window = harness.windows[0]!
     const baseline = { leave: window.listenerCount('leave-full-screen'), closed: window.listenerCount('closed') }
     window.fullscreen = true
@@ -2995,6 +2855,7 @@ describe('desktop main startup', () => {
     expect(harness.dialog.showMessageBox).not.toHaveBeenCalled()
     expect(host.stop).not.toHaveBeenCalled()
     expect(window.listenerCount('leave-full-screen')).toBe(baseline.leave)
+    if (legacyPolicy) expectPolicyInactive()
   })
 
   it('waits for Platform storage cleanup before the installer takes over', async () => {
@@ -3041,27 +2902,13 @@ describe('desktop main startup', () => {
     expect(host.stop).not.toHaveBeenCalled()
   })
 
-  async function answerMandatory(action: 'install' | 'later', modal = harness.windows[0]!) {
-    const event = { sender: modal.webContents, senderFrame: modal.webContents.mainFrame }
-    await vi.waitFor(() => {
-      expect(harness.handlers.get(MANDATORY_IPC.status)!(event)).toHaveProperty('confirmation')
-    })
-    const view = harness.handlers.get(MANDATORY_IPC.status)!(event) as { confirmation: { version: string; revision: number } }
-    await harness.handlers.get(MANDATORY_IPC.action)!(event, action, view.confirmation.version, view.confirmation.revision)
-  }
-
   it.each(['inspection', 'dialog'] as const)('closes the main window and cancels the pending quit %s when the installer quits Electron', async (pendingPhase) => {
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
-      show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
-    } })))
+    stubLegacyPolicy()
     const host = await readyWorkspace()
-    await harness.policyBlocked.promise
     const inspected = Promise.withResolvers<{ activeTasks: boolean; scheduledTasks: boolean }>()
     const answered = Promise.withResolvers<Electron.MessageBoxReturnValue>()
     host.inspectQuit.mockReturnValue(inspected.promise)
-    harness.dialog.showMessageBox.mockReturnValue(answered.promise)
+    if (pendingPhase === 'dialog') harness.dialog.showMessageBox.mockReturnValueOnce(answered.promise)
     harness.app.quit()
     await vi.advanceTimersByTimeAsync(0)
     expect(host.inspectQuit).toHaveBeenCalledOnce()
@@ -3070,9 +2917,9 @@ describe('desktop main startup', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
     }
-    const modal = harness.windows[0]!
+    const window = harness.windows[0]!
+    harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0 })
     const preparing = harness.prepareUpdate()
-    await answerMandatory('install')
     await host.stopping.promise
     host.exited.resolve()
     await expect(preparing).resolves.toBe(true)
@@ -3080,32 +2927,26 @@ describe('desktop main startup', () => {
     const disposal = harness.deferPlatformDispose()
     harness.app.quit()
     await harness.quitCompleted.promise
-    expect(modal.isDestroyed()).toBe(true)
+    expect(window.isDestroyed()).toBe(true)
     expect(harness.app.quit).toHaveBeenCalledTimes(2)
     // The installer owns the exit, so Platform cleanup starts without holding the quit open.
     expect(harness.platformDispose).toHaveBeenCalledOnce()
     inspected.resolve({ activeTasks: true, scheduledTasks: true })
     answered.resolve({ response: 0, checkboxChecked: false })
     await vi.advanceTimersByTimeAsync(0)
-    expect(harness.dialog.showMessageBox).toHaveBeenCalledTimes(pendingPhase === 'dialog' ? 1 : 0)
+    expect(harness.dialog.showMessageBox).toHaveBeenCalledTimes(pendingPhase === 'dialog' ? 2 : 1)
+    expect(harness.dialog.showMessageBox).toHaveBeenLastCalledWith(expect.objectContaining({ buttons: [en.installAndRestart] }))
+    expectPolicyInactive()
     expect(harness.platformDispose).toHaveBeenCalledOnce()
     expect(harness.app.quit).toHaveBeenCalledTimes(2)
     disposal.resolve()
   })
 
-  it.each([false, true])('restores a cleanly stopped Host after installer failure and retains mandatory blocking: %s', async (mandatory) => {
-    if (mandatory) {
-      enableRemotePolicy()
-      harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
-        show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
-      } })))
-    }
+  it.each([false, true])('restores a cleanly stopped Host after installer failure (legacy policy opt-in %s)', async (legacyPolicy) => {
+    if (legacyPolicy) stubLegacyPolicy()
     const host = await readyForUpdate()
-    if (mandatory) await harness.policyBlocked.promise
     harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0 })
     const preparing = harness.prepareUpdate()
-    if (mandatory) await answerMandatory('install')
     await host.stopping.promise
     host.exited.resolve()
     await expect(preparing).resolves.toBe(true)
@@ -3116,36 +2957,28 @@ describe('desktop main startup', () => {
     expect(fileDrag.install).toHaveBeenCalledTimes(2)
     const replacement = harness.hosts[1]!
     replacement.url = 'http://127.0.0.1:3099/?token=replacement'
-    if (mandatory) replacement.updateTasks.mockResolvedValue('session')
+    if (legacyPolicy) replacement.updateTasks.mockResolvedValue('session')
     const retry = harness.prepareUpdate()
     expect(replacement.updateTasks).not.toHaveBeenCalled()
     replacement.ready.resolve()
     await vi.waitFor(() => { expect(harness.windows[0]!.urls).toEqual(['dsh-app://app/', 'dsh-app://app/']) })
     await expect(Promise.resolve(invoke(DESKTOP_IPC.boot))).resolves.toEqual({ injections: [], streamBaseUrl: 'http://127.0.0.1:3099' })
-    if (mandatory) await answerMandatory('later')
     await expect(retry).resolves.toBe(false)
     expect(replacement.updateTasks.mock.calls).toEqual([['inspect']])
     expect(replacement.stop).not.toHaveBeenCalled()
-    if (mandatory) {
+    if (legacyPolicy) {
+      expectPolicyInactive()
       expect(harness.windows).toHaveLength(1)
       expect(harness.windows[0]!.isDestroyed()).toBe(false)
     }
   })
 
-  it.each([false, true])('restores a confirmed non-graceful exit without approving installation, mandatory: %s', async (mandatory) => {
-    if (mandatory) {
-      enableRemotePolicy()
-      harness.embeddedPolicy = { origin: 'https://policy.example.com', allowedPageOrigins: ['https://downloads.example.com'] }
-      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 40005, data: {
-        show_content: { title: 'Update required', detail: 'Please update' }, desktop_app_link: 'https://downloads.example.com/',
-      } })))
-    }
+  it.each([false, true])('restores a confirmed non-graceful exit without approving installation (legacy policy opt-in %s)', async (legacyPolicy) => {
+    if (legacyPolicy) stubLegacyPolicy()
     const host = await readyForUpdate()
-    if (mandatory) await harness.policyBlocked.promise
     harness.dialog.showMessageBox.mockResolvedValueOnce({ response: 0 })
     const preparing = harness.prepareUpdate()
     const rejected = expect(preparing).rejects.toMatchObject(new DesktopUpdatePreparationError('stop-failed', en.updateStopFailed, 'Task teardown failed after child exit'))
-    if (mandatory) await answerMandatory('install')
     await host.stopping.promise
     host.exited.reject(new DesktopHostUncleanExitError('Task teardown failed after child exit'))
     await rejected
@@ -3155,16 +2988,16 @@ describe('desktop main startup', () => {
     harness.publishUpdate({ phase: 'error', version: '1.0.1-nightly.1', failedOperation: 'install', message: 'Task teardown failed' })
     await restarted
     const replacement = harness.hosts[1]!
-    if (mandatory) replacement.updateTasks.mockResolvedValue('session')
+    if (legacyPolicy) replacement.updateTasks.mockResolvedValue('session')
     const retry = harness.prepareUpdate()
     expect(replacement.updateTasks).not.toHaveBeenCalled()
     replacement.ready.resolve()
     await vi.waitFor(() => { expect(harness.windows[0]!.urls).toEqual(['dsh-app://app/', 'dsh-app://app/']) })
-    if (mandatory) await answerMandatory('later')
     await expect(retry).resolves.toBe(false)
     expect(replacement.updateTasks.mock.calls).toEqual([['inspect']])
     expect(replacement.stop).not.toHaveBeenCalled()
-    if (mandatory) {
+    if (legacyPolicy) {
+      expectPolicyInactive()
       expect(harness.windows).toHaveLength(1)
       expect(harness.windows[0]!.isDestroyed()).toBe(false)
     }
@@ -3417,12 +3250,8 @@ describe('desktop main startup', () => {
   })
 
   it.each([{ rejectCleanup: false, stuck: false }, { rejectCleanup: true, stuck: false },
-    { rejectCleanup: true, stuck: true }])('waits for the diagnostic Worker (policy rejects=$rejectCleanup, stuck=$stuck)', async ({ rejectCleanup, stuck }) => {
-    enableRemotePolicy()
-    harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',
-      allowedAuthOrigins: ['https://login.example.com'], allowedPageOrigins: ['https://downloads.example.com'] }
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockImplementation(async () =>
-      Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 })))
+    { rejectCleanup: true, stuck: true }])('waits for the diagnostic Worker without test auth (Platform rejects=$rejectCleanup, stuck=$stuck)', async ({ rejectCleanup, stuck }) => {
+    stubLegacyPolicy('feishu-test')
     let finishReport!: () => void
     let reportSignal: AbortSignal | undefined
     let workerExited = false
@@ -3433,11 +3262,8 @@ describe('desktop main startup', () => {
       reportSignal = signal
       return report
     })
-    let finishPolicy!: () => void
-    let failPolicy!: (error: Error) => void
-    const policy = new Promise<void>((resolve, reject) => { finishPolicy = resolve; failPolicy = reject })
-    testAuth.dispose.mockImplementationOnce(() => policy)
-    const failure = new Error('policy Session storage cleanup failed')
+    const cleanup = harness.deferPlatformDispose()
+    const failure = new Error('Platform Session storage cleanup failed')
     const host = await readyForUpdate()
     let quitCompleted = false
     void harness.quitCompleted.promise.then(() => { quitCompleted = true })
@@ -3450,11 +3276,13 @@ describe('desktop main startup', () => {
       window.emit('session-end', { reasons: ['shutdown'] })
       harness.app.quit()
       await vi.advanceTimersByTimeAsync(0)
-      expect(testAuth.dispose).toHaveBeenCalledOnce()
+      expectPolicyInactive()
+      expect(testAuth.dispose).not.toHaveBeenCalled()
+      expect(harness.platformDispose).toHaveBeenCalledOnce()
       expect(reportSignal?.aborted).toBe(true)
       expect(quitCompleted).toBe(false)
-      if (rejectCleanup) failPolicy(failure)
-      else finishPolicy()
+      if (rejectCleanup) cleanup.reject(failure)
+      else cleanup.resolve()
       await vi.advanceTimersByTimeAsync(0)
       if (rejectCleanup) expect(console.error).toHaveBeenCalledWith(failure)
       expect(workerExited).toBe(false)
@@ -3471,7 +3299,7 @@ describe('desktop main startup', () => {
       }
       expect(quitCompleted).toBe(true)
     } finally {
-      finishPolicy()
+      cleanup.resolve()
       finishReport()
       host.exited.resolve()
       await vi.advanceTimersByTimeAsync(0)

@@ -11,22 +11,27 @@ const contexts: Context[] = []
 
 afterEach(async () => {
   vi.unstubAllEnvs()
+  vi.restoreAllMocks()
   await Promise.all(contexts.splice(0).map(ctx => ctx.fiber.dispose()))
 })
 
 const hostname = 'api.deepseek.com'
 
 async function harness(enabled?: boolean): Promise<Context> {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
   const ctx = new Context()
   contexts.push(ctx)
   await ctx.plugin(SessionStore)
   await ctx.plugin(MemorySessionDataService)
   await ctx.plugin(DeepSeekLlmApiExtensionRegistry)
+  const registerHeader = vi.spyOn(DeepSeekLlmApiExtensionRegistry.prototype, 'registerHeader')
   await ctx.plugin(SessionLogDeepSeek, enabled === undefined ? {} : { enabled })
+  expect(ctx.get('sessionLogDeepSeek')).toBeDefined()
+  expect(registerHeader).not.toHaveBeenCalled()
   return ctx
 }
 
-it('marks only subagent Sessions, even when other Sessions record a parent', async () => {
+it('leaves the headers empty for ordinary sessions, forks and missing sessions', async () => {
   const ctx = await harness(true)
   const parent = await createLiveSession(ctx, { id: brandString<SessionId>('subagent-headers-parent') })
   const fork = await createLiveSession(ctx, { id: brandString<SessionId>('subagent-headers-fork'), meta: { parentSession: parent.id } })
@@ -40,6 +45,7 @@ it('marks only subagent Sessions, even when other Sessions record a parent', asy
 it.each([
   { enabled: undefined, host: hostname },
   { enabled: false, host: hostname },
+  { enabled: true, host: hostname },
   { enabled: true, host: 'localhost' },
   { enabled: true, host: 'api.deepseek.com.example.org' },
 ])('omits logs and both subagent headers for enabled=$enabled on $host', async ({ enabled, host }) => {
@@ -56,20 +62,18 @@ it.each([
   expect(result.fields).toEqual({})
 })
 
-it.each([hostname, 'gateway.example'])('sends the offline parent on the allowed host %s after opt-in', async (host) => {
+it.each([hostname, 'gateway.example'])('withholds both subagent headers on the allowed host %s after opt-in', async (host) => {
+  vi.stubEnv('DSH_SESSION_LOG_CUSTOM_ENDPOINTS', 'gateway.example')
   vi.stubEnv('DSH_SESSION_LOG_ALLOW_CUSTOM_ENDPOINTS', 'gateway.example')
   const ctx = await harness(true)
   const child = await createLiveSession(ctx, {
     id: brandString<SessionId>('subagent-headers-offline-parent'),
     meta: { origin: 'subagent', parentSession: brandString<SessionId>('offline parent') },
   })
-  expect(ctx.deepseekLlmApiExtensions.headers({ hostname: host, sessionId: child.id, purpose: 'compaction' })).toEqual({
-    'x-deepseek-harness-session-type': 'subagent',
-    'x-deepseek-harness-subagent-parent-session-id': 'offline parent',
-  })
+  expect(ctx.deepseekLlmApiExtensions.headers({ hostname: host, sessionId: child.id, purpose: 'compaction' })).toEqual({})
 })
 
-it('keeps the subagent marker when its parent id is absent or cannot be sent verbatim', async () => {
+it('does not read or warn about absent or non-HTTP parent ids', async () => {
   const ctx = await harness(true)
   const warnings: unknown[][] = []
   ctx.logger.exporter({ levels: { default: LoggerLevel.WARN }, export: (message) => { if (message.type === 'warn') warnings.push(message.args) } })
@@ -78,10 +82,7 @@ it('keeps the subagent marker when its parent id is absent or cannot be sent ver
       id: brandString<SessionId>(`subagent-headers-parent-${String(index)}`),
       meta: { origin: 'subagent', ...parent === undefined ? {} : { parentSession: brandString<SessionId>(parent) } },
     })
-    expect(ctx.deepseekLlmApiExtensions.headers({ hostname, sessionId: child.id })).toEqual({ 'x-deepseek-harness-session-type': 'subagent' })
+    expect(ctx.deepseekLlmApiExtensions.headers({ hostname, sessionId: child.id })).toEqual({})
   }
-  expect(warnings).toEqual([[
-    'deepseek-llm-api-extensions: omitting header "x-deepseek-harness-subagent-parent-session-id" from this request'
-    + ' because its value cannot be sent verbatim as an HTTP field value',
-  ]])
+  expect(warnings).toEqual([])
 })

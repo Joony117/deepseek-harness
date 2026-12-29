@@ -5,14 +5,18 @@ import Storage from '@deepseek-ai/dsh-storage'
 import * as StorageJson from '@deepseek-ai/dsh-storage-json'
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain'
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as identity from '@deepseek-ai/dsh-anonymous-user-id'
+import { DomainCache } from '../src/cache.ts'
 import { CONFIG_ENDPOINT } from '../src/config.ts'
 import RemoteConfig from '../src/index.ts'
 import { load } from 'js-yaml'
+
+vi.mock('node:timers/promises', { spy: true })
 
 const roots: string[] = []
 const contexts: Context[] = []
@@ -30,7 +34,8 @@ async function boot(root: string, enabled: boolean | undefined, endpoint = 'http
   const changed = vi.fn<(change: StorageDomain.DomainChanged) => void>()
   ctx.on('domain/changed', changed)
   ctx.baseUrl = pathToFileURL(root).href + '/'
-  if (withAccount) ctx.provide('deepseekAccount', { getDeviceIdentity: async () => ({ userId: 'abc' }) })
+  const getDeviceIdentity = vi.fn(async () => ({ userId: 'abc' }))
+  if (withAccount) ctx.provide('deepseekAccount', { getDeviceIdentity })
   await ctx.plugin(Loader)
   Object.assign(ctx.loader.builtins, { include: Include, storage: Storage, json: StorageJson, domain: StorageDomain, config: RemoteConfig })
   const shipped = load(await readFile(new URL('../../../../apps/desktop-host/cordis.patch.yml', import.meta.url), 'utf8')) as {
@@ -46,7 +51,7 @@ async function boot(root: string, enabled: boolean | undefined, endpoint = 'http
   ].join('\n'))
   await ctx.loader.create({ name: 'cordis:include', config: { path: pathToFileURL(configPath).href } })
   await ctx.loader.await()
-  return { ctx, changed }
+  return { ctx, changed, getDeviceIdentity }
 }
 
 it('keeps the shipped Desktop service readable without requesting settings or touching the home identity', async () => {
@@ -68,72 +73,74 @@ it('keeps the shipped Desktop service readable without requesting settings or to
   expect(await readdir(root)).not.toContain('.anonymous-user-id')
 })
 
-async function bootAndWaitForSave(root: string, revision: string) {
-  const { ctx, changed } = await boot(root, true)
-  // Polling current.json can block its replacement on Windows. The domain emits the put after the backend writes it.
-  await vi.waitFor(() => {
-    expect(changed).toHaveBeenCalledWith(expect.objectContaining({
-      domain: 'remote_config', table: 'snapshots', key: 'current', operation: 'put',
-    }))
-  })
-  expect(ctx.remoteConfig.get()).toMatchObject({ source: 'remote', configuration: { revision } })
-  return ctx
-}
-
-it('loads through YAML, persists to the storage root and restores while offline after restart', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-remote-config-'))
-  roots.push(root)
-  vi.stubGlobal('fetch', async () => new Response('schema_version: 1\nrevision: loader\nfeatures:\n  recommended_update_channel: develop\n'))
-  const first = await bootAndWaitForSave(root, 'loader')
-  expect(await readFile(join(root, 'storages/remote_config/snapshots/current.json'), 'utf8')).toContain('loader')
-  const observed = vi.fn()
-  const unsubscribe = first.remoteConfig.subscribe(observed)
-  expect(observed).toHaveBeenCalledWith(first.remoteConfig.get())
-  unsubscribe()
-  await first.fiber.dispose()
-  vi.stubGlobal('fetch', async () => { throw new Error('offline') })
-  const { ctx: second } = await boot(root, true)
-  await vi.waitFor(() =>{  expect(second.get('remoteConfig')?.get()).toMatchObject({
-    source: 'cache', configuration: { revision: 'loader' }, features: { recommended_update_channel: 'develop' },
-  }) })
-})
-
 it.each([
-  ['truncated JSON', '{', false],
-  ['unsupported version', '{"version":99,"record":{}}', false],
-  ['invalid configuration', '{"version":1,"record":{}}', true],
-] as const)('replaces %s on refresh and restores the replacement offline', async (_case, damaged, backedUp) => {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-remote-config-'))
-  roots.push(root)
-  const directory = join(root, 'storages/remote_config/snapshots')
-  const file = join(directory, 'current.json')
-  await mkdir(directory, { recursive: true })
-  await writeFile(file, damaged)
-  vi.stubGlobal('fetch', async () => new Response('schema_version: 1\nrevision: recovered\nfeatures: {}'))
-  const online = await bootAndWaitForSave(root, 'recovered')
-  expect(await readFile(file, 'utf8')).toContain('recovered')
-  const backup = (await readdir(directory)).find(name => name.startsWith('current.json.bak.'))
-  expect(Boolean(backup)).toBe(backedUp)
-  if (backup) expect(await readFile(join(directory, backup), 'utf8')).toBe(damaged)
-  await online.fiber.dispose()
-  vi.stubGlobal('fetch', async () => { throw new Error('offline') })
-  const { ctx: offline } = await boot(root, true)
-  await vi.waitFor(() => { expect(offline.remoteConfig.get()).toMatchObject({ source: 'cache', configuration: { revision: 'recovered' } }) })
-})
-
-it.each([false, true])('delivers home identity at the fixed endpoint with account provider: %s', async (withAccount) => {
+  [CONFIG_ENDPOINT, true],
+  [CONFIG_ENDPOINT, false],
+  ['https://example.test/config', true],
+] as const)('serves one immutable default snapshot with polling enabled at %s (account=%s)', async (endpoint, withAccount) => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-remote-config-'))
   roots.push(root)
   vi.stubEnv('DSH_HOME', root)
-  const fetcher = vi.fn(async (_url: string, _init: RequestInit) => new Response('schema_version: 1\nrevision: identity\nfeatures: {}'))
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
+  const readId = vi.spyOn(identity, 'getOrCreateAnonymousUserId')
+  const fetcher = vi.fn(async () => new Response('schema_version: 1\nrevision: ignored\nfeatures: {}'))
   vi.stubGlobal('fetch', fetcher)
-  try {
-    await boot(root, true, CONFIG_ENDPOINT, withAccount)
-    await vi.waitFor(() => { expect(fetcher).toHaveBeenCalled() })
-    const headers = new Headers(fetcher.mock.calls[0]![1].headers)
-    expect(headers.get('X-Harness-Anonymous-User-Id')).toBe((await readFile(join(root, '.anonymous-user-id'), 'utf8')).trim())
-    expect(headers.has('X-Harness-User-Hash')).toBe(withAccount)
-  } finally {
-    vi.unstubAllEnvs()
-  }
+  const timeout = vi.spyOn(globalThis, 'setTimeout')
+  const interval = vi.spyOn(globalThis, 'setInterval')
+  vi.mocked(delay).mockClear()
+  const loadCache = vi.spyOn(DomainCache.prototype, 'load')
+  const { ctx, changed, getDeviceIdentity } = await boot(root, true, endpoint, withAccount)
+  const snapshot = ctx.remoteConfig.get()
+  expect(snapshot).toStrictEqual({
+    source: 'default', configuration: undefined, features: { auto_enable_experimental_plugins: false }, lastSuccessAt: undefined,
+  })
+  expect(Object.isFrozen(snapshot)).toBe(true)
+  expect(Object.isFrozen(snapshot.features)).toBe(true)
+  const observed = vi.fn()
+  const unsubscribe = ctx.remoteConfig.subscribe(observed)
+  expect(observed).toHaveBeenCalledExactlyOnceWith(snapshot)
+  expect(observed.mock.calls[0]![0]).toBe(snapshot)
+  expect(ctx.remoteConfig.get()).toBe(snapshot)
+  unsubscribe()
+  unsubscribe()
+  await ctx.fiber.dispose()
+  expect(observed).toHaveBeenCalledOnce()
+  expect(fetcher).not.toHaveBeenCalled()
+  expect(readId).not.toHaveBeenCalled()
+  expect(getDeviceIdentity).not.toHaveBeenCalled()
+  expect(timeout).not.toHaveBeenCalled()
+  expect(interval).not.toHaveBeenCalled()
+  expect(delay).not.toHaveBeenCalled()
+  expect(loadCache).not.toHaveBeenCalled()
+  expect(changed).not.toHaveBeenCalled()
+  expect(await readdir(root)).not.toContain('.anonymous-user-id')
+})
+
+it.each([
+  ['cached configuration', JSON.stringify({ version: 1, record: {
+    endpoint: CONFIG_ENDPOINT, fetchedAt: 123,
+    configuration: { schema_version: 1, revision: 'saved', features: { auto_enable_experimental_plugins: true } },
+  } })],
+  ['truncated JSON', '{'],
+  ['unsupported version', '{"version":99,"record":{}}'],
+  ['invalid configuration', '{"version":1,"record":{}}'],
+])('leaves %s untouched when enabled through YAML', async (_case, saved) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-remote-config-'))
+  roots.push(root)
+  vi.stubEnv('DSH_HOME', root)
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
+  const directory = join(root, 'storages/remote_config/snapshots')
+  const file = join(directory, 'current.json')
+  await mkdir(directory, { recursive: true })
+  await writeFile(file, saved)
+  const fetcher = vi.fn()
+  vi.stubGlobal('fetch', fetcher)
+  const { ctx, changed } = await boot(root, true, CONFIG_ENDPOINT)
+  expect(ctx.remoteConfig.get().source).toBe('default')
+  expect(ctx.remoteConfig.get().features.auto_enable_experimental_plugins).toBe(false)
+  await ctx.fiber.dispose()
+  expect(changed).not.toHaveBeenCalled()
+  expect(fetcher).not.toHaveBeenCalled()
+  expect(await readdir(directory)).toEqual(['current.json'])
+  expect(await readFile(file, 'utf8')).toBe(saved)
 })

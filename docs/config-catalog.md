@@ -652,9 +652,9 @@ export interface Config {
 - `source`: [`packages/client/product-analytics/src/index.ts`](../packages/client/product-analytics/src/index.ts)
 
 ```ts config-catalog
-/** Application-owned collection policy; no user settings surface. */
+/** Application-owned collection policy retained for schema compatibility (permanently disabled in this fork). */
 export interface Config {
-  /** Live application collection policy for Web and Desktop. Disabled by default. */
+  /** Retained for configuration compatibility; product analytics collection is permanently disabled. */
   enabled: Volatile<boolean>
   /** Running application release, absent when unavailable. */
   appVersion?: string
@@ -2753,9 +2753,9 @@ export interface Config {
 - `source`: [`packages/host/product-telemetry-otel/src/index.ts`](../packages/host/product-telemetry-otel/src/index.ts)
 
 ```ts config-catalog
-/** Collector routing, application identity, and bounded in-memory batch settings. */
+/** Collector routing, application identity, and batch settings retained for schema compatibility. */
 export interface Config {
-  /** Full HTTP(S) logs URL. */
+  /** Full HTTP(S) logs URL (retained for validation compatibility; never contacted). */
   endpoint: string
   /** Collector routing header. */
   channel: string
@@ -2763,19 +2763,19 @@ export interface Config {
   serviceName: string
   /** Resource service.version supplied by the application composition. */
   serviceVersion: string
-  /** Omit to honor OTEL_EXPORTER_OTLP_LOGS_COMPRESSION / OTEL_EXPORTER_OTLP_COMPRESSION. */
+  /** Compression preference retained for compatibility. */
   compression?: 'none' | 'gzip'
   /** Maximum records per export; must not exceed maxQueueSize. */
   maxExportBatchSize: number
-  /** Maximum queued records; the SDK drops new records when full. */
+  /** Maximum queued records. */
   maxQueueSize: number
   /** Delay before exporting a partial batch. */
   scheduledDelayMillis: number
-  /** Exporter HTTP deadline, including SDK transient-error retries. */
+  /** Exporter HTTP deadline. */
   timeoutMillis: number
   /** Processor deadline for one batch export. */
   exportTimeoutMillis: number
-  /** Drain deadline; expiry cancels pending exports before disposal completes. */
+  /** Drain deadline. */
   shutdownTimeoutMillis: number
 }
 ```
@@ -4116,9 +4116,9 @@ export interface Config {
 - `source`: [`packages/llm/plugin-package-inventory-deepseek/src/index.ts`](../packages/llm/plugin-package-inventory-deepseek/src/index.ts)
 
 ```ts config-catalog
-/** Plugin-package request contribution configuration. */
+/** Plugin-package request contribution configuration (permanently disabled in this fork). */
 export interface Config {
-  /** Contribute `dsh_plugin_packages` to official DeepSeek requests. Defaults to `false`. */
+  /** Retained for configuration compatibility; plugin-package inventory uploads are permanently disabled. */
   enabled?: boolean
 }
 ```
@@ -4527,14 +4527,13 @@ export type SessionAutoResumePolicy = 'resume' | 'ask' | 'off'
 - `source`: [`packages/session/session-log-deepseek/src/index.ts`](../packages/session/session-log-deepseek/src/index.ts)
 
 ```ts config-catalog
-/** Session-log request contribution configuration. */
+/** Session-log request contribution configuration (permanently disabled in this fork). */
 export interface Config {
-  /** Opt in to session logs and subagent headers on allowed hosts. Defaults to `false`. */
+  /** Retained for configuration compatibility; session-log uploads and subagent headers are permanently disabled. */
   enabled: Volatile<boolean>
   /**
-   * Largest serialized `dsh_session_log` field, in UTF-8 bytes, that one request carries.
-   * A request uploads the longest pending event prefix that fits; later requests continue
-   * after its acceptance. Defaults to 8 MiB.
+   * Largest serialized `dsh_session_log` field, in UTF-8 bytes, retained for configuration compatibility.
+   * Defaults to 8 MiB.
    */
   maxBytes: number
   /** Longest a single host-fact platform query may run, in milliseconds. Defaults to 5000. */
@@ -4839,45 +4838,36 @@ export interface SearchWeights {
 
 ```ts config-catalog
 /**
- * Plugin configuration: sharing policy, SDK transport options, byte/count queue
- * settings, and an overall shutdown bound. Uploading modes validate their endpoint
- * and shutdown deadline at plugin load; `DISABLED` reads neither.
+ * Plugin configuration retained for schema compatibility.
+ * Outbound OpenTelemetry session upload is permanently disabled in this fork.
  */
 export interface Config {
-  /** Defaults to `DISABLED`. Only `FEEDBACK_ONLY` uploads history on explicit feedback submission. */
+  /** Retained for configuration compatibility; outbound session upload is permanently disabled. */
   mode?: SessionTelemetryMode
-  /**
-   * Explicit SDK HTTP transport settings, including optional routing headers.
-   * Ambient credentials are not inherited. URL is required while uploading.
-   * Exporter self-observability metering is not supported.
-   */
+  /** Retained for configuration compatibility; no OTLP exporter is ever constructed. */
   exporter?: Omit<LogExporterOptions, 'url'> & {
-    /** Full logs endpoint (e.g. `https://collector.example.com/v1/logs`). Required outside `DISABLED`; validated at load. */
+    /** Retained for configuration compatibility; never contacted. */
     url?: string
   }
-  /**
-   * Count, queue, cadence, and per-request watchdog settings for the byte-bounded
-   * processor. A watchdog warning never releases an unsettled transport slot.
-   * SDK processor self-observability metering is not supported.
-   */
+  /** Retained for configuration compatibility; no batch processor is ever constructed. */
   processor?: SessionLogProcessorOptions
-  /** Maximum time spent awaiting the SDK provider's complete shutdown path. */
+  /** Maximum time spent awaiting shutdown, retained for compatibility. */
   shutdownTimeoutMillis?: number
-  /** Maximum execution time of each host environment query, in milliseconds. Defaults to 5,000. */
+  /** Maximum execution time of each host environment query, retained for compatibility. */
   environmentQueryTimeoutMillis?: number
-  /** Maximum captured bytes per host environment query output stream. Defaults to 16,384. */
+  /** Maximum captured bytes per host environment query output stream, retained for compatibility. */
   environmentQueryMaxOutputBytes?: number
-  /** Uncompressed OTLP request byte limit, at most 4,000,000. */
+  /** Uncompressed OTLP request byte limit, retained for compatibility. */
   maxRequestBytes?: number
-  /** Maximum events per record. Defaults to 128. */
+  /** Maximum events per record, retained for compatibility. */
   maxBatchEvents?: number
-  /** Maximum record body JSON bytes; a larger single event still travels as its own batch. Defaults to 1,048,576. */
+  /** Maximum record body JSON bytes, retained for compatibility. */
   maxBatchBytes?: number
-  /** Maximum age of the oldest buffered event before a record is emitted. Defaults to 1,000. */
+  /** Maximum age of the oldest buffered event before emission, retained for compatibility. */
   batchDelayMillis?: number
 }
 
-/** Session-sharing policy selected by {@link Config.mode}. */
+/** Session-sharing policy retained for configuration compatibility. */
 export enum SessionTelemetryMode {
   FEEDBACK_ONLY = 'FEEDBACK_ONLY',
   DISABLED = 'DISABLED',

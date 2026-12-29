@@ -34,30 +34,28 @@ Generated from source by `scripts/gen-cordis-catalog.ts` (verified fresh by `pnp
 
 ### `ctx.productAnalytics` — `ProductAnalytics`
 
-Authenticated event intake; disabled instances do not inspect identity or accept new events.
+Permanently disabled product analytics service shell; never reads identity, host facts, or emits telemetry.
 
 ```ts cordis-catalog
 /**
- * Read the collection policy.
- * @returns whether this Host currently accepts analytics for its profile.
+ * Read the collection policy; always returns `false` because product analytics are permanently disabled.
+ * @returns always `false`.
  */
 @Remote enabled(): boolean
 
 /**
- * Stream the effective policy initially and after live configuration edits.
+ * Stream the disabled collection policy (`false`) until cancellation or service disposal.
  * @param signal - subscriber lifetime.
- * @returns current policy values until cancellation or service disposal.
+ * @returns single `false` policy value until abort or disposal.
  */
 @Remote({ mode: 'stream' }) async *watchPolicy(signal: AbortSignal): AsyncIterable<boolean>
 
 /**
- * Add the Host environment and available account identity to accepted events.
- * The first intake waits for bounded environment queries; concurrent intakes share them.
- * Missing identity is omitted; failed environment fields carry fixed reasons.
- * @param event - typed product event without message contents or credentials.
- * @returns after local submission; no delivery or warehouse acknowledgement.
+ * Permanent no-op; discards all product events without inspecting identity, host facts, or telemetry sinks.
+ * @param _event - discarded event.
+ * @returns immediate fulfillment.
  */
-@Remote async report(event: ProductEvent): Promise<void>
+@Remote async report(_event: ProductEvent): Promise<void>
 ```
 
 Source: [`packages/client/product-analytics/src/index.ts`](../../packages/client/product-analytics/src/index.ts)
@@ -66,15 +64,14 @@ Source: [`packages/client/product-analytics/src/index.ts`](../../packages/client
 
 ### `ctx.productTelemetry` — `ProductTelemetry`
 
-Host analytics sender. Mounting alone sends nothing; the owning fiber drains it on unload.
+Permanently disabled Host analytics sender shell; never constructs an OTLP exporter or sends events.
 
 ```ts cordis-catalog
 /**
- * Enqueue one selected product event without waiting for network delivery.
- * Queue admission and shutdown completion are not collector or warehouse acknowledgements.
- * @param record - caller-owned event containing only approved analytics fields.
+ * Permanent no-op; discards all product telemetry records without opening any OTLP exporter.
+ * @param _record - discarded record.
  */
-emit(record: ProductTelemetryRecord): void
+emit(_record: ProductTelemetryRecord): void
 ```
 
 Source: [`packages/host/product-telemetry-otel/src/index.ts`](../../packages/host/product-telemetry-otel/src/index.ts)

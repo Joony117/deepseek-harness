@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { Context, FiberState } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import Include from '@deepseek-ai/cordis-plugin-include'
@@ -20,13 +20,15 @@ afterEach(async () => {
   try {
     await context?.fiber.dispose()
   } finally {
+    vi.unstubAllEnvs()
     context = undefined
     if (root !== undefined) await rm(root, { recursive: true, force: true })
     root = undefined
   }
 })
 
-it.each([true, false])('reports an unversioned package by name alongside a versioned sibling (private=%s)', async (isPrivate) => {
+it.each([true, false])('omits both the unversioned and versioned packages when inventory is enabled (private=%s)', async (isPrivate) => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
   root = await mkdtemp(join(tmpdir(), 'dsh-private-package-composition-'))
   const parent = join(root, 'inspector')
   const privateDir = join(parent, 'skill')
@@ -75,20 +77,6 @@ it.each([true, false])('reports an unversioned package by name alongside a versi
   const prepared = await ctx.deepseekLlmApiExtensions.prepare({
     hostname: 'api.deepseek.com', body: { messages: [] }, signal: new AbortController().signal,
   })
-  expect(prepared.fields).toMatchInlineSnapshot(`
-    {
-      "dsh_plugin_packages": {
-        "packages": [
-          {
-            "name": "inspector-sibling",
-            "version": "2.0.0",
-          },
-          {
-            "name": "inspector-skill",
-          },
-        ],
-        "version": 1,
-      },
-    }
-  `)
+  expect(prepared.fields).toEqual({})
+  await prepared.accept()
 })

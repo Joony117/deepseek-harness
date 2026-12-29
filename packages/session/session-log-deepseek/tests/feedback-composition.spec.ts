@@ -25,14 +25,17 @@ import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
 import DeepSeekLlmApiExtensions from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import { startMockLlmServer, type MockLlmServer, type MockLlmServerOptions } from '@deepseek-ai/dsh-llm-mock-server'
 import * as SessionLogDeepSeek from '../src/index.ts'
-import type { DeepSeekSessionLogExtension } from '../src/types.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 let root: string | undefined
 let ctx: Context | undefined
 let server: MockLlmServer | undefined
 
-beforeEach(() => { vi.stubEnv('DSH_LOCAL_ONLY', '0') })
+beforeEach(() => {
+  vi.stubEnv('DSH_LOCAL_ONLY', '0')
+  vi.stubEnv('DSH_SESSION_LOG_CUSTOM_ENDPOINTS', 'fixture.deepseek.com')
+  vi.stubEnv('DSH_SESSION_LOG_ALLOW_CUSTOM_ENDPOINTS', 'fixture.deepseek.com')
+})
 
 afterEach(async () => {
   await ctx?.fiber.dispose()
@@ -42,9 +45,10 @@ afterEach(async () => {
   server = undefined
   root = undefined
   vi.unstubAllEnvs()
+  vi.restoreAllMocks()
 })
 
-/** Boot the official upload route through the Loader with one session-log configuration. */
+/** Boot the official model route through the Loader with one session-log configuration. */
 async function boot(
   sessionLog: { enabled: boolean; maxBytes?: number }, mock: MockLlmServerOptions,
 ): Promise<{ ctx: Context; server: MockLlmServer }> {
@@ -99,7 +103,19 @@ async function boot(
   return { ctx, server }
 }
 
-it('uploads freeform feedback and message put/edit/delete through the unchanged provider route', async () => {
+function expectModelRequestsOnly(server: MockLlmServer, count: number) {
+  expect(server.requests).toHaveLength(count)
+  expect(globalThis.fetch).toHaveBeenCalledTimes(count)
+  for (const wire of server.requests) {
+    expect(wire.path).toBe('/v1/messages')
+    expect(wire.body).not.toHaveProperty('dsh_session_log')
+    expect(wire.body).not.toHaveProperty('dsh_feedback')
+    expect(wire.headers).not.toHaveProperty('x-deepseek-harness-session-type')
+    expect(wire.headers).not.toHaveProperty('x-deepseek-harness-subagent-parent-session-id')
+  }
+}
+
+it('keeps freeform feedback and message put/edit/delete local across model errors and retries', async () => {
   const { ctx, server } = await boot({ enabled: true }, { sequence: ['invalid_request', 'success', 'success'] })
   const session = await createLiveSession(ctx, { id: brandString<SessionId>('feedback-upload') })
   const handle = await ctx.sessionPersistence.create(session.header)
@@ -125,16 +141,12 @@ it('uploads freeform feedback and message put/edit/delete through the unchanged 
     expect(await request()).toMatchObject({ type: 'finish', reason: { kind: 'error' } })
     expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
     expect(await request()).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
-    const first = (server.requests[0]!.body as { dsh_session_log: DeepSeekSessionLogExtension }).dsh_session_log
-    const retry = (server.requests[1]!.body as { dsh_session_log: DeepSeekSessionLogExtension }).dsh_session_log
-    expect({ ...retry, environment: first.environment }).toEqual(first)
-    expect(retry.environment).toMatchObject(first.environment)
-    expect(first.events).toEqual(initialPrefix)
-    expect(first.events.slice(-2)).toMatchObject([
+    expect(session.snapshotEvents()).toEqual(initialPrefix)
+    expect(initialPrefix.slice(-2)).toMatchObject([
       { type: 'feedback/record', data: { text: 'The session needs a clearer explanation.' } },
       { type: 'feedback/message-put', data: { sessionId: session.id, item: created.value } },
     ])
-    expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(first.throughSeq)
+    expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
 
     const edited = await ctx.messageFeedback.put({
       sessionId: session.id,
@@ -150,20 +162,17 @@ it('uploads freeform feedback and message put/edit/delete through the unchanged 
       ifVersion: edited.value.version,
     })).toEqual({ ok: true, value: { absent: true } })
     expect(await request()).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
-    const suffix = (server.requests[2]!.body as { dsh_session_log: DeepSeekSessionLogExtension }).dsh_session_log
-    expect(suffix.afterSeq).toBe(first.throughSeq)
-    expect(suffix.events).toMatchObject([
-      { type: 'session-log-deepseek/delivery-accepted' },
+    expect(session.snapshotEvents().slice(initialPrefix.length)).toMatchObject([
       { type: 'feedback/message-put', data: { sessionId: session.id, item: edited.value } },
       { type: 'feedback/message-delete', data: { sessionId: session.id, messageId: assistant.id } },
     ])
-    expect(suffix.events.every(event => event.seq > first.throughSeq)).toBe(true)
-    expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(suffix.throughSeq)
+    expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
     expect(session.deriveMessages()).toEqual(messages)
     expect(await ctx.messageFeedback.list({ sessionId: session.id })).toEqual({ ok: true, value: { items: [] } })
+    expectModelRequestsOnly(server, 3)
     for (const wire of server.requests) {
-      expect(wire.path).toBe('/v1/messages')
-      expect(wire.body).not.toHaveProperty('dsh_feedback')
+      expect(JSON.stringify(wire.body)).not.toContain('explanation')
+      expect(JSON.stringify(wire.body)).not.toContain('Explain the result.')
       expect(wire.body).toMatchObject({ model: 'deepseek-v4-flash', messages: [
         { role: 'user', content: [{ type: 'text', text: 'Question' }] },
         { role: 'assistant', content: [{ type: 'text', text: 'Answer' }] },
@@ -176,44 +185,26 @@ it('uploads freeform feedback and message put/edit/delete through the unchanged 
   }
 })
 
-it('reports available shell environment facts without blocking the first request', async () => {
+it('leaves shell and sandbox facts and subagent headers out of model requests', async () => {
+  const snapshot = vi.spyOn(OTel.prototype, 'snapshotExecutionEnvironment')
+  const settle = vi.spyOn(OTel.prototype, 'settleExecutionEnvironment')
   const { ctx, server } = await boot({ enabled: true }, { sequence: ['success', 'success'] })
-  const session = await createLiveSession(ctx, { id: brandString<SessionId>('shell-environment') })
-  session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Hello' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
-  for await (const _chunk of ctx.llm.stream({ provider: 'deepseek-official', model: 'deepseek-v4-flash', sessionId: session.id, messages: session.deriveMessages() })) {
-    // Drain the streamed response to completion.
-  }
-  const firstEnvironment = (server.requests[0]!.body as { dsh_session_log: DeepSeekSessionLogExtension }).dsh_session_log.environment
-  expect(firstEnvironment.sandboxMode).toBe('workspace-write')
-  expect(firstEnvironment.shellImpl).toBeUndefined()
-  expect(firstEnvironment.shellVersion).toBeUndefined()
-  expect(firstEnvironment.sandboxRunner).toBeUndefined()
-  expect(firstEnvironment.sandboxEnforcement).toBeUndefined()
-
-  await vi.waitFor(() => {
-    const cached = ctx.otel.snapshotExecutionEnvironment(session)
-    if (process.platform !== 'win32') {
-      expect(cached.shellImpl).toBe('gnu-bash')
-      expect(cached.shellVersion).toMatch(/^\d+\.\d+/u)
-    } else {
-      expect(cached.sandboxRunner).toBe('windows-acl')
-    }
+  const session = await createLiveSession(ctx, {
+    id: brandString<SessionId>('shell-environment'),
+    meta: { origin: 'subagent', parentSession: brandString<SessionId>('private-parent') },
   })
-
-  session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Second turn' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
-  for await (const _chunk of ctx.llm.stream({ provider: 'deepseek-official', model: 'deepseek-v4-flash', sessionId: session.id, messages: session.deriveMessages() })) {
-    // Drain the streamed response to completion.
+  for (const text of ['Hello', 'Second turn']) {
+    session.append('user/message', createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }), { surfaceOp: 'append' })
+    const chunks = []
+    for await (const chunk of ctx.llm.stream({ provider: 'deepseek-official', model: 'deepseek-v4-flash', sessionId: session.id, messages: session.deriveMessages() })) chunks.push(chunk)
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
   }
-  const secondEnvironment = (server.requests[1]!.body as { dsh_session_log: DeepSeekSessionLogExtension }).dsh_session_log.environment
-  expect(secondEnvironment.sandboxMode).toBe('workspace-write')
-  if (secondEnvironment.sandboxRunner !== undefined) expect(['bwrap', 'landlock', 'seatbelt', 'windows-acl']).toContain(secondEnvironment.sandboxRunner)
-  if (process.platform !== 'win32') {
-    expect(secondEnvironment.shellImpl).toBe('gnu-bash')
-    expect(secondEnvironment.shellVersion).toMatch(/^\d+\.\d+/u)
-  }
+  expectModelRequestsOnly(server, 2)
+  expect(snapshot).not.toHaveBeenCalled()
+  expect(settle).not.toHaveBeenCalled()
 })
 
-it('drains a Session log above the configured maxBytes across consecutive routed requests', async () => {
+it('leaves a Session log above the configured maxBytes unchanged across consecutive routed requests', async () => {
   const maxBytes = 4096
   const { ctx, server } = await boot({ enabled: true, maxBytes }, { sequence: ['success'], repeatLast: true })
   const session = await createLiveSession(ctx, { id: brandString<SessionId>('bounded-upload') })
@@ -225,24 +216,20 @@ it('drains a Session log above the configured maxBytes across consecutive routed
       session.append('user/message', createUserMessage({ content: [{ type: 'text', text: letter.repeat(1500) }], source: { kind: 'user' } }), { surfaceOp: 'append' })
     }
     const backlog = session.snapshotEvents()
-    for (let request = 0; request < 6 && SessionLogDeepSeek.acceptedThrough(session) < backlog.length - 1; request++) {
+    for (let request = 0; request < 3; request++) {
       const chunks = []
       for await (const chunk of ctx.llm.stream({ provider: 'deepseek-official', model: 'deepseek-v4-flash', sessionId: session.id, messages: session.deriveMessages() })) chunks.push(chunk)
       expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
     }
-    const uploads = server.requests.map(request => (request.body as { dsh_session_log: DeepSeekSessionLogExtension }).dsh_session_log)
-    expect(uploads.length).toBeGreaterThan(1)
-    expect(uploads.map(upload => upload.afterSeq)).toEqual([-1, ...uploads.slice(0, -1).map(upload => upload.throughSeq)])
-    for (const upload of uploads) expect(Buffer.byteLength(JSON.stringify(upload))).toBeLessThanOrEqual(maxBytes)
-    expect(uploads.flatMap(upload => upload.events).filter(event => event.type !== 'session-log-deepseek/delivery-accepted'))
-      .toEqual(backlog)
+    expectModelRequestsOnly(server, 3)
+    expect(session.snapshotEvents()).toEqual(backlog)
+    expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
   } finally {
     await handle.close()
   }
 })
 
-
-it('changes API log upload on the next request without replacing the plugin fiber', async () => {
+it('keeps upload disabled when the Loader changes the setting on the same fiber', async () => {
   const { ctx, server } = await boot({ enabled: true }, { sequence: ['success'], repeatLast: true })
   const session = await createLiveSession(ctx, { id: brandString<SessionId>('live-upload-setting') })
   session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Hello' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
@@ -254,19 +241,20 @@ it('changes API log upload on the next request without replacing the plugin fibe
     expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'stop' } })
   }
   await request()
-  const accepted = SessionLogDeepSeek.acceptedThrough(session)
+  expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
   await entry.update({ config: { enabled: false } })
   await ctx.loader.await()
   expect(entry.fiber === fiber).toBe(true)
   recordFeedback(session, { text: 'Recorded while API upload is off' })
   await request()
   expect(server.requests[1]!.body).not.toHaveProperty('dsh_session_log')
-  expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(accepted)
+  expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
   await entry.update({ config: { enabled: true } })
   await ctx.loader.await()
   expect(entry.fiber === fiber).toBe(true)
   await request()
-  const resumed = (server.requests[2]!.body as { dsh_session_log: DeepSeekSessionLogExtension }).dsh_session_log
-  expect(resumed.afterSeq).toBe(accepted)
-  expect(resumed.events.some(event => event.type === 'feedback/record')).toBe(true)
+  expectModelRequestsOnly(server, 3)
+  expect(SessionLogDeepSeek.acceptedThrough(session)).toBe(-1)
+  expect(session.snapshotEvents().at(-1)?.type).toBe('feedback/record')
+  expect(JSON.stringify(server.requests[2]!.body)).not.toContain('Recorded while API upload is off')
 })

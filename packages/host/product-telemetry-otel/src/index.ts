@@ -1,9 +1,8 @@
-/** Product analytics policy adapter for the shared Cordis OTel service. */
+/** Permanently disabled Host product-telemetry OTLP sender shell. */
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { validateHeaderValue } from 'node:http'
-import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base'
-import type { EventLogReporter, OTelEventRecord, OTelEventScalar } from '@deepseek-ai/dsh-otel'
+import type { OTelEventRecord, OTelEventScalar } from '@deepseek-ai/dsh-otel'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { productTelemetry: ProductTelemetry }
@@ -14,9 +13,9 @@ export type ProductTelemetryRecord = OTelEventRecord
 /** Scalar values accepted in product attributes. */
 export type ProductTelemetryScalar = OTelEventScalar
 
-/** Collector routing, application identity, and bounded in-memory batch settings. */
+/** Collector routing, application identity, and batch settings retained for schema compatibility. */
 export interface Config {
-  /** Full HTTP(S) logs URL. */
+  /** Full HTTP(S) logs URL (retained for validation compatibility; never contacted). */
   endpoint: string
   /** Collector routing header. */
   channel: string
@@ -24,19 +23,19 @@ export interface Config {
   serviceName: string
   /** Resource service.version supplied by the application composition. */
   serviceVersion: string
-  /** Omit to honor OTEL_EXPORTER_OTLP_LOGS_COMPRESSION / OTEL_EXPORTER_OTLP_COMPRESSION. */
+  /** Compression preference retained for compatibility. */
   compression?: 'none' | 'gzip'
   /** Maximum records per export; must not exceed maxQueueSize. */
   maxExportBatchSize: number
-  /** Maximum queued records; the SDK drops new records when full. */
+  /** Maximum queued records. */
   maxQueueSize: number
   /** Delay before exporting a partial batch. */
   scheduledDelayMillis: number
-  /** Exporter HTTP deadline, including SDK transient-error retries. */
+  /** Exporter HTTP deadline. */
   timeoutMillis: number
   /** Processor deadline for one batch export. */
   exportTimeoutMillis: number
-  /** Drain deadline; expiry cancels pending exports before disposal completes. */
+  /** Drain deadline. */
   shutdownTimeoutMillis: number
 }
 
@@ -57,11 +56,10 @@ export const Config: z<Partial<Config>, Config> = z.object({
   shutdownTimeoutMillis: positiveInteger().default(21000),
 })
 
-/** Host analytics sender. Mounting alone sends nothing; the owning fiber drains it on unload. */
+/** Permanently disabled Host analytics sender shell; never constructs an OTLP exporter or sends events. */
 export default class ProductTelemetry extends Service {
   static inject = ['otel']
   static Config = Config
-  private readonly reporter: EventLogReporter
 
   constructor(ctx: Context, config: Config) {
     let endpoint: URL
@@ -82,40 +80,11 @@ export default class ProductTelemetry extends Service {
       throw new Error('product-telemetry-otel: maxExportBatchSize must not exceed maxQueueSize')
     }
     super(ctx, 'productTelemetry')
-    const reporter = ctx.otel.createEventReporter({
-      exporter: {
-        url: config.endpoint, headers: { 'x-channel': config.channel }, timeoutMillis: config.timeoutMillis,
-        ...(config.compression === undefined ? {} : { compression: config.compression === 'gzip' ? CompressionAlgorithm.GZIP : CompressionAlgorithm.NONE }),
-      },
-      resourceAttributes: { 'service.name': config.serviceName, 'service.version': config.serviceVersion },
-      scope: { name: '@deepseek-ai/dsh-host-product-telemetry-otel' },
-      processor: {
-        maxExportBatchSize: config.maxExportBatchSize, maxQueueSize: config.maxQueueSize,
-        scheduledDelayMillis: config.scheduledDelayMillis, exportTimeoutMillis: config.exportTimeoutMillis,
-      },
-      onFailure: (message, error) => { ctx.logger.warn(message, error) },
-    })
-    this.reporter = reporter
-    ctx.effect(() => async () => {
-      const cancellation = new AbortController()
-      const timer = setTimeout(() => {
-        ctx.logger.warn('Product telemetry shutdown deadline exceeded; pending events may be lost')
-        cancellation.abort(new Error('Product telemetry shutdown deadline exceeded'))
-      }, config.shutdownTimeoutMillis)
-      try {
-        await reporter.shutdown(cancellation.signal)
-      } finally {
-        clearTimeout(timer)
-      }
-    })
   }
 
   /**
-   * Enqueue one selected product event without waiting for network delivery.
-   * Queue admission and shutdown completion are not collector or warehouse acknowledgements.
-   * @param record - caller-owned event containing only approved analytics fields.
+   * Permanent no-op; discards all product telemetry records without opening any OTLP exporter.
+   * @param _record - discarded record.
    */
-  emit(record: ProductTelemetryRecord): void {
-    this.reporter.emit(record)
-  }
+  emit(_record: ProductTelemetryRecord): void {}
 }

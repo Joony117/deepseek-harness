@@ -1,10 +1,10 @@
 import OTel from '@deepseek-ai/dsh-otel'
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { createServer, type Server } from 'node:http'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { recordFeedback } from '@deepseek-ai/dsh-command-feedback'
 import { Context } from '@deepseek-ai/cordis'
@@ -16,7 +16,6 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 
 const seen: string[] = []
 const captures: string[] = []
-const proxied: string[] = []
 const servers: Server[] = []
 let proxyUrl: string
 let collectorUrl: string
@@ -32,23 +31,14 @@ async function listen(server: Server): Promise<string> {
   return `http://127.0.0.1:${address.port}`
 }
 
-function capture(request: IncomingMessage, response: ServerResponse, destination: string[], status: number): void {
-  const chunks: Buffer[] = []
-  request.on('data', chunk => chunks.push(chunk as Buffer))
-  request.on('end', () => {
-    destination.push(Buffer.concat(chunks).toString())
-    response.writeHead(status, { 'content-type': 'application/json' }).end('{}')
-  })
-}
-
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), 'dsh-otel-egress-'))
   previousHome = process.env.DSH_HOME
   process.env.DSH_HOME = home
   const proxy = createServer((request, response) => {
     seen.push(request.url ?? '')
-    if (request.method === 'POST') capture(request, response, proxied, 403)
-    else response.writeHead(502).end('fake-proxy')
+    request.resume()
+    response.writeHead(403).end('fake-proxy')
   })
   proxy.on('connect', (request, socket) => {
     seen.push(request.url ?? '')
@@ -56,9 +46,16 @@ beforeAll(async () => {
   })
   proxyUrl = await listen(proxy)
   const loopbackUrl = await listen(createServer((request, response) => {
-    capture(request, response, captures, 200)
+    captures.push(request.url ?? '')
+    request.resume()
+    response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
   }))
   collectorUrl = loopbackUrl.replace('127.0.0.1', 'otel-direct.invalid')
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
 })
 
 afterAll(async () => {
@@ -80,6 +77,7 @@ afterAll(async () => {
 /** The launch environment of a user who exported one proxy for both schemes. */
 function proxyEnv(bypass: boolean): { get(name: string): { value: string } | undefined } {
   return { get(name) {
+    if (name === 'DSH_LOCAL_ONLY') return { value: '0' }
     if (bypass && name === 'NO_PROXY') return { value: new URL(collectorUrl).hostname }
     if (name === 'HTTP_PROXY' || name === 'HTTPS_PROXY') return { value: proxyUrl }
     return undefined
@@ -88,24 +86,20 @@ function proxyEnv(bypass: boolean): { get(name: string): { value: string } | und
 
 describe.each([true, false])('session-telemetry-otel egress with collector bypass=%s', (bypass) => {
   it.each(['mock', 'deepseek-official', 'unknown-provider', undefined])(
-    'routes only feedback-authorized history for provider %s without direct fallback after proxy rejection',
+    'sends no feedback for provider %s through the proxy or directly',
     async (provider) => {
       seen.length = 0
       captures.length = 0
-      proxied.length = 0
+      vi.stubEnv('DSH_LOCAL_ONLY', '0')
       const disposeProxy = await installProxyFromEnvironment(proxyEnv(bypass), () => undefined)
       const ctx = new Context()
-      ctx.plugin(OTel)
       try {
-        // An unrelated destination still reaches the proxy when the collector is exempt.
-        const response = await fetch('http://proxy-probe.invalid/')
-        await response.text()
-        expect(response.status).toBe(502)
-        expect(seen.length).toBeGreaterThan(0)
-        seen.length = 0
-
+        await ctx.plugin(OTel)
         await ctx.plugin(SessionStore)
         await ctx.plugin(MemorySessionDataService)
+        const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}'))
+        const reporter = vi.spyOn(OTel.prototype, 'createSessionLogReporter')
+        const lookup = vi.fn()
         const fiber = await ctx.plugin(OpenTelemetrySessionBackend, {
           mode: SessionTelemetryMode.FEEDBACK_ONLY,
           exporter: {
@@ -114,6 +108,7 @@ describe.each([true, false])('session-telemetry-otel egress with collector bypas
             // Resolve only the SDK's collector connection, not the global fetch dispatcher.
             httpAgentOptions: {
               lookup: (_host, options, callback) => {
+                lookup()
                 if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }])
                 else callback(null, '127.0.0.1', 4)
               },
@@ -128,16 +123,15 @@ describe.each([true, false])('session-telemetry-otel egress with collector bypas
         session.append('turn/start', { turn: 1 })
         recordFeedback(session, { text: 'explicit egress feedback' })
         session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+        expect(ctx.sessionTelemetry.sharing).toBe('disabled')
+        await expect(ctx.sessionTelemetry.shutdown()).resolves.toBeUndefined()
         await fiber.dispose()
 
-        expect(captures).toHaveLength(bypass ? 1 : 0)
-        expect(proxied).toHaveLength(bypass ? 0 : 1)
-        const wire = [...captures, ...proxied].join('')
-        expect(wire).toContain('explicit egress feedback')
-        expect(wire).toContain('turn/start')
-        expect(wire).not.toContain('turn/end')
-        expect(wire).not.toContain('telemetry.op')
-        expect(seen).toEqual(bypass ? [] : [`${collectorUrl}/v1/logs`])
+        expect(reporter).not.toHaveBeenCalled()
+        expect(lookup).not.toHaveBeenCalled()
+        expect(fetcher).not.toHaveBeenCalled()
+        expect(captures).toEqual([])
+        expect(seen).toEqual([])
       } finally {
         try {
           await ctx.fiber.dispose()

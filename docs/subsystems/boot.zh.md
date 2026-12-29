@@ -666,21 +666,19 @@ Source: [`packages/boot/app-boot/src/profile-context.ts`](../../packages/boot/ap
 
 ### `ctx.remoteConfig` — `RemoteConfig`
 
-Background retrieval backed by a versioned storage domain.
+Permanently offline remote-config service shell; never reads anonymous IDs, timers, or network endpoints.
 
 ```ts cordis-catalog
 /**
- * Read without I/O. Later reads may return different values; existing snapshots remain immutable.
- * @see [Reading and subscribing](https://github.com/deepseek-ai/deepseek-harness/blob/HEAD/packages/boot/remote-config/README.md#reading-and-subscribing)
- * @returns Current immutable snapshot. For cached settings, the fetch time comes from the saved record.
+ * Return the immutable local default snapshot without I/O or network traffic.
+ * @returns Immutable local default snapshot.
  */
 get(): RemoteConfigSnapshot
 
 /**
- * Deliver the current snapshot immediately, then the first usable configuration and changes to known feature values.
- * @param listener Receives an immutable snapshot. Delivery does not wait for asynchronous callbacks.
- * @returns A disposer that stops delivery for this subscription.
- * @see [Reading and subscribing](https://github.com/deepseek-ai/deepseek-harness/blob/HEAD/packages/boot/remote-config/README.md#reading-and-subscribing)
+ * Deliver the immutable local default snapshot once without starting background polling.
+ * @param listener Receives the immutable default snapshot.
+ * @returns A no-op disposer.
  */
 subscribe(listener: (snapshot: RemoteConfigSnapshot) => void | Promise<void>): () => void
 ```
