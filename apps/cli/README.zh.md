@@ -58,6 +58,8 @@ profile 目录包含一个 `package.json`（记录树外插件依赖，以及 pr
 
 `@deepseek-ai/dsh/profile-boot` 导出向 Desktop Host 提供共享 profile 生命周期。已解析的应用 profile 为运行时包解析指定自己的安装锚点，同时沿用 Harness home patch、代理环境、遥测开关、patch 热重载和有界关闭。
 
+profile 默认[仅允许回环出站连接](../../packages/util/http-proxy/README.zh.md)。设置 `DSH_EGRESS_ALLOW_HOSTS` 可放行指定目标，设置 `DSH_LOCAL_ONLY=0` 可允许远程连接。运行期间启动器清除 `DSH_USER_AGENT_SUFFIX`，只有将 `DSH_SEND_PROFILE_USER_AGENT` 设为 `1` 或 `true` 才会添加 `dsh-profile/<编码后的名称>`。请在启动前通过进程环境设置这些开关。
+
 打包安装通过同一个 `runCli()` 入口传入包管理器可执行文件。Desktop 载体还会启用其已初始化 profile 的插件操作；npm 启动不传入这些选项。安装包提供的包管理环境仅用于插件包操作；调用目录、普通 profile 选择与 agent shell 的 PATH 保留 CLI 语义。
 
 [Web 失败矩阵](tests/profiles/web/tests/web-failure-matrix.expected.e2e.ts)在 `test:expected` 中通过构建后的 CLI 验证启动失败与启用 `awaitWriteFinish` 的原生配置 HMR。它不调用模型 API，而是检查经过认证的 HTTP 响应、诊断、恢复、进程退出与 dispose；[启动验收测试](tests/profiles/web/tests/web-best-effort-startup.expected.e2e.ts)还覆盖随附 Web 的必需依赖与端口冲突。

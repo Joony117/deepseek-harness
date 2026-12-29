@@ -5,6 +5,7 @@ const constructed = vi.hoisted(() => [] as { kind: string; options: Record<strin
 
 vi.mock('undici', () => {
   class StubDispatcher {
+    compose(): this { return this }
     async close(): Promise<void> {}
   }
   class Agent extends StubDispatcher {

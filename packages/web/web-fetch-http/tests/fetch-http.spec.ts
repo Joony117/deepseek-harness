@@ -22,6 +22,7 @@ const limits: HttpFetchLimits = {
   timeoutMs: 5_000,
   maxRedirects: 5,
   userAgent: 'test-agent/1.0',
+  allowPrivateAddresses: true,
 }
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void
@@ -503,10 +504,21 @@ describe('HttpFetchProvider body cancellation on error paths', () => {
 })
 
 describe('web-fetch-http plugin registration', () => {
+  it('denies local resources in the default plugin configuration', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(WebRuntime, { fetchProvider: LOCAL_FETCH_PROVIDER_ID })
+      await ctx.plugin(fetchPlugin, {})
+      await expect(ctx.web.fetch({ url: base })).rejects.toMatchObject({ code: 'WEB_BLOCKED_URL' })
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('registers the provider into ctx.web (HMR-safe)', async () => {
     const ctx = new Context()
     await ctx.plugin(WebRuntime, { fetchProvider: LOCAL_FETCH_PROVIDER_ID })
-    const fiber = await ctx.plugin(fetchPlugin, {})
+    const fiber = await ctx.plugin(fetchPlugin, { allowPrivateAddresses: true })
     await expect(ctx.web.fetch({ url: `${base}/` }))
       .resolves.toMatchObject({ statusCode: 200 })
     await fiber.dispose()
@@ -556,7 +568,7 @@ describe('web-fetch-http plugin registration', () => {
   it('accepts maxRedirects: 0 (follow no redirects) as valid config', async () => {
     const ctx = new Context()
     await ctx.plugin(WebRuntime, { fetchProvider: LOCAL_FETCH_PROVIDER_ID })
-    const fiber = await ctx.plugin(fetchPlugin, { maxRedirects: 0 })
+    const fiber = await ctx.plugin(fetchPlugin, { maxRedirects: 0, allowPrivateAddresses: true })
     await expect(ctx.web.fetch({ url: `${base}/` }))
       .resolves.toMatchObject({ statusCode: 200 })
     await fiber.dispose()

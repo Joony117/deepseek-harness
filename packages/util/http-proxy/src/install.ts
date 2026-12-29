@@ -2,12 +2,12 @@
  * Proxy installation: the transport half of this package. It owns undici's global dispatcher and the
  * process-wide record of which policy is active.
  *
- * `undici` is imported dynamically so the pure {@link ProxyPolicy} half stays loadable where no Node
- * transport exists, matching how `dsh-web-fetch-http` defers its own transport import.
+ * The pure {@link ProxyPolicy} module stays independent of Node transports.
  * @module @deepseek-ai/dsh-http-proxy/install
  */
 
-import type { Dispatcher, Pool } from 'undici'
+import type { buildConnector, Dispatcher, Pool } from 'undici'
+import { checkOrigin, guardOrigin, installHttpCheck } from './egress-guard.ts'
 import {
   isSupportedProxyUrl,
   POLICY_ENV_NAMES,
@@ -76,8 +76,10 @@ function h2Options(options: DispatcherOptions): { readonly allowH2?: boolean } {
  *
  * @param url - the request URL.
  * @returns the proxied route with its proxy URL and dispatcher, or the direct route.
+ * @throws when the active local-only or proxy policy denies the URL.
  */
 export function proxyRouteFor(url: URL): ProxyRoute {
+  checkOrigin(url)
   const policy = active
   const dispatcher = installed
   if (policy === undefined || dispatcher === undefined) return DIRECT_ROUTE
@@ -150,12 +152,10 @@ function writeProxyEnv(values: Readonly<Record<string, string | undefined>>): ()
  * Build the global dispatcher for one policy.
  *
  * Routing runs through {@link proxyForUrl} per origin, so `fetch` and every caller that asks where a
- * URL goes read the same answer from the same matcher. undici's `EnvHttpProxyAgent` cannot express
- * this policy: with no `HTTPS_PROXY` present it reuses the HTTP proxy for `https:`, which would
- * tunnel a scheme this package deliberately keeps direct after refusing the SOCKS or malformed URL
- * the user named for it — the route and the diagnostic would then disagree.
+ * URL goes read the same answer from the same matcher. A rejected slot blocks the request
+ * before the dispatcher can construct either a direct connection or a tunnel.
  *
- * @param policy - the policy to route by; it must proxy at least one scheme.
+ * @param policy - the resolved routing policy.
  * @param options - optional dispatcher overrides; `allowH2` unset keeps undici's own default.
  * @returns the dispatcher to install, owning every per-origin agent its factory created.
  */
@@ -170,14 +170,34 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
     factory(origin, passedOptions) {
       // undici declares this parameter as `Object`, discarding the pool options it actually passes.
       const passed = passedOptions as Pool.Options
-      const proxy = proxyForUrl(policy, new URL(origin.toString()))
-      if (proxy !== undefined) return new ProxyAgent({ ...passed, uri: proxy, ...h2 })
+      const target = new URL(origin)
+      const proxy = proxyForUrl(policy, target)
+      if (proxy !== undefined) {
+        const proxyUrl = new URL(proxy)
+        if (proxyUrl.protocol !== 'http:' || target.protocol !== 'http:') {
+          return new ProxyAgent({ ...passed, uri: proxy, ...h2 })
+        }
+        // For plain forwarding undici otherwise passes the origin Host as the socket name
+        // and substitutes the proxy IP in a custom lookup. Check the actual proxy host/port.
+        return new ProxyAgent({
+          ...passed, uri: proxy, ...h2,
+          factory(proxyOrigin, settings) {
+            const { connect } = settings as { connect: buildConnector.connector }
+            return new Pool(proxyOrigin, {
+              ...settings as Pool.Options, allowH2: false,
+              connect(options, callback) {
+                connect({ ...options, servername: options.hostname }, callback)
+              },
+            })
+          },
+        })
+      }
       // What undici's own default factory builds for these options, which `factory` replaces
       // wholesale. It reaches for a bare `Client` only at `connections: 1`, an option this
       // dispatcher never carries: it is constructed with undici's defaults.
       return new Pool(origin, { ...passed, ...h2 })
     },
-  })
+  }).compose(guardOrigin)
 }
 
 /**
@@ -216,7 +236,7 @@ async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOption
     const restoreEnv = inheritedProxyEnv === undefined ? undefined : writeProxyEnv(inheritedProxyEnv)
     const undici = await import('undici')
     const previous = undici.getGlobalDispatcher()
-    const direct = new undici.Agent(h2Options(options))
+    const direct = new undici.Agent(h2Options(options)).compose(guardOrigin)
     undici.setGlobalDispatcher(direct)
     active = policy
     installed = undefined
@@ -228,16 +248,22 @@ async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOption
       await direct.close()
     }
   }
-  const restoreEnv = applyPolicyEnv(policy)
   const { getGlobalDispatcher, setGlobalDispatcher } = await import('undici')
   const previousDispatcher = getGlobalDispatcher()
   const previousInstalled = installed
   const agent = await createPolicyDispatcher(policy, options)
+  const restoreEnv = applyPolicyEnv(policy)
+  // Native agents do not use the undici dispatcher. Prevent rejected slots from
+  // becoming direct connections there, even when a caller has its own agent.
+  const releaseHttp = policy.blockedSchemes === undefined ? undefined : installHttpCheck((url) => {
+    if (active === policy) proxyForUrl(policy, url)
+  })
   setGlobalDispatcher(agent)
   active = policy
   installed = agent
   return async () => {
     setGlobalDispatcher(previousDispatcher)
+    releaseHttp?.()
     active = previousPolicy
     installed = previousInstalled
     restoreEnv()
@@ -273,8 +299,8 @@ async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOption
  * The flag is withheld when a proxy value the child receives is one this package refused. Node
  * parses `HTTP_PROXY` and `HTTPS_PROXY` under that flag before running the program, and exits on a
  * scheme other than `http:` or `https:` — so a SOCKS value kept for `curl` would stop every Node
- * child from starting. Without the flag such a child connects directly, as this process already
- * reported for that scheme, and `curl` still reads the value it was kept for.
+ * child from starting. Without the flag a child may connect directly. The parent's
+ * fail-closed routing and socket checks do not extend to child processes.
  *
  * Only pass this environment to trusted child processes. Proxy URLs may contain credentials.
  *
@@ -294,7 +320,8 @@ export function proxyEnvironmentForChild(): Readonly<Record<string, string | und
     for (const name of names) overlay[name] = named ? inherited[name] : resolved
   }
   const parsedByNode = [...POLICY_ENV_NAMES.httpProxy, ...POLICY_ENV_NAMES.httpsProxy]
-  if (parsedByNode.some(name => overlay[name] !== undefined && !isSupportedProxyUrl(overlay[name]))) {
+  if (policy.blockedSchemes !== undefined ||
+    parsedByNode.some(name => overlay[name] !== undefined && !isSupportedProxyUrl(overlay[name]))) {
     delete overlay.NODE_USE_ENV_PROXY
   }
   return overlay
@@ -307,9 +334,8 @@ export function proxyEnvironmentForChild(): Readonly<Record<string, string | und
  * launcher does all three in sequence before the first plugin mounts, and a policy resolved but not
  * installed routes nothing.
  *
- * A value the environment supplies but this package cannot use is reported and skipped rather than
- * thrown: the variable may have been exported for another tool, and a proxy the harness cannot use
- * must not stop the agent from starting.
+ * A rejected proxy is reported at startup. Only non-bypassed requests using a rejected
+ * slot fail, so no network connection is needed to start the application.
  *
  * @param env - the launch environment, whose own layering already prefers real variables over `.env` files.
  * @param report - receives one message per rejected value, in the order the values were considered.
@@ -329,7 +355,7 @@ export async function installProxyFromEnvironment(
 /**
  * Build a dispatcher for callers that need their own transport choices without replacing the
  * process-wide dispatcher. It routes by the environment's resolved policy and carries the same
- * matcher the global install does, so a per-call dispatcher never disagrees with the launcher.
+ * matcher the global install does. Rejected slots fail at dispatch, after bypass matching.
  *
  * The caller owns the dispatcher and closes it once its last request finishes; one dispatcher
  * shared across a caller's requests keeps its connection pools.
@@ -346,7 +372,7 @@ export async function createRouteDispatcher(
   const dispatcher = policy.source === 'none'
     ? await (async () => {
       const { Agent } = await import('undici')
-      return new Agent(h2Options(options))
+      return new Agent(h2Options(options)).compose(guardOrigin)
     })()
     : await createPolicyDispatcher(policy, options)
   return dispatcher

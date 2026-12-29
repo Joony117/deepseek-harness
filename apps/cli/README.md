@@ -58,6 +58,8 @@ Production runs require built package and frontend artifacts. From the repositor
 
 The `@deepseek-ai/dsh/profile-boot` export provides the shared profile lifecycle to the Desktop host. A resolved application profile supplies its own installation anchor for runtime package resolution while retaining the Harness home patch, proxy environment, telemetry switch, patch reload, and bounded shutdown.
 
+Profiles default to [loopback-only outbound connections](../../packages/util/http-proxy/README.md). Set `DSH_EGRESS_ALLOW_HOSTS` to permit selected destinations or `DSH_LOCAL_ONLY=0` to allow remote connections. The launcher clears `DSH_USER_AGENT_SUFFIX` for the run unless `DSH_SEND_PROFILE_USER_AGENT` is `1` or `true`, which adds `dsh-profile/<encoded-name>`. Set these switches in the process environment before launch.
+
 Packaged installations call the same `runCli()` entry with their package-manager executable. The Desktop carrier also enables plugin operations for its initialized profile; npm launches omit these options. Installation-owned package environments apply only to plugin package operations; the invoking directory, ordinary profile selection, and agent-shell PATH retain their CLI meanings.
 
 The [Web failure matrix](tests/profiles/web/tests/web-failure-matrix.expected.e2e.ts) runs the built CLI through startup failures and native configuration HMR with `awaitWriteFinish` enabled in `test:expected`. It verifies authenticated HTTP responses, diagnostics, recovery, process exits, and disposal without model API calls; the [startup acceptance](tests/profiles/web/tests/web-best-effort-startup.expected.e2e.ts) also covers the shipped required Web dependencies and port conflicts.

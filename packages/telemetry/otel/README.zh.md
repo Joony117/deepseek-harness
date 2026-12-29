@@ -48,7 +48,9 @@ base bundle 挂载 `@deepseek-ai/dsh-otel`。独立组合必须在注入 `otel` 
 
 普通通道使用 SDK 按条数聚合。Session 通道保证未压缩请求不超过 4,000,000 字节，并接受调用方的两种记录格式。`reportSessionLog` 每条完整事件一个记录，包含 `eventName: "session-log"`、`sessionId` 和 JSON 字符串 `content`。`reportSessionLogBatch` 每次连续的单 Session 投递批次一个记录：attributes 携带 `session.id`、`session.format_version`、会话 header 存在时的 `session.cwd` / `session.parent_id` / `session.seed_length`，以及 `delivery.*` 游标区间（`batch_id`、`after_seq`、`through_seq`、`event_count`、`purpose`），body 为 JSON 字符串 `{"events":[...]}`，其中每个事件与 DeepSeek 会话日志线上事件一致：`seq`、`time`、`type`、`data`，以及可选的 `surfaceOp` / `sourceEventSeqs`。`serializeSessionLogEvent` 产出一个事件的规范线上文本，调用方也用它计量批次字节。字节限制、单条拒绝、串行传输结束和关闭行为见 [Session 适配器](../../session/session-telemetry-otel/README.zh.md)。Session 通道不会与普通事件共享请求或队列。
 
-Header 显式提供。服务不会附加 channel header，也不继承环境中的授权 header 或 TLS 身份。Agent factory 配置返回的 agent，包括 keepAlive。普通事件通道在关闭时销毁自己的 agent；factory 必须为每个通道提供独立 agent。每个调用方提供 scope 名称和版本，因此共享传输不会改变事件归属。
+普通事件与会话批次都通过 [HTTP 代理策略](../../util/http-proxy/README.zh.md) 选择收集器路由。路由被拒绝时停止创建导出器。代理路由使用按所选代理配置的专用 Node agent。自定义 agent 工厂仅用于直连，且必须为每个通道提供独立的 agent。普通事件通道在关闭时销毁自己的 agent。
+
+请求头由调用方显式提供。服务不添加通道标头，也不继承环境中的授权标头或 TLS 身份。每个调用方提供自己的 scope 名称和版本。
 
 <a id="understand-the-implementation"></a>
 ## 理解实现

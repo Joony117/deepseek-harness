@@ -8,6 +8,15 @@
  * @module @deepseek-ai/dsh-http-proxy/policy
  */
 
+import { HarnessError } from '@deepseek-ai/dsh-error'
+
+/** A configured proxy cannot route the requested scheme. The message omits the proxy URL. */
+export class HttpProxyError extends HarnessError {
+  constructor(reason: string) {
+    super(reason, 'HTTP_PROXY_BLOCKED')
+  }
+}
+
 /**
  * The one thing resolution needs from an environment: a name in, the winning value out. The
  * launcher's snapshot satisfies this structurally and is passed unchanged, so this module names no
@@ -65,9 +74,11 @@ const SOCKS_PROTOCOLS = new Set(['socks:', 'socks4:', 'socks4a:', 'socks5:', 'so
  * an environment they may not share.
  */
 export interface ProxyPolicy {
-  /** Proxy for `http:` origins, or absent for a direct connection. Always a validated `http(s):` URL. */
+  /** Rejected winning slots, indexed by destination scheme. Bypasses still take precedence. */
+  readonly blockedSchemes?: Readonly<{ http?: string; https?: string }>
+  /** Validated proxy URL for HTTP origins, when configured. */
   readonly httpProxy?: string
-  /** Proxy for `https:` origins, or absent for a direct connection. Always a validated `http(s):` URL. */
+  /** Validated proxy URL for HTTPS origins, when configured. */
   readonly httpsProxy?: string
   /** The bypass list, already merged with {@link LOOPBACK_NO_PROXY}. Empty when nothing is bypassed. */
   readonly noProxy: string
@@ -80,7 +91,7 @@ export const DIRECT_POLICY: ProxyPolicy = { noProxy: '', source: 'none' }
 
 /** Why one candidate proxy value was not used. Callers decide whether this warns or fails the load. */
 export interface ProxyDiagnostic {
-  /** `socks` for a SOCKS or PAC URL this package cannot route; `invalid` for anything unparseable. */
+  /** `socks` for a SOCKS proxy, `invalid` for malformed URLs and other unsupported schemes. */
   readonly kind: 'socks' | 'invalid'
   /** The environment variable that supplied the rejected value. */
   readonly origin: string
@@ -117,14 +128,10 @@ function readEnv(
   return undefined
 }
 
-/**
- * What one environment variable supplied. A rejected slot is distinct from an absent
- * one: the user named a proxy for that scheme, so falling back to another scheme's proxy would route
- * the request somewhere they never asked for while the diagnostic said it stayed direct.
- */
+/** A rejected candidate stops fallback just like a usable one. */
 type ProxyCandidate =
   | { readonly kind: 'accepted'; readonly value: string }
-  | { readonly kind: 'rejected' }
+  | { readonly kind: 'rejected'; readonly reason: string }
   | { readonly kind: 'absent' }
 
 /** A slot nobody filled. */
@@ -142,30 +149,26 @@ function acceptProxyUrl(
   diagnostics: ProxyDiagnostic[],
 ): ProxyCandidate {
   if (candidate === undefined) return ABSENT
+  function reject(name: string, kind: ProxyDiagnostic['kind'], detail: string): ProxyCandidate {
+    const reason = `${name} ${detail}. Direct fallback is disabled. Set an http:// or https:// proxy URL.`
+    diagnostics.push({ kind, origin: name, message: reason })
+    return { kind: 'rejected', reason }
+  }
   const parsed = URL.parse(candidate.value)
-  if (parsed === null) {
-    diagnostics.push({
-      kind: 'invalid',
-      origin: candidate.name,
-      message: `${candidate.name} is not a valid URL; connecting directly`,
-    })
-    return { kind: 'rejected' }
+  if (parsed === null || !/^[a-z][a-z\d+.-]*:\/\/[^/\\?#\s]/i.test(candidate.value)) {
+    return reject(candidate.name, 'invalid', 'is not a valid URL')
   }
   if (SOCKS_PROTOCOLS.has(parsed.protocol)) {
-    diagnostics.push({
-      kind: 'socks',
-      origin: candidate.name,
-      message: `${candidate.name} names a SOCKS proxy, which is not supported; connecting directly for that scheme — set an http:// or https:// proxy URL instead`,
-    })
-    return { kind: 'rejected' }
+    return reject(candidate.name, 'socks', 'names a SOCKS proxy, which is not supported')
   }
   if (!SUPPORTED_PROTOCOLS.has(parsed.protocol)) {
-    diagnostics.push({
-      kind: 'invalid',
-      origin: candidate.name,
-      message: `${candidate.name} uses the unsupported ${parsed.protocol}// scheme; connecting directly for that scheme — set an http:// or https:// proxy URL instead`,
-    })
-    return { kind: 'rejected' }
+    return reject(candidate.name, 'invalid', `uses the unsupported ${parsed.protocol}// scheme`)
+  }
+  try {
+    decodeURIComponent(parsed.username)
+    decodeURIComponent(parsed.password)
+  } catch {
+    return reject(candidate.name, 'invalid', 'has invalid credential encoding')
   }
   return { kind: 'accepted', value: candidate.value }
 }
@@ -178,22 +181,12 @@ function acceptProxyUrl(
  * @returns true when the URL would be accepted.
  */
 export function isSupportedProxyUrl(value: string): boolean {
-  const parsed = URL.parse(value)
-  return parsed !== null && SUPPORTED_PROTOCOLS.has(parsed.protocol)
+  return acceptProxyUrl({ value, name: 'proxy' }, []).kind === 'accepted'
 }
 
-/**
- * Resolve one scheme's proxy from its own slot, then the fallbacks — but only when the scheme's own
- * slot was empty. A rejected slot keeps that scheme direct, so the diagnostic and the route agree.
- *
- * @param own - what the scheme's own name supplied.
- * @param fallbacks - values to try in order when `own` is absent.
- * @returns the proxy URL for that scheme, or `undefined` for a direct connection.
- */
-function resolveScheme(own: ProxyCandidate, ...fallbacks: (string | undefined)[]): string | undefined {
-  if (own.kind === 'accepted') return own.value
-  if (own.kind === 'rejected') return undefined
-  return fallbacks.find(value => value !== undefined)
+/** The first configured slot wins, including a rejection. */
+function resolveScheme(...candidates: ProxyCandidate[]): ProxyCandidate {
+  return candidates.find(candidate => candidate.kind !== 'absent') ?? ABSENT
 }
 
 /**
@@ -220,7 +213,7 @@ function withLoopback(noProxy: string | undefined): string {
  * @param entry - one already-trimmed bypass entry.
  * @returns the entry's host and, when it carries one, its port.
  */
-function splitHostPort(entry: string): { host: string; port?: string } {
+export function splitHostPort(entry: string): { host: string; port?: string } {
   if (entry.startsWith('[')) {
     const close = entry.indexOf(']')
     if (close !== -1) {
@@ -280,7 +273,8 @@ export function bypassesProxy(noProxy: string, url: URL): boolean {
   // `URL.hostname` keeps the brackets around an IPv6 literal, while a bypass entry may be written
   // either way, so both sides are unbracketed before they are compared.
   const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase()
-  const port = url.port !== '' ? url.port : url.protocol === 'https:' ? '443' : '80'
+  const defaultPort = url.protocol === 'https:' ? '443' : '80'
+  const port = url.port || defaultPort
   for (const raw of noProxy.split(/[,\s]+/)) {
     const entry = raw.trim().toLowerCase()
     if (entry === '') continue
@@ -306,18 +300,18 @@ export function bypassesProxy(noProxy: string, url: URL): boolean {
 export function resolveProxyPolicy(env: EnvLookup): ProxyResolution {
   const diagnostics: ProxyDiagnostic[] = []
   const all = acceptProxyUrl(readEnv(env, 'all_proxy'), diagnostics)
-  const allValue = all.kind === 'accepted' ? all.value : undefined
-  const envHttp = acceptProxyUrl(readEnv(env, 'http_proxy'), diagnostics)
-  const envHttps = acceptProxyUrl(readEnv(env, 'https_proxy'), diagnostics)
-  const httpProxy = resolveScheme(envHttp, allValue)
-  // HTTPS falls back to the HTTP proxy last, matching undici — but never past a value the user named
-  // for HTTPS and this package refused.
-  const httpsProxy = resolveScheme(envHttps, allValue, httpProxy)
-  if (httpProxy === undefined && httpsProxy === undefined) return { policy: DIRECT_POLICY, diagnostics }
+  const http = resolveScheme(acceptProxyUrl(readEnv(env, 'http_proxy'), diagnostics), all)
+  const https = resolveScheme(acceptProxyUrl(readEnv(env, 'https_proxy'), diagnostics), all, http)
+  if (http.kind === 'absent' && https.kind === 'absent') return { policy: DIRECT_POLICY, diagnostics }
+  const blockedSchemes = {
+    ...http.kind === 'rejected' ? { http: http.reason } : {},
+    ...https.kind === 'rejected' ? { https: https.reason } : {},
+  }
   return {
     policy: {
-      ...httpProxy === undefined ? {} : { httpProxy },
-      ...httpsProxy === undefined ? {} : { httpsProxy },
+      ...http.kind === 'accepted' ? { httpProxy: http.value } : {},
+      ...https.kind === 'accepted' ? { httpsProxy: https.value } : {},
+      ...Object.keys(blockedSchemes).length === 0 ? {} : { blockedSchemes },
       noProxy: withLoopback(readEnv(env, 'no_proxy')?.value),
       source: 'env',
     },
@@ -328,16 +322,18 @@ export function resolveProxyPolicy(env: EnvLookup): ProxyResolution {
 /**
  * Resolve which proxy one URL goes through under a policy.
  *
- * This is the single answer both the installed dispatcher and `dsh-web-fetch-http` consult, so a URL
- * can never be pinned to a resolved address by one and tunnelled by the other.
+ * Callers that pin an address use this same decision to select a direct socket or a proxy tunnel.
  *
  * @param policy - the active policy.
  * @param url - the request URL.
  * @returns the proxy URL to tunnel through, or `undefined` for a direct connection.
+ * @throws HttpProxyError when the configured slot for a non-bypassed destination was rejected.
  */
 export function proxyForUrl(policy: ProxyPolicy, url: URL): string | undefined {
-  const proxy = url.protocol === 'https:' ? policy.httpsProxy : url.protocol === 'http:' ? policy.httpProxy : undefined
-  if (proxy === undefined) return undefined
-  if (isLoopbackHost(url.hostname)) return undefined
-  return bypassesProxy(policy.noProxy, url) ? undefined : proxy
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  if (isLoopbackHost(url.hostname) || bypassesProxy(policy.noProxy, url)) return undefined
+  const scheme = url.protocol === 'https:' ? 'https' : 'http'
+  const reason = policy.blockedSchemes?.[scheme]
+  if (reason !== undefined) throw new HttpProxyError(reason)
+  return scheme === 'https' ? policy.httpsProxy : policy.httpProxy
 }

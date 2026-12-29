@@ -38,6 +38,8 @@ export interface Config {
   timeoutMs?: number
   /** Maximum number of same-origin redirect hops to follow. */
   maxRedirects?: number
+  /** Allow private and local destinations. The profile's egress policy still applies. */
+  allowPrivateAddresses?: boolean
   /** `User-Agent` header sent on every request. */
   userAgent?: string
 }
@@ -48,6 +50,7 @@ export const Config: z<Config> = z.object({
   timeoutMs: z.number().default(30_000),
   maxRedirects: z.number().default(5),
   userAgent: z.string().default(DEFAULT_USER_AGENT),
+  allowPrivateAddresses: z.boolean().default(false),
 })
 
 /** Complete config after schemastery applies every field default. */
@@ -89,6 +92,7 @@ export function apply(ctx: Context, config: Config): void {
     timeoutMs: resolved.timeoutMs,
     maxRedirects: resolved.maxRedirects,
     userAgent: resolved.userAgent,
+    allowPrivateAddresses: resolved.allowPrivateAddresses,
   }
   ctx.web.registerFetchProvider(new HttpFetchProvider(limits))
 }

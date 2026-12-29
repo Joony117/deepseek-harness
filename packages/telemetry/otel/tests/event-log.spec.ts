@@ -2,6 +2,7 @@ import { Agent, createServer, type RequestListener } from 'node:http'
 import { Agent as HttpsAgent } from 'node:https'
 import { once } from 'node:events'
 import { afterEach, expect, it, vi } from 'vitest'
+import { HttpProxyError, installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { EventLogReporter, type EventLogOptions } from '../src/event-log.ts'
 
 const cleanup: (() => Promise<void>)[] = []
@@ -37,6 +38,32 @@ function reporter(url: string, exporter: Partial<EventLogOptions['exporter']> = 
   return { sender, onFailure }
 }
 const event = { eventName: 'synthetic', body: 'Synthetic test', timestamp: 1_800_000_000_000 }
+
+it('sends ordinary events through the configured HTTP proxy before any direct agent factory', async () => {
+  const seen: string[] = []
+  const proxy = await collector((req, res) => {
+    seen.push(`${req.method} ${req.url}`)
+    req.resume()
+    req.on('end', () => { res.end('{}') })
+  })
+  cleanup.push(await installProxyFromEnvironment({
+    get: name => name === 'HTTP_PROXY' ? { value: new URL(proxy).origin } : undefined,
+  }, () => undefined))
+  const custom = vi.fn(() => new Agent())
+  const { sender, onFailure } = reporter('http://collector.invalid/v1/logs', { httpAgentOptions: custom })
+  sender.emit(event)
+  await sender.shutdown()
+  expect(onFailure).not.toHaveBeenCalled()
+  expect(seen).toEqual(['POST http://collector.invalid/v1/logs'])
+  expect(custom).not.toHaveBeenCalled()
+})
+
+it.each(['not a URL', 'socks5://user:secret@localhost:1080'])('rejects the collector before creating a direct agent (%s)', async (value) => {
+  cleanup.push(await installProxyFromEnvironment({ get: name => name === 'ALL_PROXY' ? { value } : undefined }, () => undefined))
+  const custom = vi.fn(() => new Agent())
+  expect(() => reporter('https://collector.invalid/v1/logs', { httpAgentOptions: custom })).toThrow(HttpProxyError)
+  expect(custom).not.toHaveBeenCalled()
+})
 
 it('releases its dedicated agent after exporting explicit asynchronous headers', async () => {
   const headers: unknown[] = []

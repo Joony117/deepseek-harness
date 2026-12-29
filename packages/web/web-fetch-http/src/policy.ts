@@ -45,13 +45,19 @@ export function parseFetchUrl(input: string): URL {
  * Public-address resolution and connection pinning run after this check.
  *
  * @param input - the raw URL string from the fetch request.
+ * @param allowPrivateAddresses - permit local names and private addresses only when explicitly enabled.
  * @returns the parsed `URL`.
  */
-export function validateFetchUrl(input: string): URL {
+export function validateFetchUrl(input: string, allowPrivateAddresses = false): URL {
   if (input.length > WEB_FETCH_MAX_URL_LENGTH) {
     throw new WebError(`URL exceeds the maximum length of ${WEB_FETCH_MAX_URL_LENGTH}`, 'WEB_INVALID_URL')
   }
-  return parseFetchUrl(input)
+  const url = parseFetchUrl(input)
+  const host = url.hostname.toLowerCase().replace(/\.+$/, '')
+  if (!allowPrivateAddresses && (host === 'localhost' || host.endsWith('.localhost') || host === 'local' || host.endsWith('.local'))) {
+    throw new WebError(`local host names are blocked: ${host}`, 'WEB_BLOCKED_URL')
+  }
+  return url
 }
 
 /**

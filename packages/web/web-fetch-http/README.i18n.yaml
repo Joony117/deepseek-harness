@@ -9,8 +9,8 @@
   en: 2e839bfc4c365701
   zh: 62dd5239ae93471c
 /deepseek-ai-dsh-web-fetch-http/summary:
-  en: afb0ecfdd563bced
-  zh: 734f74bf506e34e2
+  en: c8dae246eb0288ad
+  zh: d1d795b3cfc53fbd
 /deepseek-ai-dsh-web-fetch-http/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
@@ -21,14 +21,14 @@
   en: acb7517f571c38b8
   zh: 8ee9da18953ab65e
 /deepseek-ai-dsh-web-fetch-http/use-this-package/minimal-configuration:
-  en: e4534189d5230861
-  zh: 5905731d7b5d9c60
+  en: a08ff097ec9d5233
+  zh: 5342be721f58e2fd
 /deepseek-ai-dsh-web-fetch-http/use-this-package/what-a-fetch-returns:
   en: 2d18cdcc9b53dd0f
   zh: 3bc6ca7c5933ee5d
 /deepseek-ai-dsh-web-fetch-http/use-this-package/transport-behavior:
-  en: 4c5618124337446e
-  zh: 45c7378c8b0bba45
+  en: bd2328d1f4542d44
+  zh: f4ec2f8d7d9bec2a
 /deepseek-ai-dsh-web-fetch-http/use-this-package/failures-and-recovery:
   en: c8cc3ab50ee6de0a
   zh: 52710e3e2f82cd87
@@ -39,8 +39,8 @@
   en: 422128dac5eebdde
   zh: 25ba5f49b305a056
 /deepseek-ai-dsh-web-fetch-http/understand-the-implementation/source-map:
-  en: 9a60dc44a74f499d
-  zh: a96991347a773e54
+  en: c41c84e18566fdc1
+  zh: f5171b861cf0aff8
 /deepseek-ai-dsh-web-fetch-http/understand-the-implementation/read-path:
   en: 4836d06bc065477d
   zh: 5a7ddc805a7c67d8
@@ -54,8 +54,8 @@
   en: 40294c1c31b74824
   zh: d75d48f485447a74
 /deepseek-ai-dsh-web-fetch-http/known-limitations-and-deferred-work:
-  en: 74d63a0c0e7649e1
-  zh: 73a59fcca72daba5
+  en: b206c1f4f08a7208
+  zh: 09777fe861609bd3
 /deepseek-ai-dsh-web-fetch-http/known-limitations-and-deferred-work/dev-note:
   en: e67f633dc6fe7773
   zh: 3bb0c20c93f16f98

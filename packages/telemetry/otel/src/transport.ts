@@ -1,4 +1,5 @@
 /** Explicit OTLP JSON transport for feedback-authorized Session logs. */
+import { proxyRouteFor } from '@deepseek-ai/dsh-http-proxy'
 import { createOtlpHttpExportDelegate, createOtlpHttpExporterMetrics, getSharedConfigurationFromEnvironment, httpAgentFactoryFromOptions } from '@opentelemetry/otlp-exporter-base/node-http'
 import { type ExporterMetrics, getSharedConfigurationDefaults, mergeOtlpSharedConfigurationWithDefaults, OTLPExporterBase, type OTLPExporterNodeConfigBase } from '@opentelemetry/otlp-exporter-base'
 import { JsonLogsSerializer, LogsExporterMetricsHelper } from '@opentelemetry/otlp-transformer'
@@ -45,6 +46,14 @@ export function createLogExporterMetrics(url: string): ExporterMetrics<ReadableL
 export function logTransportOptions(
   options: LogExporterOptions,
 ): Parameters<typeof createOtlpHttpExportDelegate>[0] {
+  const route = proxyRouteFor(new URL(options.url))
+  const custom = options.httpAgentOptions
+  const agentOptions = {
+    keepAlive: options.keepAlive ?? true,
+    ...typeof custom === 'function' ? {} : custom,
+    // Node receives only the selected route. A separate env lookup could disagree about bypasses.
+    proxyEnv: route.proxied ? { HTTP_PROXY: route.proxy, HTTPS_PROXY: route.proxy } : undefined,
+  }
   const shared = mergeOtlpSharedConfigurationWithDefaults(options, getSharedConfigurationFromEnvironment('LOGS'), getSharedConfigurationDefaults())
   return {
     ...shared,
@@ -53,9 +62,8 @@ export function logTransportOptions(
       'Content-Type': 'application/json',
       ...typeof options.headers === 'function' ? await options.headers() : options.headers,
     }),
-    // An agent factory owns the returned agent, including its keepAlive setting.
-    agentFactory: typeof options.httpAgentOptions === 'function' ? options.httpAgentOptions
-      : httpAgentFactoryFromOptions({ keepAlive: options.keepAlive ?? true, ...options.httpAgentOptions }),
+    // A caller-supplied factory can only provide a direct agent. It cannot override a required route.
+    agentFactory: !route.proxied && typeof custom === 'function' ? custom : httpAgentFactoryFromOptions(agentOptions),
     ...(options.userAgent === undefined ? {} : { userAgent: options.userAgent }),
   }
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { EnvLookup } from '../src/policy.ts'
 import {
   bypassesProxy,
+  HttpProxyError,
   isLoopbackHost,
   proxyForUrl,
   resolveProxyPolicy,
@@ -130,25 +131,38 @@ describe('resolveProxyPolicy', () => {
     expect(policy.noProxy).toBe('localhost,127.0.0.1,::1,[::1]')
   })
 
-  it('keeps a scheme direct when its own value was refused, rather than falling back', () => {
+  it('blocks a scheme when its own value was refused', () => {
     const { policy, diagnostics } = resolveProxyPolicy(env({ HTTPS_PROXY: 'socks5://127.0.0.1:1080', HTTP_PROXY: PROXY }))
     expect(policy.httpProxy).toBe(PROXY)
-    // The diagnostic says HTTPS connects directly; the route must agree rather than borrowing the
-    // HTTP proxy the user never named for HTTPS.
     expect(policy.httpsProxy).toBeUndefined()
-    expect(proxyForUrl(policy, new URL('https://example.com/'))).toBeUndefined()
-    expect(diagnostics[0]?.message).toMatch(/connecting directly for that scheme/)
+    expect(() => proxyForUrl(policy, new URL('https://example.com/'))).toThrow(HttpProxyError)
+    expect(diagnostics[0]?.message).toMatch(/direct fallback is disabled/i)
   })
 
-  it('keeps a scheme direct when its own value was malformed, past ALL_PROXY too', () => {
+  it('blocks a malformed scheme-specific proxy even with a valid ALL_PROXY', () => {
     const { policy } = resolveProxyPolicy(env({ HTTPS_PROXY: 'not a url', ALL_PROXY: PROXY }))
     expect(policy.httpProxy).toBe(PROXY)
     expect(policy.httpsProxy).toBeUndefined()
+    expect(() => proxyForUrl(policy, new URL('https://example.com/'))).toThrow(/direct fallback is disabled/i)
+  })
+
+  it.each(['socks', 'socks4', 'socks4a', 'socks5', 'socks5h', 'ftp'])('blocks a rejected %s ALL_PROXY for unclaimed schemes', (scheme) => {
+    const { policy, diagnostics } = resolveProxyPolicy(env({
+      ALL_PROXY: `${scheme}://user:secret@proxy.invalid:7890`, HTTP_PROXY: PROXY, NO_PROXY: 'bypass.invalid:443',
+    }))
+    expect(JSON.stringify(diagnostics)).not.toContain('secret')
+    expect(proxyForUrl(policy, new URL('http://example.com/'))).toBe(PROXY)
+    expect(() => proxyForUrl(policy, new URL('https://example.com/'))).toThrow(HttpProxyError)
+    expect(proxyForUrl(policy, new URL('https://www.bypass.invalid/'))).toBeUndefined()
+    expect(() => proxyForUrl(policy, new URL('https://www.bypass.invalid:9090/'))).toThrow(HttpProxyError)
+    for (const host of ['127.0.0.2', '[::1]', '[::ffff:127.0.0.1]', 'localhost.', 'ui.localhost']) {
+      expect(proxyForUrl(policy, new URL(`https://${host}/`))).toBeUndefined()
+    }
   })
 
   it('reports a SOCKS proxy instead of silently ignoring it', () => {
     const { policy, diagnostics } = resolveProxyPolicy(env({ HTTP_PROXY: 'socks5://127.0.0.1:7890' }))
-    expect(policy).toEqual(DIRECT_POLICY)
+    expect(policy.blockedSchemes).toEqual({ http: diagnostics[0]?.message, https: diagnostics[0]?.message })
     expect(diagnostics).toHaveLength(1)
     expect(diagnostics[0]?.kind).toBe('socks')
     expect(diagnostics[0]?.message).toMatch(/SOCKS proxy, which is not supported/)
@@ -156,7 +170,7 @@ describe('resolveProxyPolicy', () => {
 
   it('reports an unparseable proxy URL', () => {
     const { policy, diagnostics } = resolveProxyPolicy(env({ HTTP_PROXY: 'not a url' }))
-    expect(policy).toEqual(DIRECT_POLICY)
+    expect(policy.blockedSchemes).toEqual({ http: diagnostics[0]?.message, https: diagnostics[0]?.message })
     expect(diagnostics[0]?.kind).toBe('invalid')
     // The origin names the spelling resolution asked for, which on a folded environment is the
     // lowercase one it tries first — the same variable the user set, reported in the other case.

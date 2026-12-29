@@ -32,7 +32,7 @@ import {
 } from '@deepseek-ai/dsh-app-boot'
 import { PROFILE_TEMPLATES } from '@deepseek-ai/dsh-official-bundles'
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths'
-import { installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
+import { installLocalOnlyFromEnvironment, installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { DSH_LAUNCH_ENVIRONMENT_KEY, type LaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { provideCmdline, type AppReady } from '@deepseek-ai/dsh-cmdline'
 import { createProcessShutdown, type ProcessShutdown } from './process-shutdown.ts'
@@ -279,28 +279,37 @@ export function userAgentProfile(name: string): string {
  * @throws after disposing startup resources; cleanup failures retain the original error.
  */
 export async function runProfile(options: RunProfileOptions): Promise<{ ctx: Context; shutdown: ProcessShutdown }> {
-  // Model providers see which profile sent a request.
-  process.env.DSH_USER_AGENT_SUFFIX = `dsh-profile/${userAgentProfile(options.profile)}`
-  // Before the first plugin mounts and before anything can issue a request: Node's fetch ignores the
-  // proxy environment on its own, so every profile would otherwise connect directly. Resolving from
-  // the launcher's snapshot — not `process.env` — is what lets a proxy declared in a `.env` layer
-  // work, which the NODE_USE_ENV_PROXY flag cannot do because Node samples the environment at start.
-  const disposeProxy = await installProxyFromEnvironment(
-    options.environment,
-    (message) => { process.stderr.write(`${NAME}: ${message}\n`) },
-  )
-
+  const report = (message: string): void => { process.stderr.write(`${NAME}: ${message}\n`) }
+  const previousSuffix = process.env.DSH_USER_AGENT_SUFFIX
+  const restoreSuffix = (): void => {
+    if (previousSuffix === undefined) delete process.env.DSH_USER_AGENT_SUFFIX
+    else process.env.DSH_USER_AGENT_SUFFIX = previousSuffix
+  }
+  let disposeProxy: (() => Promise<void>) | undefined
+  let disposeGuard: (() => void) | undefined
   const app: { current?: Context } = {}
   let disposal: Promise<void> | undefined
   const dispose = (): Promise<void> => disposal ??= (async () => {
     const failures: unknown[] = []
-    for (const release of [() => app.current?.fiber.dispose(), disposeProxy]) {
+    const releases: (() => void | Promise<void>)[] = [
+      () => app.current?.fiber.dispose(), () => disposeGuard?.(), () => disposeProxy?.(), restoreSuffix,
+    ]
+    for (const release of releases) {
       try { await release() } catch (error) { failures.push(error) }
     }
     if (failures.length === 1) throw failures[0]
     if (failures.length > 1) throw new AggregateError(failures, 'dsh: profile cleanup failed')
   })()
   try {
+    const sendProfile = options.environment.get('DSH_SEND_PROFILE_USER_AGENT')?.value.trim().toLowerCase()
+    if (sendProfile === '1' || sendProfile === 'true') {
+      process.env.DSH_USER_AGENT_SUFFIX = `dsh-profile/${userAgentProfile(options.profile)}`
+    } else {
+      delete process.env.DSH_USER_AGENT_SUFFIX
+    }
+    // Apply both decisions from the same snapshot before composition can load a plugin.
+    disposeProxy = await installProxyFromEnvironment(options.environment, report)
+    disposeGuard = installLocalOnlyFromEnvironment(options.environment, report)
     const composed = await composeProfile(
       options.profile, options.patchFiles, options.fromDefaultProfile, options.resolvedProfile,
     )

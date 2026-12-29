@@ -22,7 +22,10 @@ vi.mock('@deepseek-ai/dsh-app-boot', async (importOriginal) => {
     installFailLoud: vi.fn(),
   }
 })
-vi.mock('@deepseek-ai/dsh-http-proxy', () => ({ installProxyFromEnvironment: vi.fn() }))
+vi.mock('@deepseek-ai/dsh-http-proxy', async importOriginal => ({
+  ...await importOriginal<typeof import('@deepseek-ai/dsh-http-proxy')>(),
+  installProxyFromEnvironment: vi.fn(),
+}))
 
 const homes: string[] = []
 // runProfile writes the suffix into process.env; stubbing first lets afterEach restore it.
@@ -191,7 +194,11 @@ describe('profile User-Agent suffix', () => {
     expect(userAgentProfile(name)).toBe(encoded)
   })
 
-  it('names the profile before any plugin loads', async () => {
+  it.each([
+    [undefined, undefined], ['0', undefined], ['yes', undefined],
+    ['1', 'dsh-profile/my%20web'], [' TRUE ', 'dsh-profile/my%20web'],
+  ])('only names the profile with an explicit opt-in (%j)', async (optIn, expected) => {
+    vi.stubEnv('DSH_USER_AGENT_SUFFIX', 'stale')
     const home = mkdtempSync(join(tmpdir(), 'dsh-profile-user-agent-'))
     homes.push(home)
     mkdirSync(join(home, 'runtime'))
@@ -210,9 +217,12 @@ describe('profile User-Agent suffix', () => {
       name: 'my web', dir: home, patchPath: join(home, 'cordis.patch.yml'), patches: [], layers: [],
     }
     await expect(runProfile({
-      environment: createLaunchEnvironmentSnapshot([]), profile: 'my web', patchFiles: [], args: [],
+      environment: createLaunchEnvironmentSnapshot([
+        { source: 'process', values: optIn === undefined ? {} : { DSH_SEND_PROFILE_USER_AGENT: optIn } },
+      ]), profile: 'my web', patchFiles: [], args: [],
       resolvedProfile: { profile, installAnchor: join(home, 'runtime/package.json') },
     })).rejects.toBe(failure)
-    expect(seen).toBe('dsh-profile/my%20web')
+    expect(seen).toBe(expected)
+    expect(process.env.DSH_USER_AGENT_SUFFIX).toBe('stale')
   })
 })

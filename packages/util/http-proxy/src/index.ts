@@ -6,6 +6,26 @@
  */
 
 export {
+  installLocalOnlyFromEnvironment,
+  installLocalOnlyGuard,
+  isDestinationAllowed,
+  isLocalOnlyEnabled,
+  isLocalPathAllowed,
+  isLocalPathWithBaseAllowed,
+  isLocalPipePath,
+  isLoopbackAddress,
+  isUrlDestinationAllowed,
+  LocalOnlyEgressError,
+  localOnlyHostResolverRules,
+  localOnlyProxyBypassRules,
+  parseAllowHostEntries,
+  resolveLocalOnlyPolicy,
+  resolveProcessLocalOnlyPolicy,
+  type AllowHostEntry,
+  type LocalOnlyPolicy,
+} from './egress-guard.ts'
+export { HttpProxyError, type EnvLookup, type ProxyPolicy } from './policy.ts'
+export {
   clearedProxyEnv,
   createRouteDispatcher,
   installProxyFromEnvironment,

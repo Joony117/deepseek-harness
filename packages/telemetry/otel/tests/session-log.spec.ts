@@ -12,6 +12,7 @@ import { type SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import { SESSION_LOG_MAX_REQUEST_BYTES, type SessionLogProcessorOptions, type SessionLogOptions, type SessionLogReporter } from '../src/session-log.ts'
 import type { SessionLogBatchEvent } from '../src/session-log-batch.ts'
 import type { LogExporterOptions } from '../src/transport.ts'
+import { HttpProxyError, installProxyFromEnvironment } from '@deepseek-ai/dsh-http-proxy'
 import { brandString } from '@deepseek-ai/dsh-brand'
 
 /** Type-only probe: accepted channel options exclude SDK self-observability metering. */
@@ -124,6 +125,32 @@ function reporter(endpoint: string, overrides: Partial<SessionLogOptions> = {}) 
   cleanup.push(() => sender.shutdown())
   return { sender, onFailure }
 }
+
+it('posts Session batches to the selected proxy without resolving the collector directly', async () => {
+  const proxy = await collector()
+  cleanup.push(await installProxyFromEnvironment({
+    get: name => name === 'HTTP_PROXY' ? { value: new URL(proxy.endpoint).origin } : undefined,
+  }, () => undefined))
+  const { sender, onFailure } = reporter('http://collector.invalid/v1/logs')
+  const record = sessionRecord('proxied')
+  reportRecord(sender, record)
+  await sender.shutdown()
+  expect(onFailure).not.toHaveBeenCalled()
+  expect(contents(proxy.captures).map(parseContent)).toEqual([record.event])
+  expect(proxy.captures[0]?.headers.host).toBe('collector.invalid')
+})
+
+it('blocks a rejected Session route but still lets a loopback collector receive a batch', async () => {
+  const local = await collector()
+  cleanup.push(await installProxyFromEnvironment({
+    get: name => name === 'ALL_PROXY' ? { value: 'socks4://localhost:1080' } : undefined,
+  }, () => undefined))
+  expect(() => reporter('http://collector.invalid/v1/logs')).toThrow(HttpProxyError)
+  const { sender } = reporter(local.endpoint)
+  reportRecord(sender, sessionRecord('local'))
+  await sender.shutdown()
+  expect(local.captures).toHaveLength(1)
+})
 
 it('preserves full nested events without truncation or ambient headers and retains scope version', async () => {
   vi.stubEnv('OTEL_ATTRIBUTE_VALUE_LENGTH_LIMIT', '8')

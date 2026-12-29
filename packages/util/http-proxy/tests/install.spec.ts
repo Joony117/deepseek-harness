@@ -1,10 +1,16 @@
 import { spawnSync } from 'node:child_process'
-import { createServer, type Server } from 'node:http'
+import { once } from 'node:events'
+import { createServer, get, type Server } from 'node:http'
+import { get as getSecure } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { afterEach, beforeAll, afterAll, describe, expect, it } from 'vitest'
 import { getGlobalDispatcher } from 'undici'
 import {
   clearedProxyEnv,
+  createRouteDispatcher,
+  HttpProxyError,
+  installLocalOnlyFromEnvironment,
+  LocalOnlyEgressError,
   installProxyFromEnvironment,
   proxyEnvironmentForChild,
   proxyRouteFor,
@@ -186,21 +192,91 @@ describe('installProxyFromEnvironment', () => {
     }
   })
 
-  it('keeps a scheme direct when the policy refused the proxy the user named for it', async () => {
-    // What `HTTPS_PROXY=socks5://…` plus `HTTP_PROXY=http://p` resolves to: http proxied, https
-    // direct. undici's own EnvHttpProxyAgent cannot express this — with no HTTPS proxy present it
-    // reuses the HTTP one, tunnelling the scheme the diagnostic told the user stayed direct.
+  it('blocks the rejected scheme before DNS and retains the other proxy', async () => {
     const { dispose } = await install(env({ HTTP_PROXY: proxyUrl, HTTPS_PROXY: 'socks5://127.0.0.1:1080' }))
     try {
-      // The direct path here fails on a DNS miss whose latency is the machine's resolver to decide;
-      // the deadline bounds it. Either rejection proves the same thing — no CONNECT reached the
-      // proxy — and a proxied hop would have answered in milliseconds instead.
-      await expect(fetch('https://refused-scheme.invalid/', { signal: AbortSignal.timeout(1500) })).rejects.toThrow()
+      const url = new URL('https://refused-scheme.invalid/')
+      expect(() => proxyRouteFor(url)).toThrow(HttpProxyError)
+      await expect(fetch(url)).rejects.toHaveProperty('cause', expect.any(HttpProxyError))
       expect(proxied).toEqual([])
       // The same policy still tunnels http, so the empty expectation above is not vacuous.
       await expect((await fetch(proxyTarget)).text()).resolves.toBe('VIA-PROXY')
       expect(proxied).toEqual([`GET ${proxyTarget}`])
     } finally {
+      await dispose()
+    }
+  })
+})
+
+describe('requests through an explicit dispatcher', () => {
+  it.each(['not a url', 'socks://localhost:1080', 'file:///secret', 'http:proxy.invalid', 'http://bad%ff@host'])(
+    'rejects %s before a direct connection and allows loopback',
+    async (proxyValue) => {
+      const lookup = env({ ALL_PROXY: proxyValue })
+      const { dispose, reported } = await install(lookup)
+      const dispatcher = await createRouteDispatcher(lookup)
+      const undici = await import('undici')
+      try {
+        expect(reported).toEqual([expect.stringMatching(/direct fallback is disabled/i)])
+        expect(proxyEnvironmentForChild()).not.toHaveProperty('NODE_USE_ENV_PROXY')
+        expect(() => proxyRouteFor(new URL(proxyTarget))).toThrow(HttpProxyError)
+        await expect(fetch(proxyTarget)).rejects.toHaveProperty('cause', expect.any(HttpProxyError))
+        await expect(undici.fetch(proxyTarget, { dispatcher })).rejects.toHaveProperty('cause', expect.any(HttpProxyError))
+        expect(await (await fetch(originUrl)).text()).toBe('DIRECT')
+        expect(await (await undici.fetch(originUrl, { dispatcher })).text()).toBe('DIRECT')
+      } finally {
+        await dispatcher.close()
+        await dispose()
+      }
+    },
+  )
+
+  it('blocks native HTTP and HTTPS even with local-only disabled and retains native bypasses', async () => {
+    const { dispose } = await install(env({ ALL_PROXY: 'socks5h://localhost:1080', NO_PROXY: 'allowed.invalid' }))
+    const release = installLocalOnlyFromEnvironment(env({ DSH_LOCAL_ONLY: '0' }))
+    try {
+      await expect(once(get(proxyTarget), 'error')).resolves.toEqual([expect.any(HttpProxyError)])
+      await expect(once(getSecure('https://origin.test/'), 'error')).resolves.toEqual([expect.any(HttpProxyError)])
+      const url = new URL(originUrl)
+      url.hostname = 'allowed.invalid'
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        get(url, { family: 4, lookup: (_host, _options, callback) => { callback(null, '127.0.0.1', 4) } }, (response) => {
+          response.resume()
+          resolve(response.statusCode)
+        }).once('error', reject)
+      })
+      expect(status).toBe(200)
+    } finally {
+      release()
+      await dispose()
+    }
+  })
+
+  it('checks every origin before forwarding, including an already pooled local proxy', async () => {
+    const { dispose } = await install(proxyAll())
+    const dispatcher = await createRouteDispatcher(proxyAll())
+    const undici = await import('undici')
+    try {
+      expect(await (await undici.fetch(proxyTarget, { dispatcher })).text()).toBe('VIA-PROXY')
+      const release = installLocalOnlyFromEnvironment(env({}))
+      try {
+        expect(() => proxyRouteFor(new URL(proxyTarget))).toThrow(LocalOnlyEgressError)
+        await expect(fetch(proxyTarget)).rejects.toHaveProperty('cause', expect.any(LocalOnlyEgressError))
+        await expect(fetch('https://origin.test/')).rejects.toHaveProperty('cause', expect.any(LocalOnlyEgressError))
+        await expect(undici.fetch(proxyTarget, { dispatcher })).rejects.toHaveProperty('cause', expect.any(LocalOnlyEgressError))
+        expect(proxied).toEqual([`GET ${proxyTarget}`])
+        const allow = installLocalOnlyFromEnvironment(env({ DSH_EGRESS_ALLOW_HOSTS: 'origin.test:80' }))
+        try {
+          expect(await (await fetch(proxyTarget)).text()).toBe('VIA-PROXY')
+          expect(proxied).toEqual([`GET ${proxyTarget}`, `GET ${proxyTarget}`])
+        } finally {
+          allow()
+        }
+      } finally {
+        release()
+      }
+    } finally {
+      await dispatcher.close()
       await dispose()
     }
   })

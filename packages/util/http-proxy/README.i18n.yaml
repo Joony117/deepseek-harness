@@ -9,38 +9,38 @@
   en: 6c9406455954c0e3
   zh: 5bcd0337d80a2047
 /deepseek-ai-dsh-http-proxy/summary:
-  en: c3b1b32ab36f5f97
-  zh: 143b744ab361f0d4
+  en: beef19e3547b00ae
+  zh: 2fdfd7f1c6f9121d
 /deepseek-ai-dsh-http-proxy/table-of-contents:
   en: d152484eb41ac6b4
   zh: 09388d293f9be9cb
 /deepseek-ai-dsh-http-proxy/use-this-package:
-  en: bc67087b571aa603
-  zh: 264ac9bb95c8efe8
+  en: cbcb6a21cad1e35f
+  zh: e92cd343b3a3ece3
 /deepseek-ai-dsh-http-proxy/use-this-package/writing-a-new-outbound-call:
-  en: 240e713b0128cc98
-  zh: 9519a53790f5d49a
+  en: bbe1ee49ea2cc1fd
+  zh: 3c8d95f94e536ffc
 /deepseek-ai-dsh-http-proxy/use-this-package/what-the-policy-reads:
-  en: a1f74dd3a34ed97e
-  zh: d9440a0666caccb6
+  en: 5c82412c37244b15
+  zh: 46f96a101174df4c
 /deepseek-ai-dsh-http-proxy/use-this-package/failures:
-  en: 4248bc9a662680ed
-  zh: 4150ade9f1aa9287
+  en: 3659a817f5484d03
+  zh: eb3a637338fcd19d
 /deepseek-ai-dsh-http-proxy/understand-the-implementation:
   en: ee4615a04fa6503d
   zh: ee2c5fb2204a43cf
 /deepseek-ai-dsh-http-proxy/understand-the-implementation/design-philosophy:
-  en: 088869e5506be864
-  zh: e5825c994cd38644
+  en: bf747cd804c2ed98
+  zh: dd63859196da9776
 /deepseek-ai-dsh-http-proxy/understand-the-implementation/source-map:
-  en: 5b4db22bf563515b
-  zh: 0d5e116b95387654
+  en: 957c283bfe300163
+  zh: 3cf44d85e9fab855
 /deepseek-ai-dsh-http-proxy/understand-the-implementation/bypass-matching:
   en: e9ad6c2e8ee2fc21
   zh: c10de6995cf594bc
 /deepseek-ai-dsh-http-proxy/further-exploration:
-  en: 0dd5fcdee64f39f1
-  zh: acc3c6b84021f19e
+  en: 0ee3e0aa101495b2
+  zh: 9f3cbb0d0dffda88
 /deepseek-ai-dsh-http-proxy/model-experience:
   en: e0af6a1073934d5a
   zh: d8bf9c77b54ed5ae
@@ -48,8 +48,8 @@
   en: 7f12ca92e7722f98
   zh: 97fa75de6a3f6a3f
 /deepseek-ai-dsh-http-proxy/known-limitations-and-deferred-work:
-  en: cc1dec22f64d8447
-  zh: dc3e6891f23c34b5
+  en: cf268bea666051a2
+  zh: 40b9e0fa30fc02d9
 /deepseek-ai-dsh-http-proxy/known-limitations-and-deferred-work/dev-note:
   en: 8f915ac6f4fc1525
   zh: 29b06e0aae5a30ec

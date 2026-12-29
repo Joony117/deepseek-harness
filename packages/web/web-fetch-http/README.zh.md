@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-有了 `dsh-web-fetch-http`，harness 可以通过 web 服务（`ctx.web`）抓取 HTTP(S) 页面，并在不发送凭据的情况下获得状态码与有界、解码后的内容。当组合需要 URL 校验、仅同源重定向、字节和字符上限及显式产品 `User-Agent` 时选择它。它把非 2xx 响应作为结果而非错误返回，并拒绝二进制数据与不受支持的内容类型。它不限制目标地址，因此可以访问 loopback 与内网主机。面向模型的 `web_fetch` 工具位于 `dsh-tool-web`，由它渲染本提供方的正文。
+此提供方通过 `ctx.web` 匿名抓取 HTTP(S) 页面。它返回状态码和解码后有长度限制的文本，也处理非 2xx 响应。默认要求目标的所有地址均为公网地址。`dsh-tool-web` 中面向模型的 `web_fetch` 工具负责呈现结果。
 
 ## 目录
 
@@ -47,6 +47,7 @@ kind: "package-reference"
 | `timeoutMs` | `30,000` | 抓取超时——资源兜底，不是面向模型的工具预算 |
 | `maxRedirects` | `5` | 同源重定向最大跳数（`0` 表示不跟随） |
 | `userAgent` | `deepseek-harness/…` | 每次请求发送的 `User-Agent` 标头 |
+| `allowPrivateAddresses` | `false` | 允许本机和私有目标，使用常规 dispatcher，不固定地址 |
 
 生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-web-fetch-http)是每个受支持字段及其 JSDoc 的穷尽式真源。
 
@@ -61,7 +62,11 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 
 ### 传输行为
 
-提供方保持请求匿名且有界：只接受不含内嵌凭据且不超过 2,048 个字符的 `http:` 与 `https:` URL。请求经过进程级 dispatcher，因此已安装的代理策略生效，目标地址由系统解析器选择；任何目标地址都被允许。同源重定向会被跟随；跨源重定向会失败并要求重新调用。提供方还强制执行字节、字符、跳数和时间上限，拒绝不支持的内容类型，并发送显式产品 `User-Agent`。
+请求仅接受长度不超过 2,048 个字符且不含内嵌凭据的 HTTP(S) URL。默认阻止 `localhost`、其子域、`.local` 名称和非公网地址，并返回 `WEB_BLOCKED_URL`。这些地址包括回环、局域网、链路本地、云元数据、共享、组播、保留地址及映射 IPv4 的 IPv6 地址。只要有一个 DNS 结果为非公网地址，就会阻止整个请求。
+
+提供方在 DNS 解析前检查 [profile 出站限制与代理策略](../../util/http-proxy/README.zh.md)。直连可尝试通过检查的 DNS 结果中的任一地址。同源重定向复用这组地址。代理隧道使用首个通过检查的地址，即使使用 HTTP 也要求代理支持向数字 IP 地址发起 `CONNECT`。两种方式都保留 HTTP 主机名和 TLS 名称。跨源重定向需要重新请求。超时范围包含 DNS 解析与响应读取。
+
+默认仅限本机的 profile 也会阻止公网访问。要抓取指定的公网网站，请在启动环境中设置 `DSH_EGRESS_ALLOW_HOSTS`。要访问本地资源，请在可信配置中显式启用 `allowPrivateAddresses`。profile 出站限制和代理策略仍然生效。
 
 对于以逗号或空白拼接、且含有 UTF-8 标签的畸形 charset 声明（例如 `charset=utf-8,gbk`），提供方严格按 UTF-8 解码。恢复路径拒绝非法 UTF-8，不会尝试其他编码。字节上限在字符内部截断时，恢复路径省略不完整的末尾序列并返回 `truncated: true`；使用恢复路径的完整响应必须通过 EOF 检查。合法的单标签声明仍在遇到非法字节时使用替换字符。
 
@@ -94,6 +99,7 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 | [`src/provider.ts`](src/provider.ts) | `HttpFetchProvider`：传输、重定向跟随、有界读取、charset 解码 |
 | [`src/transport-failure.ts`](src/transport-failure.ts) | 传输故障类别：系统错误码到 `WEB_FETCH_*` 错误码的映射、摘要和有界详情 |
 | [`src/policy.ts`](src/policy.ts) | URL 校验、同源检查、内容类型分类、charset 解析 |
+| [`src/pinned-dispatcher.ts`](src/pinned-dispatcher.ts) | 公网 DNS 结果检查、直连地址固定与代理隧道 |
 
 ### 读取路径
 
@@ -132,7 +138,7 @@ const page = await ctx.web.fetch({ url: 'https://example.com' })
 
 这些限制说明提供方何时不安全或不合适。它们是当前包约束。
 
-- **可以访问私有目标**——loopback、内网与云元数据地址与其他主机一样会被抓取。需要阻止模型访问这些地址的部署必须添加 `tools/pre-execute` 策略、网络隔离，或不挂载抓取工具。
+- **地址策略。** 允许私有地址也会开放云元数据端点，并允许代理端解析名称。仅在调用方和网络均可信时启用此配置。
 - **只解码文本内容**——包括 html/xhtml 与 `text/*` 加 JSON/XML 家族；缺少 `Content-Type` 或任何二进制类型都会抛出 `WEB_UNSUPPORTED_CONTENT_TYPE`，可提取文本的 PDF 解码属于明确的延期工作。
 - **charset 只来自 `Content-Type` 标头**（默认 UTF-8）——HTML `<meta charset>` 声明会被忽略；不支持且不含 UTF-8 标签的声明会抛出异常。
 - **UTF-8 恢复是一种优先规则，不是编码检测**——同一组字节可能同时是合法的 UTF-8 和其他编码，长响应也不例外。恢复路径在这种情况下选择 UTF-8；不含 UTF-8 标签的畸形声明仍不受支持。
